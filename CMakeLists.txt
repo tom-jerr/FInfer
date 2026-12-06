@@ -82,6 +82,9 @@ if(FINFER_ENABLE_CUDA)
 
   add_executable(finfer-test apps/finfer_test_main.cpp)
   target_link_libraries(finfer-test PRIVATE finfer_hal_cuda)
+
+  add_executable(finfer-agentx apps/finfer_agentx_main.cpp)
+  target_link_libraries(finfer-agentx PRIVATE finfer_hal_cuda)
 endif()
 
 add_executable(finfer-sim apps/finfer_sim_main.cpp)

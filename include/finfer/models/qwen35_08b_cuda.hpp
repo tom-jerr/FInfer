@@ -44,6 +44,12 @@ struct OpBreakdown {
   std::map<std::string, double> op_us;
 };
 
+struct PagedKvConfig {
+  int num_kv_pages = 0;   // 0 = flat contiguous KV cache (legacy); >0 = paged KV pool (page_size=64)
+  int num_gdn_ckpts = 0;  // GPU GDN+conv1d checkpoint pool capacity (18.63 MiB/ckpt)
+  int max_chunk = 1024;   // Max tokens per prefill chunk (keeps workspace compact for 32k ctx)
+};
+
 // Pure C++/CUDA Qwen3.5-0.8B BF16 inference engine (zero Python, CUDA Graph batched decode).
 class Qwen35CudaEngine {
  public:
@@ -59,6 +65,7 @@ class Qwen35CudaEngine {
   static constexpr int kRotaryDim = 64;
   static constexpr int kLinHeads = 16;
   static constexpr int kLinDim = 128;
+  static constexpr int kPageSize = 64;
 
   ~Qwen35CudaEngine();
   Qwen35CudaEngine(const Qwen35CudaEngine&) = delete;
@@ -67,7 +74,8 @@ class Qwen35CudaEngine {
   static Result<std::unique_ptr<Qwen35CudaEngine>> load(
       const std::string& safetensors_path, int device_id = 0,
       int max_seqs = 32, int max_ctx = 4096,
-      Qwen35KernelConfig kcfg = Qwen35KernelConfig::baseline());
+      Qwen35KernelConfig kcfg = Qwen35KernelConfig::baseline(),
+      PagedKvConfig paged_cfg = {});
 
   const CudaContext& cuda() const { return *ctx_; }
   CudaContext& cuda() { return *ctx_; }
@@ -75,6 +83,13 @@ class Qwen35CudaEngine {
   void set_kernel_config(Qwen35KernelConfig cfg);
 
   Status reset_slot(int slot_id);
+  // Async slot reset (no host sync) & GPU GDN+conv checkpoint save/restore for Hybrid Prefix Caching.
+  Status reset_slot_async(int slot_id);
+  Status save_gdn_checkpoint(int slot_id, int ckpt_id);
+  Status restore_gdn_checkpoint(int slot_id, int ckpt_id);
+  // Updates page table for `slot_id` (logical page i -> physical page ID in [0, num_kv_pages)).
+  Status set_page_table(int slot_id, const std::vector<int32_t>& pages);
+  Status set_page_entry(int slot_id, int logical_page, int32_t physical_page);
 
   // Prefill a sequence of tokens for a single slot starting at start_pos (updates KV & GDN state).
   // If compute_logits is true, computes logits for the last token into device logits buffer.

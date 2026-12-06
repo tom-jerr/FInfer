@@ -837,11 +837,12 @@ __global__ void k_rmsnorm_gated(const bf16* x, const bf16* z, const float* w, bf
 }
 
 // Full-Attn: Split q_proj [T, 8, 512] -> q [T, 8, 256] + gate [T, 8, 256], apply Gemma q_norm & k_norm,
-// apply partial RoPE (first 64 of 256 dims, theta=1e7), and write K, V into kv_cache[slot, max_ctx, 2, 256].
+// apply partial RoPE (first 64 of 256 dims, theta=1e7), and write K, V into flat or paged kv_cache.
 __global__ void k_attn_prep_rope_kv(const bf16* qg_in, const bf16* kv_in, const bf16* q_norm_w,
                                     const bf16* k_norm_w, const int* slots, const int* positions,
                                     bf16* q_out, bf16* gate_out, bf16* k_cache, bf16* v_cache,
-                                    int B, int T, int max_ctx, float eps, int qg_stride, int kv_stride) {
+                                    int B, int T, int max_ctx, float eps, int qg_stride, int kv_stride,
+                                    const int32_t* page_tables = nullptr, int max_pages_per_seq = 0) {
   // Grid: B * T * (8 + 2) = B * T * 10 blocks; blockDim = 256 (1 thread per head_dim).
   int blk = blockIdx.x;
   int seq_tok = blk / 10;
@@ -913,7 +914,13 @@ __global__ void k_attn_prep_rope_kv(const bf16* qg_in, const bf16* kv_in, const 
       if (d < 32) res = svec[j] * c - svec[j + 32] * s;
       else res = svec[j + 32] * c + svec[j] * s;
     }
-    size_t dst_off = ((static_cast<size_t>(slot) * max_ctx + pos) * 2 + kvh) * 256 + d;
+    size_t dst_off;
+    if (page_tables != nullptr) {
+      int phys_page = page_tables[slot * max_pages_per_seq + (pos >> 6)];
+      dst_off = ((static_cast<size_t>(phys_page) * 64 + (pos & 63)) * 2 + kvh) * 256 + d;
+    } else {
+      dst_off = ((static_cast<size_t>(slot) * max_ctx + pos) * 2 + kvh) * 256 + d;
+    }
     k_cache[dst_off] = __float2bfloat16(res);
     v_cache[dst_off] = v_src[d];
   }
@@ -1250,6 +1257,281 @@ __global__ void k_attn_unpack_gated_prefill(const bf16* o_grp, const bf16* gate_
   reinterpret_cast<uint4*>(out + dst)[lane] = y_raw;
 }
 
+// ============================================================================
+// AgentX Long-Context Paged Attention Kernels (page_size = 64, ctx <= 32768):
+// 1. 4x-GQA-Fused Paged Split-KV Flash-Decoding: 4 Q-head warps share 1x K/V HBM read via 4 KB SMEM!
+// 2. Paged Tiled Tensor Core Grouped-GQA Prefill (tile_kv = 512, any start_pos >= 0, exact FP32 online softmax)
+// ============================================================================
+
+// Stage 1: Grid = B * 2 (KV heads) * num_splits blocks, Block = 128 threads (4 warps = 4 Q heads per KV head!).
+// Outputs directly into partial_o[(b*8 + qh)*num_splits + s] so k_attn_gqa_splitkv_s2 merges with zero changes!
+__global__ void k_attn_paged_gqa4_splitkv_s1(const bf16* q_in, const bf16* k_pool, const bf16* v_pool,
+                                             const int* slots, const int* positions,
+                                             const int32_t* page_tables, int max_pages_per_seq,
+                                             float* partial_o, float* partial_ml, int B, int num_splits) {
+  const int blk = blockIdx.x;
+  const int s = blk % num_splits;
+  const int bk = blk / num_splits;
+  const int b = bk >> 1;
+  const int kvh = bk & 1;
+  const int w = threadIdx.x >> 5;     // 0..3 -> Q head within group
+  const int lane = threadIdx.x & 31;  // 0..31 -> 8 dims [lane*8 .. lane*8+7]
+  const int qh = kvh * 4 + w;
+  const int slot = slots[b];
+  const int seq_len = positions[b] + 1;
+  const int out_blk = (b * 8 + qh) * num_splits + s;
+
+  const int chunk = (seq_len + num_splits - 1) / num_splits;
+  const int p_start = s * chunk;
+  const int p_end = min(seq_len, p_start + chunk);
+
+  if (p_start >= p_end) {
+    if (lane == 0) {
+      partial_ml[out_blk * 2 + 0] = -1e30f;
+      partial_ml[out_blk * 2 + 1] = 0.0f;
+    }
+    return;
+  }
+
+  const float scale = rsqrtf(256.0f);
+  const size_t q_off = (static_cast<size_t>(b) * 8 + qh) * 256;
+  const uint4 q_raw = reinterpret_cast<const uint4*>(q_in + q_off)[lane];
+  const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&q_raw);
+  float2 qf0 = __bfloat1622float2(q2[0]);
+  float2 qf1 = __bfloat1622float2(q2[1]);
+  float2 qf2 = __bfloat1622float2(q2[2]);
+  float2 qf3 = __bfloat1622float2(q2[3]);
+  qf0.x *= scale; qf0.y *= scale;
+  qf1.x *= scale; qf1.y *= scale;
+  qf2.x *= scale; qf2.y *= scale;
+  qf3.x *= scale; qf3.y *= scale;
+
+  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float m_max = -1e30f;
+  float l_sum = 0.0f;
+
+  __shared__ uint4 sk_buf[8][32];
+  __shared__ uint4 sv_buf[8][32];
+  const int32_t* pt = page_tables + static_cast<size_t>(slot) * max_pages_per_seq;
+
+  for (int p0 = p_start; p0 < p_end; p0 += 8) {
+    const int cnt = min(8, p_end - p0);
+    // All 4 warps collaboratively load up to 8 K + 8 V tokens ONCE from GDDR6 into 8 KB SMEM (2x MLP, 2x fewer barriers!)
+#pragma unroll
+    for (int step = 0; step < 2; ++step) {
+      const int idx = step * 4 + w;
+      if (idx < cnt) {
+        const int p = p0 + idx;
+        const int phys = __ldg(pt + (p >> 6));
+        const size_t kv_off = ((static_cast<size_t>(phys) * 64 + (p & 63)) * 2 + kvh) * 256;
+        sk_buf[idx][lane] = __ldg(reinterpret_cast<const uint4*>(k_pool + kv_off) + lane);
+        sv_buf[idx][lane] = __ldg(reinterpret_cast<const uint4*>(v_pool + kv_off) + lane);
+      }
+    }
+    __syncthreads();
+
+    for (int j = 0; j < cnt; ++j) {
+      uint4 k_raw = sk_buf[j][lane];
+      const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&k_raw);
+      float2 kf0 = __bfloat1622float2(k2[0]);
+      float2 kf1 = __bfloat1622float2(k2[1]);
+      float2 kf2 = __bfloat1622float2(k2[2]);
+      float2 kf3 = __bfloat1622float2(k2[3]);
+      float dot = fmaf(qf0.x, kf0.x, fmaf(qf0.y, kf0.y,
+                  fmaf(qf1.x, kf1.x, fmaf(qf1.y, kf1.y,
+                  fmaf(qf2.x, kf2.x, fmaf(qf2.y, kf2.y,
+                  fmaf(qf3.x, kf3.x, qf3.y * kf3.y)))))));
+      for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, off);
+
+      float new_max = fmaxf(m_max, dot);
+      float alpha = expf(m_max - new_max);
+      float prob = expf(dot - new_max);
+
+      uint4 v_raw = sv_buf[j][lane];
+      const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&v_raw);
+      float2 vf0 = __bfloat1622float2(v2[0]);
+      float2 vf1 = __bfloat1622float2(v2[1]);
+      float2 vf2 = __bfloat1622float2(v2[2]);
+      float2 vf3 = __bfloat1622float2(v2[3]);
+      acc[0] = fmaf(acc[0], alpha, prob * vf0.x);
+      acc[1] = fmaf(acc[1], alpha, prob * vf0.y);
+      acc[2] = fmaf(acc[2], alpha, prob * vf1.x);
+      acc[3] = fmaf(acc[3], alpha, prob * vf1.y);
+      acc[4] = fmaf(acc[4], alpha, prob * vf2.x);
+      acc[5] = fmaf(acc[5], alpha, prob * vf2.y);
+      acc[6] = fmaf(acc[6], alpha, prob * vf3.x);
+      acc[7] = fmaf(acc[7], alpha, prob * vf3.y);
+      l_sum = fmaf(l_sum, alpha, prob);
+      m_max = new_max;
+    }
+    __syncthreads();
+  }
+
+  float4* dst = reinterpret_cast<float4*>(partial_o + static_cast<size_t>(out_blk) * 256);
+  dst[lane * 2 + 0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+  dst[lane * 2 + 1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+  if (lane == 0) {
+    partial_ml[out_blk * 2 + 0] = m_max;
+    partial_ml[out_blk * 2 + 1] = l_sum;
+  }
+}
+
+// Paged Tiled Tensor Core Prefill Helpers (tile_kv = 512 -> 2x fewer GEMM/rescale passes & higher Tensor Core eff!)
+constexpr int kAttnKvTile = 512;
+constexpr int kMaxDecodeSplits = 32;
+
+__global__ void k_attn_pack_q_init(const bf16* q_in, bf16* q_grp, float* m_acc, float* l_acc,
+                                   float* o_acc, int T) {
+  // Grid: 8 * T blocks, Block: 32 threads (1 warp = 256 dims)
+  const int blk = blockIdx.x;
+  const int t = blk / 8;
+  const int qh = blk % 8;
+  const int kvh = qh >> 2;
+  const int g = qh & 3;
+  const int lane = threadIdx.x;
+  const int row_idx = (kvh * 4 + g) * T + t;
+
+  const size_t src = (static_cast<size_t>(t) * 8 + qh) * 256;
+  const size_t dst = static_cast<size_t>(row_idx) * 256;
+  reinterpret_cast<uint4*>(q_grp + dst)[lane] = reinterpret_cast<const uint4*>(q_in + src)[lane];
+  float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4* o4 = reinterpret_cast<float4*>(o_acc + dst);
+  o4[lane * 2 + 0] = z;
+  o4[lane * 2 + 1] = z;
+  if (lane == 0) {
+    m_acc[row_idx] = -1e30f;
+    l_acc[row_idx] = 0.0f;
+  }
+}
+
+__global__ void k_attn_gather_kv_tile(const bf16* k_pool, const bf16* v_pool,
+                                      const int32_t* page_tables, int slot, int max_pages_per_seq,
+                                      int kv0, int tile_len, bf16* k_tile, bf16* v_tile) {
+  // Grid: tile_len * 2 blocks, Block: 32 threads
+  const int blk = blockIdx.x;
+  const int j = blk >> 1;
+  const int kvh = blk & 1;
+  const int lane = threadIdx.x;
+  const int pos = kv0 + j;
+  const int phys = page_tables[slot * max_pages_per_seq + (pos >> 6)];
+  const size_t src = ((static_cast<size_t>(phys) * 64 + (pos & 63)) * 2 + kvh) * 256;
+  const size_t dst = (static_cast<size_t>(kvh) * tile_len + j) * 256;
+  reinterpret_cast<uint4*>(k_tile + dst)[lane] = reinterpret_cast<const uint4*>(k_pool + src)[lane];
+  reinterpret_cast<uint4*>(v_tile + dst)[lane] = reinterpret_cast<const uint4*>(v_pool + src)[lane];
+}
+
+// 1-warp (32 threads) zero-__syncthreads() online softmax + fused O_acc rescaling!
+// Grid: 8 * T blocks, Block: 32 threads. Eliminates separate k_attn_rescale_o_tile launch & all block barriers!
+__global__ void k_attn_tile_online_softmax_fused(const float* scores, bf16* probs,
+                                                 float* m_acc, float* l_acc, float* o_acc,
+                                                 int T, int start_pos, int kv0, int tile_len) {
+  const int row_idx = blockIdx.x;
+  const int t = row_idx % T;
+  const int max_pos = start_pos + t;
+  const int lane = threadIdx.x;  // 0..31
+  const float scale = rsqrtf(256.0f);
+  const float* src = scores + static_cast<size_t>(row_idx) * tile_len;
+  bf16* dst = probs + static_cast<size_t>(row_idx) * tile_len;
+
+  const int valid_end = min(tile_len, max(0, max_pos - kv0 + 1));
+  if (valid_end <= 0) {
+    for (int j = lane; j < tile_len; j += 32) dst[j] = __float2bfloat16(0.0f);
+    return;
+  }
+
+  // Fast vectorized float4 max when full tile is valid (common case for 95%+ of prefix tiles!)
+  float mx = -1e30f;
+  if (valid_end == tile_len && (tile_len & 3) == 0) {
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    const int n4 = tile_len >> 2;
+    for (int j = lane; j < n4; j += 32) {
+      float4 v = src4[j];
+      mx = fmaxf(mx, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)) * scale);
+    }
+  } else {
+    for (int j = lane; j < valid_end; j += 32) {
+      mx = fmaxf(mx, src[j] * scale);
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, off));
+
+  const float m_old = m_acc[row_idx];
+  const float m_new = fmaxf(m_old, mx);
+  const float alpha = expf(m_old - m_new);
+
+  float sum = 0.0f;
+  if (valid_end == tile_len && (tile_len & 3) == 0) {
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    uint2* dst4 = reinterpret_cast<uint2*>(dst);
+    const int n4 = tile_len >> 2;
+    for (int j = lane; j < n4; j += 32) {
+      float4 v = src4[j];
+      float p0 = expf(v.x * scale - m_new);
+      float p1 = expf(v.y * scale - m_new);
+      float p2 = expf(v.z * scale - m_new);
+      float p3 = expf(v.w * scale - m_new);
+      sum += p0 + p1 + p2 + p3;
+      uint2 out4;
+      bf16* ob = reinterpret_cast<bf16*>(&out4);
+      ob[0] = __float2bfloat16(p0);
+      ob[1] = __float2bfloat16(p1);
+      ob[2] = __float2bfloat16(p2);
+      ob[3] = __float2bfloat16(p3);
+      dst4[j] = out4;
+    }
+  } else {
+    for (int j = lane; j < tile_len; j += 32) {
+      float p = (j < valid_end) ? expf(src[j] * scale - m_new) : 0.0f;
+      dst[j] = __float2bfloat16(p);
+      sum += p;
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
+
+  if (lane == 0) {
+    m_acc[row_idx] = m_new;
+    l_acc[row_idx] = l_acc[row_idx] * alpha + sum;
+  }
+  // Fused O_acc rescaling right inside the same warp (zero extra kernel launch!)
+  if (kv0 > 0 && alpha != 1.0f) {
+    float4* o4 = reinterpret_cast<float4*>(o_acc + static_cast<size_t>(row_idx) * 256);
+    float4 a0 = o4[lane * 2 + 0];
+    float4 a1 = o4[lane * 2 + 1];
+    o4[lane * 2 + 0] = make_float4(a0.x * alpha, a0.y * alpha, a0.z * alpha, a0.w * alpha);
+    o4[lane * 2 + 1] = make_float4(a1.x * alpha, a1.y * alpha, a1.z * alpha, a1.w * alpha);
+  }
+}
+
+__global__ void k_attn_finalize_gated_prefill(const float* o_acc, const float* l_acc,
+                                              const bf16* gate_in, bf16* out, int T) {
+  // Grid: T * 8 blocks, Block: 32 threads
+  const int blk = blockIdx.x;
+  const int t = blk / 8;
+  const int qh = blk % 8;
+  const int kvh = qh >> 2;
+  const int g = qh & 3;
+  const int lane = threadIdx.x;
+  const int row_idx = (kvh * 4 + g) * T + t;
+
+  const float inv_l = 1.0f / fmaxf(l_acc[row_idx], 1e-20f);
+  const float4* o4 = reinterpret_cast<const float4*>(o_acc + static_cast<size_t>(row_idx) * 256);
+  float4 a0 = o4[lane * 2 + 0];
+  float4 a1 = o4[lane * 2 + 1];
+  const float of[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+
+  const size_t dst = (static_cast<size_t>(t) * 8 + qh) * 256;
+  uint4 g_raw = reinterpret_cast<const uint4*>(gate_in + dst)[lane];
+  const bf16* gb = reinterpret_cast<const bf16*>(&g_raw);
+  uint4 y_raw;
+  bf16* yb = reinterpret_cast<bf16*>(&y_raw);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float gv = __bfloat162float(gb[i]);
+    yb[i] = __float2bfloat16((of[i] * inv_l) * (1.0f / (1.0f + expf(-gv))));
+  }
+  reinterpret_cast<uint4*>(out + dst)[lane] = y_raw;
+}
+
 // OPTIMIZED weight-reuse multi-row BF16x8 GEMV for small-batch decode (B_ROWS in {1, 2, 4}, K % 256 == 0):
 // 1 warp per output row, 4 warps = 128 threads = 4 rows/block; loads W ONCE via 128-bit uint4 and reuses across B_ROWS!
 template <int B_ROWS>
@@ -1486,15 +1768,23 @@ struct Qwen35CudaEngine::Impl {
   int max_seqs = 32;
   int max_ctx = 4096;
   int max_prefill_tokens = 2048;
+  bool is_paged = false;
+  int num_kv_pages = 0;
+  int max_pages_per_seq = 0;
+  int num_gdn_ckpts = 0;
 
   CudaBuffer embed_w, final_norm_w;
   std::vector<LayerWeights> layers;
 
-  // Persistent state pools
-  std::vector<CudaBuffer> k_caches;     // [6][max_seqs, max_ctx, 2, 256] bf16
-  std::vector<CudaBuffer> v_caches;     // [6][max_seqs, max_ctx, 2, 256] bf16
+  // Persistent state pools (flat: [max_seqs, max_ctx, 2, 256]; paged: [num_kv_pages, 64, 2, 256])
+  std::vector<CudaBuffer> k_caches;
+  std::vector<CudaBuffer> v_caches;
   std::vector<CudaBuffer> gdn_states;   // [18][max_seqs, 16, 128, 128] fp32
   std::vector<CudaBuffer> conv_states;  // [18][max_seqs, 6144, 4] bf16
+  // Paged KV page tables & GPU Hybrid GDN Checkpoint Pool
+  CudaBuffer d_page_tables;             // [max_seqs, max_pages_per_seq] int32
+  std::vector<CudaBuffer> gdn_ckpts;    // [18][num_gdn_ckpts, 16, 128, 128] fp32
+  std::vector<CudaBuffer> conv_ckpts;   // [18][num_gdn_ckpts, 6144, 4] bf16
 
   // Fixed workspaces & device step inputs (stable addresses for CUDA Graph capture!)
   CudaBuffer d_tokens, d_slots, d_positions, d_argmax;
@@ -1507,8 +1797,9 @@ struct Qwen35CudaEngine::Impl {
   CudaBuffer d_cw_q, d_cw_qg, d_cw_k, d_cw_kbeta, d_cw_kbetag, d_cw_kdecay, d_cw_vbeta;
   CudaBuffer d_cw_gc, d_cw_beta, d_cw_gclast, d_cw_A_f32, d_cw_A_bf16;
   CudaBuffer d_cw_W, d_cw_U, d_cw_H_snap, d_cw_O;
-  // Tensor Core Grouped-GQA prefill attention workspaces (T <= 1024)
+  // Tensor Core Grouped-GQA prefill attention workspaces (tiled for paged up to 32k!)
   CudaBuffer d_attn_q_grp, d_attn_k_grp, d_attn_v_grp, d_attn_o_grp, d_attn_scores_f32, d_attn_probs_bf16;
+  CudaBuffer d_attn_o_acc_f32, d_attn_m_acc, d_attn_l_acc, d_attn_alpha;
 
   std::map<int, CudaGraphExec> decode_graphs;
 
@@ -1620,9 +1911,62 @@ struct Qwen35CudaEngine::Impl {
               static_cast<const int*>(d_slots.ptr), static_cast<const int*>(d_positions.ptr),
               static_cast<bf16*>(d_q_rope.ptr), static_cast<bf16*>(d_gate.ptr),
               static_cast<bf16*>(k_caches[fi].ptr), static_cast<bf16*>(v_caches[fi].ptr),
-              B, T, max_ctx, 1e-6f, qg_stride, kv_stride);
+              B, T, max_ctx, 1e-6f, qg_stride, kv_stride,
+              is_paged ? static_cast<const int32_t*>(d_page_tables.ptr) : nullptr, max_pages_per_seq);
         });
-        if (cfg.attn_split_kv) {
+        if (is_paged) {
+          timed("attn_gqa_paged", [&]() {
+            if (is_prefill) {
+              // Paged Tiled Tensor Core Grouped-GQA Prefill (supports ANY start_pos >= 0 and ctx <= 32768!)
+              k_attn_pack_q_init<<<8 * T, 32, 0, cs>>>(
+                  static_cast<const bf16*>(d_q_rope.ptr), static_cast<bf16*>(d_attn_q_grp.ptr),
+                  static_cast<float*>(d_attn_m_acc.ptr), static_cast<float*>(d_attn_l_acc.ptr),
+                  static_cast<float*>(d_attn_o_acc_f32.ptr), T);
+              const int total_kv = prefill_start_pos + T;
+              const int64_t str_q = static_cast<int64_t>(4 * T) * kHeadDim;
+              for (int kv0 = 0; kv0 < total_kv; kv0 += kAttnKvTile) {
+                const int tile = std::min(kAttnKvTile, total_kv - kv0);
+                k_attn_gather_kv_tile<<<tile * 2, 32, 0, cs>>>(
+                    static_cast<const bf16*>(k_caches[fi].ptr), static_cast<const bf16*>(v_caches[fi].ptr),
+                    static_cast<const int32_t*>(d_page_tables.ptr), prefill_slot, max_pages_per_seq,
+                    kv0, tile, static_cast<bf16*>(d_attn_k_grp.ptr), static_cast<bf16*>(d_attn_v_grp.ptr));
+                const int64_t str_kv = static_cast<int64_t>(tile) * kHeadDim;
+                const int64_t str_s = static_cast<int64_t>(4 * T) * tile;
+                ctx->gemm_bf16_strided_batched(d_attn_q_grp.ptr, false, str_q,
+                                               d_attn_k_grp.ptr, true, str_kv,
+                                               d_attn_scores_f32.ptr, str_s, /*out_fp32=*/true,
+                                               4 * T, tile, kHeadDim, kKvHeads);
+                k_attn_tile_online_softmax_fused<<<8 * T, 32, 0, cs>>>(
+                    static_cast<const float*>(d_attn_scores_f32.ptr),
+                    static_cast<bf16*>(d_attn_probs_bf16.ptr),
+                    static_cast<float*>(d_attn_m_acc.ptr), static_cast<float*>(d_attn_l_acc.ptr),
+                    static_cast<float*>(d_attn_o_acc_f32.ptr), T, prefill_start_pos, kv0, tile);
+                ctx->gemm_bf16_strided_batched(d_attn_probs_bf16.ptr, false, str_s,
+                                               d_attn_v_grp.ptr, false, str_kv,
+                                               d_attn_o_acc_f32.ptr, str_q, /*out_fp32=*/true,
+                                               4 * T, kHeadDim, tile, kKvHeads, 1.0f, 1.0f);
+              }
+              k_attn_finalize_gated_prefill<<<8 * T, 32, 0, cs>>>(
+                  static_cast<const float*>(d_attn_o_acc_f32.ptr),
+                  static_cast<const float*>(d_attn_l_acc.ptr),
+                  static_cast<const bf16*>(d_gate.ptr), static_cast<bf16*>(d_attn_out.ptr), T);
+            } else {
+              // 4x-GQA-Fused Paged Split-KV Flash-Decoding (1x HBM KV read shared across 4 Q heads, high SM fill!)
+              const int splits = (B == 1) ? 32 : (B == 2 ? 16 : (B <= 4 ? 12 : (B <= 8 ? 8 : (B <= 16 ? 4 : 3))));
+              k_attn_paged_gqa4_splitkv_s1<<<B * 2 * splits, 128, 0, cs>>>(
+                  static_cast<const bf16*>(d_q_rope.ptr), static_cast<const bf16*>(k_caches[fi].ptr),
+                  static_cast<const bf16*>(v_caches[fi].ptr), static_cast<const int*>(d_slots.ptr),
+                  static_cast<const int*>(d_positions.ptr),
+                  static_cast<const int32_t*>(d_page_tables.ptr), max_pages_per_seq,
+                  static_cast<float*>(d_attn_partial_o.ptr),
+                  static_cast<float*>(d_attn_partial_ml.ptr), B, splits);
+              k_attn_gqa_splitkv_s2<<<B * 8, 32, 0, cs>>>(
+                  static_cast<const float*>(d_attn_partial_o.ptr),
+                  static_cast<const float*>(d_attn_partial_ml.ptr),
+                  static_cast<const bf16*>(d_gate.ptr), static_cast<bf16*>(d_attn_out.ptr), B, splits);
+            }
+          });
+        } else if (cfg.attn_split_kv) {
           timed("attn_gqa_splitkv", [&]() {
             if (is_prefill && cfg.gdn_chunk_wy && T >= 64 && T <= 1024 && prefill_start_pos == 0) {
               // Tensor Core Grouped-GQA Prefill Attention: Q_grp[2, 4T, 256] @ K_grp[2, T, 256]^T -> softmax -> @ V_grp!
@@ -1958,7 +2302,7 @@ void Qwen35CudaEngine::set_kernel_config(Qwen35KernelConfig cfg) {
 
 Result<std::unique_ptr<Qwen35CudaEngine>> Qwen35CudaEngine::load(
     const std::string& safetensors_path, int device_id, int max_seqs, int max_ctx,
-    Qwen35KernelConfig kcfg) {
+    Qwen35KernelConfig kcfg, PagedKvConfig paged_cfg) {
   auto ctx_res = CudaContext::create(device_id);
   if (!ctx_res.ok()) return ctx_res.status();
   auto sf_res = SafetensorsFile::open(safetensors_path);
@@ -1972,6 +2316,13 @@ Result<std::unique_ptr<Qwen35CudaEngine>> Qwen35CudaEngine::load(
   impl->ctx.reset(ctx_res.value());
   impl->max_seqs = max_seqs;
   impl->max_ctx = max_ctx;
+  if (paged_cfg.num_kv_pages > 0) {
+    impl->is_paged = true;
+    impl->num_kv_pages = paged_cfg.num_kv_pages;
+    impl->max_pages_per_seq = (max_ctx + kPageSize - 1) / kPageSize;
+    impl->num_gdn_ckpts = paged_cfg.num_gdn_ckpts;
+    impl->max_prefill_tokens = std::max(64, paged_cfg.max_chunk);
+  }
 
   if (auto s = upload_tensor(sf, "model.language_model.embed_tokens.weight", impl->embed_w); !s.ok()) return s;
   if (auto s = upload_tensor(sf, "model.language_model.norm.weight", impl->final_norm_w); !s.ok()) return s;
@@ -2017,7 +2368,9 @@ Result<std::unique_ptr<Qwen35CudaEngine>> Qwen35CudaEngine::load(
   impl->k_caches.resize(kFullLayers);
   impl->v_caches.resize(kFullLayers);
   for (int i = 0; i < kFullLayers; ++i) {
-    size_t kv_bytes = static_cast<size_t>(max_seqs) * max_ctx * kKvHeads * kHeadDim * 2;
+    size_t kv_bytes = impl->is_paged
+                          ? (static_cast<size_t>(impl->num_kv_pages) * kPageSize * kKvHeads * kHeadDim * 2)
+                          : (static_cast<size_t>(max_seqs) * max_ctx * kKvHeads * kHeadDim * 2);
     auto kb = CudaBuffer::alloc_zeroed(kv_bytes);
     auto vb = CudaBuffer::alloc_zeroed(kv_bytes);
     if (!kb.ok()) return kb.status();
@@ -2034,6 +2387,23 @@ Result<std::unique_ptr<Qwen35CudaEngine>> Qwen35CudaEngine::load(
     if (!cb.ok()) return cb.status();
     impl->gdn_states[i] = std::move(sb.value());
     impl->conv_states[i] = std::move(cb.value());
+  }
+  if (impl->is_paged) {
+    auto pt = CudaBuffer::alloc_zeroed(static_cast<size_t>(max_seqs) * impl->max_pages_per_seq * 4);
+    if (!pt.ok()) return pt.status();
+    impl->d_page_tables = std::move(pt.value());
+    if (impl->num_gdn_ckpts > 0) {
+      impl->gdn_ckpts.resize(kGdnLayers);
+      impl->conv_ckpts.resize(kGdnLayers);
+      for (int i = 0; i < kGdnLayers; ++i) {
+        auto sb = CudaBuffer::alloc_zeroed(static_cast<size_t>(impl->num_gdn_ckpts) * kLinHeads * kLinDim * kLinDim * 4);
+        auto cb = CudaBuffer::alloc_zeroed(static_cast<size_t>(impl->num_gdn_ckpts) * 6144 * 4 * 2);
+        if (!sb.ok()) return sb.status();
+        if (!cb.ok()) return cb.status();
+        impl->gdn_ckpts[i] = std::move(sb.value());
+        impl->conv_ckpts[i] = std::move(cb.value());
+      }
+    }
   }
 
   // Allocate reusable workspaces (sized for max_prefill_tokens = 2048).
@@ -2066,8 +2436,8 @@ Result<std::unique_ptr<Qwen35CudaEngine>> Qwen35CudaEngine::load(
   if (auto s = alloc_into(impl->d_silu, MT * kInter * 2); !s.ok()) return s;
   if (auto s = alloc_into(impl->d_mlp_out, MT * kH * 2); !s.ok()) return s;
   if (auto s = alloc_into(impl->d_logits, static_cast<size_t>(max_seqs) * kVocab * 2); !s.ok()) return s;
-  if (auto s = alloc_into(impl->d_attn_partial_o, static_cast<size_t>(max_seqs) * kQHeads * 8 * kHeadDim * 4); !s.ok()) return s;
-  if (auto s = alloc_into(impl->d_attn_partial_ml, static_cast<size_t>(max_seqs) * kQHeads * 8 * 2 * 4); !s.ok()) return s;
+  if (auto s = alloc_into(impl->d_attn_partial_o, static_cast<size_t>(max_seqs) * kQHeads * kMaxDecodeSplits * kHeadDim * 4); !s.ok()) return s;
+  if (auto s = alloc_into(impl->d_attn_partial_ml, static_cast<size_t>(max_seqs) * kQHeads * kMaxDecodeSplits * 2 * 4); !s.ok()) return s;
   if (auto s = alloc_into(impl->d_argmax_val, static_cast<size_t>(max_seqs) * kArgmaxBlocks * 4); !s.ok()) return s;
   if (auto s = alloc_into(impl->d_argmax_idx, static_cast<size_t>(max_seqs) * kArgmaxBlocks * 4); !s.ok()) return s;
   if (auto s = alloc_into(impl->d_gdn_in_all, MT * 8224 * 2); !s.ok()) return s;
@@ -2092,21 +2462,28 @@ Result<std::unique_ptr<Qwen35CudaEngine>> Qwen35CudaEngine::load(
   if (auto s = alloc_into(impl->d_cw_U, cw_htd_bf16); !s.ok()) return s;
   if (auto s = alloc_into(impl->d_cw_H_snap, static_cast<size_t>(kLinHeads) * max_nc * kLinDim * kLinDim * 2); !s.ok()) return s;
   if (auto s = alloc_into(impl->d_cw_O, cw_htd_bf16); !s.ok()) return s;
-  // Tensor Core Grouped-GQA prefill attention workspaces (max T = 1024)
-  constexpr size_t kMaxAttnT = 1024;
-  if (auto s = alloc_into(impl->d_attn_q_grp, static_cast<size_t>(kQHeads) * kMaxAttnT * kHeadDim * 2); !s.ok()) return s;
-  if (auto s = alloc_into(impl->d_attn_k_grp, static_cast<size_t>(kKvHeads) * kMaxAttnT * kHeadDim * 2); !s.ok()) return s;
-  if (auto s = alloc_into(impl->d_attn_v_grp, static_cast<size_t>(kKvHeads) * kMaxAttnT * kHeadDim * 2); !s.ok()) return s;
-  if (auto s = alloc_into(impl->d_attn_o_grp, static_cast<size_t>(kQHeads) * kMaxAttnT * kHeadDim * 2); !s.ok()) return s;
-  if (auto s = alloc_into(impl->d_attn_scores_f32, static_cast<size_t>(kQHeads) * kMaxAttnT * kMaxAttnT * 4); !s.ok()) return s;
-  if (auto s = alloc_into(impl->d_attn_probs_bf16, static_cast<size_t>(kQHeads) * kMaxAttnT * kMaxAttnT * 2); !s.ok()) return s;
+  // Tensor Core Grouped-GQA prefill attention workspaces
+  const size_t max_attn_q = impl->is_paged ? MT : 1024ull;
+  const size_t max_attn_kv = impl->is_paged ? static_cast<size_t>(kAttnKvTile) : 1024ull;
+  if (auto s = alloc_into(impl->d_attn_q_grp, static_cast<size_t>(kQHeads) * max_attn_q * kHeadDim * 2); !s.ok()) return s;
+  if (auto s = alloc_into(impl->d_attn_k_grp, static_cast<size_t>(kKvHeads) * max_attn_kv * kHeadDim * 2); !s.ok()) return s;
+  if (auto s = alloc_into(impl->d_attn_v_grp, static_cast<size_t>(kKvHeads) * max_attn_kv * kHeadDim * 2); !s.ok()) return s;
+  if (auto s = alloc_into(impl->d_attn_o_grp, static_cast<size_t>(kQHeads) * max_attn_q * kHeadDim * 2); !s.ok()) return s;
+  if (auto s = alloc_into(impl->d_attn_scores_f32, static_cast<size_t>(kQHeads) * max_attn_q * max_attn_kv * 4); !s.ok()) return s;
+  if (auto s = alloc_into(impl->d_attn_probs_bf16, static_cast<size_t>(kQHeads) * max_attn_q * max_attn_kv * 2); !s.ok()) return s;
+  if (impl->is_paged) {
+    if (auto s = alloc_into(impl->d_attn_o_acc_f32, static_cast<size_t>(kQHeads) * max_attn_q * kHeadDim * 4); !s.ok()) return s;
+    if (auto s = alloc_into(impl->d_attn_m_acc, static_cast<size_t>(kQHeads) * max_attn_q * 4); !s.ok()) return s;
+    if (auto s = alloc_into(impl->d_attn_l_acc, static_cast<size_t>(kQHeads) * max_attn_q * 4); !s.ok()) return s;
+    if (auto s = alloc_into(impl->d_attn_alpha, static_cast<size_t>(kQHeads) * max_attn_q * 4); !s.ok()) return s;
+  }
 
   std::unique_ptr<Qwen35CudaEngine> eng(new Qwen35CudaEngine(std::move(impl)));
   eng->kcfg_ = kcfg;
   return Result<std::unique_ptr<Qwen35CudaEngine>>(std::move(eng));
 }
 
-Status Qwen35CudaEngine::reset_slot(int slot_id) {
+Status Qwen35CudaEngine::reset_slot_async(int slot_id) {
   if (slot_id < 0 || slot_id >= impl_->max_seqs) {
     return Status::Error(ErrorCode::InvalidArg, "slot_id out of range");
   }
@@ -2117,7 +2494,76 @@ Status Qwen35CudaEngine::reset_slot(int slot_id) {
     cudaMemsetAsync(static_cast<uint8_t*>(impl_->gdn_states[i].ptr) + slot_id * gdn_stride, 0, gdn_stride, cs);
     cudaMemsetAsync(static_cast<uint8_t*>(impl_->conv_states[i].ptr) + slot_id * conv_stride, 0, conv_stride, cs);
   }
+  return Status::Ok();
+}
+
+Status Qwen35CudaEngine::reset_slot(int slot_id) {
+  if (auto s = reset_slot_async(slot_id); !s.ok()) return s;
   return ctx_->synchronize();
+}
+
+Status Qwen35CudaEngine::save_gdn_checkpoint(int slot_id, int ckpt_id) {
+  if (slot_id < 0 || slot_id >= impl_->max_seqs || ckpt_id < 0 || ckpt_id >= impl_->num_gdn_ckpts) {
+    return Status::Error(ErrorCode::InvalidArg, "save_gdn_checkpoint index out of range");
+  }
+  auto cs = static_cast<cudaStream_t>(ctx_->stream());
+  const size_t gdn_stride = static_cast<size_t>(kLinHeads) * kLinDim * kLinDim * 4;
+  const size_t conv_stride = static_cast<size_t>(6144) * 4 * 2;
+  for (int i = 0; i < kGdnLayers; ++i) {
+    cudaMemcpyAsync(static_cast<uint8_t*>(impl_->gdn_ckpts[i].ptr) + ckpt_id * gdn_stride,
+                    static_cast<const uint8_t*>(impl_->gdn_states[i].ptr) + slot_id * gdn_stride,
+                    gdn_stride, cudaMemcpyDeviceToDevice, cs);
+    cudaMemcpyAsync(static_cast<uint8_t*>(impl_->conv_ckpts[i].ptr) + ckpt_id * conv_stride,
+                    static_cast<const uint8_t*>(impl_->conv_states[i].ptr) + slot_id * conv_stride,
+                    conv_stride, cudaMemcpyDeviceToDevice, cs);
+  }
+  return Status::Ok();
+}
+
+Status Qwen35CudaEngine::restore_gdn_checkpoint(int slot_id, int ckpt_id) {
+  if (slot_id < 0 || slot_id >= impl_->max_seqs || ckpt_id < 0 || ckpt_id >= impl_->num_gdn_ckpts) {
+    return Status::Error(ErrorCode::InvalidArg, "restore_gdn_checkpoint index out of range");
+  }
+  auto cs = static_cast<cudaStream_t>(ctx_->stream());
+  const size_t gdn_stride = static_cast<size_t>(kLinHeads) * kLinDim * kLinDim * 4;
+  const size_t conv_stride = static_cast<size_t>(6144) * 4 * 2;
+  for (int i = 0; i < kGdnLayers; ++i) {
+    cudaMemcpyAsync(static_cast<uint8_t*>(impl_->gdn_states[i].ptr) + slot_id * gdn_stride,
+                    static_cast<const uint8_t*>(impl_->gdn_ckpts[i].ptr) + ckpt_id * gdn_stride,
+                    gdn_stride, cudaMemcpyDeviceToDevice, cs);
+    cudaMemcpyAsync(static_cast<uint8_t*>(impl_->conv_states[i].ptr) + slot_id * conv_stride,
+                    static_cast<const uint8_t*>(impl_->conv_ckpts[i].ptr) + ckpt_id * conv_stride,
+                    conv_stride, cudaMemcpyDeviceToDevice, cs);
+  }
+  return Status::Ok();
+}
+
+Status Qwen35CudaEngine::set_page_table(int slot_id, const std::vector<int32_t>& pages) {
+  if (!impl_->is_paged || slot_id < 0 || slot_id >= impl_->max_seqs ||
+      static_cast<int>(pages.size()) > impl_->max_pages_per_seq) {
+    return Status::Error(ErrorCode::InvalidArg, "set_page_table out of range");
+  }
+  if (pages.empty()) return Status::Ok();
+  auto cs = static_cast<cudaStream_t>(ctx_->stream());
+  auto* dst = static_cast<int32_t*>(impl_->d_page_tables.ptr) + static_cast<size_t>(slot_id) * impl_->max_pages_per_seq;
+  if (cudaMemcpyAsync(dst, pages.data(), pages.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+    return Status::Error(ErrorCode::IoError, "cudaMemcpyAsync page_table failed");
+  }
+  return Status::Ok();
+}
+
+Status Qwen35CudaEngine::set_page_entry(int slot_id, int logical_page, int32_t physical_page) {
+  if (!impl_->is_paged || slot_id < 0 || slot_id >= impl_->max_seqs ||
+      logical_page < 0 || logical_page >= impl_->max_pages_per_seq) {
+    return Status::Error(ErrorCode::InvalidArg, "set_page_entry out of range");
+  }
+  auto cs = static_cast<cudaStream_t>(ctx_->stream());
+  auto* dst = static_cast<int32_t*>(impl_->d_page_tables.ptr) +
+              static_cast<size_t>(slot_id) * impl_->max_pages_per_seq + logical_page;
+  if (cudaMemcpyAsync(dst, &physical_page, sizeof(int32_t), cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+    return Status::Error(ErrorCode::IoError, "cudaMemcpyAsync page_entry failed");
+  }
+  return Status::Ok();
 }
 
 Status Qwen35CudaEngine::prefill(int slot_id, const std::vector<int32_t>& token_ids, int start_pos,
