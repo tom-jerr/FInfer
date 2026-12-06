@@ -12,6 +12,8 @@ add_library(finfer_core STATIC
   src/core/json.cpp
   src/core/state_pool.cpp
   src/core/prefix_cache.cpp
+  src/core/parallel_topology.cpp
+  src/core/scheduler.cpp
 )
 target_include_directories(finfer_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_definitions(finfer_core PUBLIC FINFER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -29,3 +31,4 @@ endfunction()
 finfer_add_test(test_json_and_types tests/test_json_and_types.cpp finfer_core)
 finfer_add_test(test_state_pool tests/test_state_pool.cpp finfer_core)
 finfer_add_test(test_prefix_cache tests/test_prefix_cache.cpp finfer_core)
+finfer_add_test(test_scheduler tests/test_scheduler.cpp finfer_core)
