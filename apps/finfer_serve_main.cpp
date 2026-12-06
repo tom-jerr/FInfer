@@ -43,12 +43,17 @@ int run_worker_process(const std::string& sock_path, const std::string& weights_
 
   auto& ch = ch_res.value();
   while (true) {
-    auto ord = ch.worker_wait_order();
+    auto ord_res = ch.worker_wait_order();
+    if (!ord_res.ok()) {
+      std::cerr << "[worker] exiting: " << ord_res.status().message << "\n";
+      return 0;
+    }
+    const auto& ord = ord_res.value();
     finfer::runtime::ShmAnswer ans{};
     ans.step_id = ord.step_id;
     auto t0 = std::chrono::steady_clock::now();
     if (ord.op == finfer::runtime::ShmOpCode::Shutdown) {
-      ch.worker_post_answer(ans);
+      (void)ch.worker_post_answer(ans);
       return 0;
     } else if (ord.op == finfer::runtime::ShmOpCode::ResetSlot) {
       auto st = eng.reset_slot(ord.slot_id);
@@ -81,13 +86,20 @@ int run_worker_process(const std::string& sock_path, const std::string& weights_
       }
     }
     ans.elapsed_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-    ch.worker_post_answer(ans);
+    if (auto ps = ch.worker_post_answer(ans); !ps.ok()) {
+      std::cerr << "[worker] post answer failed: " << ps.message << "\n";
+      return 1;
+    }
   }
 }
 
 void send_http(int fd, int code, const std::string& body) {
+  const char* reason = (code == 200) ? " OK"
+                     : (code == 503) ? " Service Unavailable"
+                     : (code == 500) ? " Internal Server Error"
+                                     : " Bad Request";
   std::ostringstream os;
-  os << "HTTP/1.1 " << code << (code == 200 ? " OK" : " Bad Request") << "\r\n"
+  os << "HTTP/1.1 " << code << reason << "\r\n"
      << "Content-Type: application/json\r\n"
      << "Content-Length: " << body.size() << "\r\n"
      << "Connection: close\r\n\r\n"
@@ -102,6 +114,7 @@ int main(int argc, char** argv) {
   std::string weights = "/home/lzy/models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors";
   int port = 18080;
   int gpu = 0;
+  int ipc_timeout_ms = 30000;
   bool optimized = true;
 
   for (int i = 1; i < argc; ++i) {
@@ -109,6 +122,7 @@ int main(int argc, char** argv) {
     if (a == "--weights" && i + 1 < argc) weights = argv[++i];
     else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
     else if (a == "--gpu" && i + 1 < argc) gpu = std::stoi(argv[++i]);
+    else if (a == "--ipc-timeout-ms" && i + 1 < argc) ipc_timeout_ms = std::stoi(argv[++i]);
     else if (a == "--baseline") optimized = false;
     else if (a == "--optimized") optimized = true;
   }
@@ -132,19 +146,37 @@ int main(int argc, char** argv) {
 
   // One-process-per-card: fork GPU worker process!
   pid_t worker_pid = fork();
+  if (worker_pid < 0) {
+    std::cerr << "fork() failed\n";
+    return 1;
+  }
   if (worker_pid == 0) {
     ::close(lfd.value());
     return run_worker_process(sock, weights, gpu, kcfg);
   }
+  ch.set_peer_pid(worker_pid);
 
-  auto wfd = finfer::runtime::uds_accept_one(lfd.value());
-  if (!wfd.ok()) return 1;
+  auto wfd = finfer::runtime::uds_accept_one(lfd.value(), ipc_timeout_ms);
+  if (!wfd.ok()) {
+    std::cerr << "worker handshake accept failed: " << wfd.status().message << "\n";
+    ::close(lfd.value());
+    ::unlink(sock.c_str());
+    return 1;
+  }
   finfer::runtime::uds_send_str(wfd.value(), shm);
-  auto ack = finfer::runtime::uds_recv_str(wfd.value());
+  auto ack = finfer::runtime::uds_recv_str(wfd.value(), ipc_timeout_ms);
   ::close(wfd.value());
   ::close(lfd.value());
   ::unlink(sock.c_str());
-  if (!ack.ok() || ack.value() != "READY") return 1;
+  if (!ack.ok() || ack.value() != "READY") {
+    std::cerr << "worker READY failed: " << (ack.ok() ? ack.value() : ack.status().message) << "\n";
+    return 1;
+  }
+
+  auto ipc_call = [&](const finfer::runtime::ShmOrder& ord) -> finfer::Result<finfer::runtime::ShmAnswer> {
+    if (auto s = ch.head_submit(ord, ipc_timeout_ms); !s.ok()) return s;
+    return ch.head_wait_answer(ipc_timeout_ms);
+  };
 
   // Bind pure-C++ POSIX HTTP server (zero Python GIL)
   std::signal(SIGINT, handle_sig);
@@ -169,6 +201,7 @@ int main(int argc, char** argv) {
   uint64_t step_id = 1;
   uint64_t total_reqs = 0;
 
+  // ponytail: single-connection accept loop; upgrade to epoll + finfer-agentx continuous batching for multi-client HTTP.
   while (!g_stop) {
     int cfd = ::accept(sfd, nullptr, nullptr);
     if (cfd < 0) continue;
@@ -182,7 +215,11 @@ int main(int argc, char** argv) {
     std::string req_str(buf, static_cast<size_t>(n));
 
     if (req_str.rfind("GET /health", 0) == 0) {
-      send_http(cfd, 200, R"({"status":"ok","engine":"finfer-serve","model":"qwen35-0.8b"})");
+      if (ch.peer_dead()) {
+        send_http(cfd, 503, R"({"status":"unhealthy","error":"worker_dead"})");
+      } else {
+        send_http(cfd, 200, R"({"status":"ok","engine":"finfer-serve","model":"qwen35-0.8b"})");
+      }
     } else if (req_str.rfind("GET /v1/models", 0) == 0) {
       send_http(cfd, 200, R"({"object":"list","data":[{"id":"qwen35-0.8b","object":"model"}]})");
     } else if (req_str.rfind("POST /v1/completions", 0) == 0) {
@@ -201,13 +238,24 @@ int main(int argc, char** argv) {
         }
         int max_tokens = obj.contains("max_tokens") ? static_cast<int>(obj["max_tokens"].as_int(12)) : 12;
 
+        auto fail_ipc = [&](const finfer::Status& st) {
+          finfer::JsonValue::Object err;
+          err["error"] = st.message;
+          send_http(cfd, 503, finfer::dump_json(finfer::JsonValue(std::move(err))));
+          if (ch.peer_dead()) g_stop = 1;
+        };
+
         // 1. Reset slot 0
         finfer::runtime::ShmOrder reset_ord{};
         reset_ord.step_id = step_id++;
         reset_ord.op = finfer::runtime::ShmOpCode::ResetSlot;
         reset_ord.slot_id = 0;
-        ch.head_submit(reset_ord);
-        ch.head_wait_answer();
+        auto reset_res = ipc_call(reset_ord);
+        if (!reset_res.ok()) {
+          fail_ipc(reset_res.status());
+          ::close(cfd);
+          continue;
+        }
 
         // 2. Prefill prompt
         finfer::runtime::ShmOrder pref_ord{};
@@ -217,8 +265,13 @@ int main(int argc, char** argv) {
         pref_ord.start_pos = 0;
         pref_ord.num_tokens = static_cast<int32_t>(std::min<size_t>(prompt_ids.size(), finfer::runtime::kIpcMaxTokens));
         for (int i = 0; i < pref_ord.num_tokens; ++i) pref_ord.token_ids[i] = prompt_ids[i];
-        ch.head_submit(pref_ord);
-        auto pref_ans = ch.head_wait_answer();
+        auto pref_res = ipc_call(pref_ord);
+        if (!pref_res.ok()) {
+          fail_ipc(pref_res.status());
+          ::close(cfd);
+          continue;
+        }
+        const auto& pref_ans = pref_res.value();
         double ttft_ms = pref_ans.elapsed_us / 1000.0;
 
         std::vector<int32_t> out_ids;
@@ -227,6 +280,7 @@ int main(int argc, char** argv) {
         // 3. Decode loop (CUDA-Graphed via SHM IPC!)
         double decode_us_sum = 0.0;
         int pos = pref_ord.num_tokens;
+        bool decode_ok = true;
         for (int s = 1; s < max_tokens && !out_ids.empty(); ++s) {
           finfer::runtime::ShmOrder dec_ord{};
           dec_ord.step_id = step_id++;
@@ -235,10 +289,19 @@ int main(int argc, char** argv) {
           dec_ord.slots[0] = 0;
           dec_ord.token_ids[0] = out_ids.back();
           dec_ord.positions[0] = pos++;
-          ch.head_submit(dec_ord);
-          auto dec_ans = ch.head_wait_answer();
+          auto dec_res = ipc_call(dec_ord);
+          if (!dec_res.ok()) {
+            fail_ipc(dec_res.status());
+            decode_ok = false;
+            break;
+          }
+          const auto& dec_ans = dec_res.value();
           decode_us_sum += dec_ans.elapsed_us;
           if (dec_ans.count > 0) out_ids.push_back(dec_ans.out_tokens[0]);
+        }
+        if (!decode_ok) {
+          ::close(cfd);
+          continue;
         }
         double tpot_ms = (max_tokens > 1) ? (decode_us_sum / 1000.0 / (max_tokens - 1)) : 0.0;
         ++total_reqs;
@@ -260,10 +323,14 @@ int main(int argc, char** argv) {
   }
 
   ::close(sfd);
-  finfer::runtime::ShmOrder bye{};
-  bye.op = finfer::runtime::ShmOpCode::Shutdown;
-  ch.head_submit(bye);
-  ch.head_wait_answer();
+  if (!ch.peer_dead()) {
+    finfer::runtime::ShmOrder bye{};
+    bye.op = finfer::runtime::ShmOpCode::Shutdown;
+    if (ch.head_submit(bye, 2000).ok()) {
+      (void)ch.head_wait_answer(2000);
+    }
+  }
+  ch.close();
   int st = 0;
   waitpid(worker_pid, &st, 0);
   return 0;

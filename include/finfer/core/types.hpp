@@ -18,6 +18,7 @@ enum class ErrorCode {
   VerifyFailed,
   IoError,
   NotSupported,
+  Timeout,
 };
 
 inline std::ostream& operator<<(std::ostream& os, ErrorCode c) {
@@ -29,6 +30,7 @@ inline std::ostream& operator<<(std::ostream& os, ErrorCode c) {
     case ErrorCode::VerifyFailed: return os << "VerifyFailed";
     case ErrorCode::IoError: return os << "IoError";
     case ErrorCode::NotSupported: return os << "NotSupported";
+    case ErrorCode::Timeout: return os << "Timeout";
   }
   return os << "Unknown";
 }

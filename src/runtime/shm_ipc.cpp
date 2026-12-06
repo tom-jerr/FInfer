@@ -1,21 +1,58 @@
 #include "finfer/runtime/shm_ipc.hpp"
 
+#include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
 namespace finfer::runtime {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+Status wait_fd_readable(int fd, int timeout_ms, const char* op) {
+  pollfd pfd{};
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  auto deadline = (timeout_ms >= 0) ? (Clock::now() + std::chrono::milliseconds(timeout_ms))
+                                    : Clock::time_point::max();
+  while (true) {
+    int rem = -1;
+    if (timeout_ms >= 0) {
+      auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+      if (ms <= 0) return Status::Error(ErrorCode::Timeout, std::string(op) + " timed out");
+      rem = static_cast<int>(ms);
+    }
+    int r = ::poll(&pfd, 1, rem);
+    if (r > 0) return Status::Ok();
+    if (r == 0) return Status::Error(ErrorCode::Timeout, std::string(op) + " timed out");
+    if (errno == EINTR) continue;
+    return Status::Error(ErrorCode::IoError, std::string(op) + " poll failed: " + std::strerror(errno));
+  }
+}
+
+}  // namespace
 
 ShmIpcChannel::~ShmIpcChannel() { cleanup(); }
 
 ShmIpcChannel::ShmIpcChannel(ShmIpcChannel&& o) noexcept
-    : shm_name_(std::move(o.shm_name_)), owner_(o.owner_), blk_(o.blk_), local_seq_(o.local_seq_) {
+    : shm_name_(std::move(o.shm_name_)),
+      owner_(o.owner_),
+      peer_dead_(o.peer_dead_),
+      cached_peer_pid_(o.cached_peer_pid_),
+      blk_(o.blk_) {
   o.blk_ = nullptr;
   o.owner_ = false;
+  o.peer_dead_ = false;
+  o.cached_peer_pid_ = 0;
 }
 
 ShmIpcChannel& ShmIpcChannel::operator=(ShmIpcChannel&& o) noexcept {
@@ -23,19 +60,36 @@ ShmIpcChannel& ShmIpcChannel::operator=(ShmIpcChannel&& o) noexcept {
     cleanup();
     shm_name_ = std::move(o.shm_name_);
     owner_ = o.owner_;
+    peer_dead_ = o.peer_dead_;
+    cached_peer_pid_ = o.cached_peer_pid_;
     blk_ = o.blk_;
-    local_seq_ = o.local_seq_;
     o.blk_ = nullptr;
     o.owner_ = false;
+    o.peer_dead_ = false;
+    o.cached_peer_pid_ = 0;
   }
   return *this;
 }
 
+void ShmIpcChannel::close() {
+  if (blk_ && blk_ != MAP_FAILED) {
+    blk_->closed.store(1, std::memory_order_release);
+  }
+}
+
 void ShmIpcChannel::cleanup() {
+  close();
   if (blk_ && blk_ != MAP_FAILED) munmap(blk_, sizeof(ShmChannelBlock));
   if (owner_ && !shm_name_.empty()) shm_unlink(shm_name_.c_str());
   blk_ = nullptr;
   owner_ = false;
+}
+
+void ShmIpcChannel::set_peer_pid(int32_t pid) {
+  cached_peer_pid_ = pid;
+  if (blk_ && owner_ && pid > 0) {
+    blk_->worker_pid.store(pid, std::memory_order_release);
+  }
 }
 
 Result<ShmIpcChannel> ShmIpcChannel::create_head(const std::string& shm_name) {
@@ -54,6 +108,7 @@ Result<ShmIpcChannel> ShmIpcChannel::create_head(const std::string& shm_name) {
     return Status::Error(ErrorCode::IoError, "mmap shm failed");
   }
   auto* blk = new (ptr) ShmChannelBlock();
+  blk->head_pid.store(static_cast<int32_t>(getpid()), std::memory_order_release);
   ShmIpcChannel ch;
   ch.shm_name_ = shm_name;
   ch.owner_ = true;
@@ -67,40 +122,145 @@ Result<ShmIpcChannel> ShmIpcChannel::attach_worker(const std::string& shm_name) 
   void* ptr = mmap(nullptr, sizeof(ShmChannelBlock), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   ::close(fd);
   if (ptr == MAP_FAILED) return Status::Error(ErrorCode::IoError, "mmap worker shm failed");
+  auto* blk = static_cast<ShmChannelBlock*>(ptr);
+  blk->worker_pid.store(static_cast<int32_t>(getpid()), std::memory_order_release);
   ShmIpcChannel ch;
   ch.shm_name_ = shm_name;
   ch.owner_ = false;
-  ch.blk_ = static_cast<ShmChannelBlock*>(ptr);
+  ch.blk_ = blk;
+  ch.cached_peer_pid_ = blk->head_pid.load(std::memory_order_acquire);
   return ch;
 }
 
-void ShmIpcChannel::head_submit(const ShmOrder& ord) {
-  blk_->order = ord;
-  ++local_seq_;
-  blk_->order_seq.store(local_seq_, std::memory_order_release);
-}
-
-ShmAnswer ShmIpcChannel::head_wait_answer() {
-  int spins = 0;
-  while (blk_->answer_seq.load(std::memory_order_acquire) < local_seq_) {
-    if (++spins > 2000) std::this_thread::yield();
+Status ShmIpcChannel::check_peer_alive() {
+  if (!blk_) return Status::Error(ErrorCode::InvalidArg, "shm channel not initialized");
+  if (peer_dead_) return Status::Error(ErrorCode::IoError, "ipc peer already dead");
+  if (blk_->closed.load(std::memory_order_acquire) != 0) {
+    peer_dead_ = true;
+    return Status::Error(ErrorCode::IoError, "ipc channel closed by peer");
   }
-  return blk_->answer;
-}
-
-ShmOrder ShmIpcChannel::worker_wait_order() {
-  uint64_t next = local_seq_ + 1;
-  int spins = 0;
-  while (blk_->order_seq.load(std::memory_order_acquire) < next) {
-    if (++spins > 2000) std::this_thread::yield();
+  int32_t pid = cached_peer_pid_;
+  if (pid <= 0) {
+    pid = owner_ ? blk_->worker_pid.load(std::memory_order_acquire)
+                 : blk_->head_pid.load(std::memory_order_acquire);
+    if (pid > 0) cached_peer_pid_ = pid;
   }
-  local_seq_ = next;
-  return blk_->order;
+  if (pid <= 0) return Status::Ok();
+
+  if (owner_) {
+    // Check child process first via waitpid(WNOHANG) so zombies are detected and reaped immediately.
+    int st = 0;
+    pid_t r = ::waitpid(static_cast<pid_t>(pid), &st, WNOHANG);
+    if (r == static_cast<pid_t>(pid)) {
+      peer_dead_ = true;
+      blk_->closed.store(1, std::memory_order_release);
+      if (WIFSIGNALED(st)) {
+        return Status::Error(ErrorCode::IoError, "worker crashed with signal " + std::to_string(WTERMSIG(st)));
+      }
+      return Status::Error(ErrorCode::IoError, "worker exited unexpectedly with status " + std::to_string(WEXITSTATUS(st)));
+    }
+    if (r == 0) return Status::Ok();
+    // ECHILD: peer is not our direct child (e.g. thread or external process) -> fallback to kill(0).
+    if (errno != ECHILD) return Status::Ok();
+  }
+  if (::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH) {
+    peer_dead_ = true;
+    blk_->closed.store(1, std::memory_order_release);
+    return Status::Error(ErrorCode::IoError, owner_ ? "worker process vanished" : "head process vanished");
+  }
+  return Status::Ok();
 }
 
-void ShmIpcChannel::worker_post_answer(const ShmAnswer& ans) {
-  blk_->answer = ans;
-  blk_->answer_seq.store(local_seq_, std::memory_order_release);
+namespace {
+
+// Fast spin -> yield (keeps ~3us lockstep latency) -> low-CPU sleep with periodic liveness & timeout checks.
+template <typename ReadyFn, typename LivenessFn>
+Status wait_until(ReadyFn&& ready, LivenessFn&& check_alive, int timeout_ms, const char* what) {
+  for (int spin = 0; spin < 4000; ++spin) {
+    if (ready()) return Status::Ok();
+  }
+  auto start = Clock::now();
+  int poll_cnt = 0;
+  while (!ready()) {
+    if ((poll_cnt & 15) == 0) {
+      if (auto s = check_alive(); !s.ok()) {
+        if (ready()) return Status::Ok();
+        return s;
+      }
+      if (timeout_ms >= 0) {
+        auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+        if (elapsed_ms >= timeout_ms) {
+          return Status::Error(ErrorCode::Timeout, std::string(what) + " timed out after " +
+                                                       std::to_string(timeout_ms) + "ms");
+        }
+      }
+    }
+    if (poll_cnt++ < 128) {
+      std::this_thread::yield();
+    } else {
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+  }
+  return Status::Ok();
+}
+
+}  // namespace
+
+Status ShmIpcChannel::head_submit(const ShmOrder& ord, int timeout_ms) {
+  if (!blk_) return Status::Error(ErrorCode::InvalidArg, "shm channel not initialized");
+  if (peer_dead_ || blk_->closed.load(std::memory_order_acquire) != 0) {
+    peer_dead_ = true;
+    return Status::Error(ErrorCode::IoError, "ipc channel closed or worker dead");
+  }
+  const uint64_t head = blk_->order_head.load(std::memory_order_relaxed);
+  auto st = wait_until(
+      [&]() { return (head - blk_->order_tail.load(std::memory_order_acquire)) < kIpcRingCap; },
+      [&]() { return check_peer_alive(); }, timeout_ms, "head_submit");
+  if (!st.ok()) return st;
+  blk_->orders[head & kIpcRingMask] = ord;
+  blk_->order_head.store(head + 1, std::memory_order_release);
+  return Status::Ok();
+}
+
+Result<ShmAnswer> ShmIpcChannel::head_wait_answer(int timeout_ms) {
+  if (!blk_) return Status::Error(ErrorCode::InvalidArg, "shm channel not initialized");
+  const uint64_t tail = blk_->answer_tail.load(std::memory_order_relaxed);
+  auto st = wait_until(
+      [&]() { return blk_->answer_head.load(std::memory_order_acquire) > tail; },
+      [&]() { return check_peer_alive(); }, timeout_ms, "head_wait_answer");
+  if (!st.ok()) return st;
+  ShmAnswer ans = blk_->answers[tail & kIpcRingMask];
+  blk_->answer_tail.store(tail + 1, std::memory_order_release);
+  return ans;
+}
+
+Result<ShmOrder> ShmIpcChannel::worker_wait_order(int timeout_ms) {
+  if (!blk_) return Status::Error(ErrorCode::InvalidArg, "shm channel not initialized");
+  const uint64_t tail = blk_->order_tail.load(std::memory_order_relaxed);
+  auto st = wait_until(
+      [&]() { return blk_->order_head.load(std::memory_order_acquire) > tail; },
+      [&]() { return check_peer_alive(); }, timeout_ms, "worker_wait_order");
+  if (!st.ok()) return st;
+  ShmOrder ord = blk_->orders[tail & kIpcRingMask];
+  blk_->order_tail.store(tail + 1, std::memory_order_release);
+  return ord;
+}
+
+Status ShmIpcChannel::worker_post_answer(const ShmAnswer& ans, int timeout_ms) {
+  if (!blk_) return Status::Error(ErrorCode::InvalidArg, "shm channel not initialized");
+  if (peer_dead_ || blk_->closed.load(std::memory_order_acquire) != 0) {
+    peer_dead_ = true;
+    return Status::Error(ErrorCode::IoError, "ipc channel closed or head dead");
+  }
+  const uint64_t head = blk_->answer_head.load(std::memory_order_relaxed);
+  auto st = wait_until(
+      [&]() { return (head - blk_->answer_tail.load(std::memory_order_acquire)) < kIpcRingCap; },
+      [&]() { return check_peer_alive(); }, timeout_ms, "worker_post_answer");
+  if (!st.ok()) return st;
+  blk_->answers[head & kIpcRingMask] = ans;
+  blk_->answer_head.store(head + 1, std::memory_order_release);
+  return Status::Ok();
 }
 
 Result<int> uds_listen(const std::string& sock_path) {
@@ -117,7 +277,8 @@ Result<int> uds_listen(const std::string& sock_path) {
   return fd;
 }
 
-Result<int> uds_accept_one(int listen_fd) {
+Result<int> uds_accept_one(int listen_fd, int timeout_ms) {
+  if (auto s = wait_fd_readable(listen_fd, timeout_ms, "uds_accept_one"); !s.ok()) return s;
   int cfd = ::accept(listen_fd, nullptr, nullptr);
   if (cfd < 0) return Status::Error(ErrorCode::IoError, "uds accept failed");
   return cfd;
@@ -145,14 +306,18 @@ Status uds_send_str(int fd, const std::string& msg) {
   return Status::Ok();
 }
 
-Result<std::string> uds_recv_str(int fd) {
+Result<std::string> uds_recv_str(int fd, int timeout_ms) {
+  if (auto s = wait_fd_readable(fd, timeout_ms, "uds_recv_str"); !s.ok()) return s;
   uint32_t len = 0;
   if (::recv(fd, &len, 4, MSG_WAITALL) != 4 || len > (1u << 20)) {
     return Status::Error(ErrorCode::IoError, "uds recv len failed");
   }
   std::string out(len, '\0');
-  if (len > 0 && ::recv(fd, out.data(), len, MSG_WAITALL) != static_cast<ssize_t>(len)) {
-    return Status::Error(ErrorCode::IoError, "uds recv body failed");
+  if (len > 0) {
+    if (auto s = wait_fd_readable(fd, timeout_ms, "uds_recv_body"); !s.ok()) return s;
+    if (::recv(fd, out.data(), len, MSG_WAITALL) != static_cast<ssize_t>(len)) {
+      return Status::Error(ErrorCode::IoError, "uds recv body failed");
+    }
   }
   return out;
 }
