@@ -20,6 +20,7 @@ struct HwSpec {
   double link_alpha_us = 12.0;
   double eager_launch_us = 6.0;
   double graph_launch_us = 15.0;
+  double graph_op_launch_us = 0.0;  // optional per-op graph/inter-kernel tax (calibrated)
   double compute_eff = 0.65;
   double bw_eff = 0.78;
 };

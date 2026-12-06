@@ -40,6 +40,7 @@ target_link_libraries(finfer_sim PUBLIC finfer_graph)
 add_library(finfer_models STATIC
   models/toy_hybrid_moe.cpp
   models/qwen35_35b_a3b.cpp
+  models/qwen35_08b.cpp
 )
 target_include_directories(finfer_models PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(finfer_models PUBLIC finfer_graph)
@@ -66,3 +67,4 @@ finfer_add_test(test_trace_sim tests/test_trace_sim.cpp finfer_sim)
 finfer_add_test(test_reference_models tests/test_reference_models.cpp finfer_sim finfer_models)
 finfer_add_test(test_finfer_sim_cli tests/test_finfer_sim_cli.cpp finfer_core)
 add_dependencies(test_finfer_sim_cli finfer-sim)
+finfer_add_test(test_rtx4060_qwen35_08b_calibration tests/test_rtx4060_qwen35_08b_calibration.cpp finfer_sim finfer_models)

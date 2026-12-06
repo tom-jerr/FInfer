@@ -30,6 +30,7 @@ Result<HwProfile> HwProfile::parse_json_str(std::string_view json_text) {
   if (root.contains("link_alpha_us")) prof.spec.link_alpha_us = root["link_alpha_us"].as_double();
   if (root.contains("eager_launch_us")) prof.spec.eager_launch_us = root["eager_launch_us"].as_double();
   if (root.contains("graph_launch_us")) prof.spec.graph_launch_us = root["graph_launch_us"].as_double();
+  if (root.contains("graph_op_launch_us")) prof.spec.graph_op_launch_us = root["graph_op_launch_us"].as_double();
   if (root.contains("compute_eff")) prof.spec.compute_eff = root["compute_eff"].as_double();
   if (root.contains("bw_eff")) prof.spec.bw_eff = root["bw_eff"].as_double();
 

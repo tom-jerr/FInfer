@@ -39,7 +39,11 @@ OpTimeEstimate CostModel::estimate_op_us(const OpNode& op, const ShapeCtx& ctx, 
   const double kv_sum = static_cast<double>(ctx.kv_tokens_sum);
   const double scale = op.cost.is_moe_routed ? moe_gamma_ : 1.0;
 
-  const double flops = (op.cost.flops_per_token * tokens + op.cost.flops_per_kv_token * kv_sum) * scale;
+  const double attn_pairs =
+      (ctx.tokens > ctx.seqs)
+          ? (0.5 * tokens * kv_sum / std::max(1.0, seqs))
+          : kv_sum;
+  const double flops = (op.cost.flops_per_token * tokens + op.cost.flops_per_kv_token * attn_pairs) * scale;
   const double bytes =
       (static_cast<double>(op.cost.weight_bytes) +
        static_cast<double>(op.cost.act_bytes_per_token) * tokens +
@@ -72,14 +76,16 @@ OpTimeEstimate CostModel::estimate_op_us(const OpNode& op, const ShapeCtx& ctx, 
   double calib_us = 0.0;
   const std::string specific_key =
       std::string(op_kind_name(op.kind)) + ":" + std::string(dtype_name(op.cost.compute_dtype));
-  if (try_interpolate(specific_key, x_key, calib_us) ||
+  if (try_interpolate(op.name, x_key, calib_us) ||
+      try_interpolate(specific_key, x_key, calib_us) ||
       try_interpolate(op_kind_name(op.kind), x_key, calib_us)) {
     est.used_calibration = true;
-    est.total_us = calib_us * static_cast<double>(op.cost.repeat);
+    const double per_op_tax = graph_mode ? sp.graph_op_launch_us : sp.eager_launch_us;
+    est.total_us = (calib_us + per_op_tax) * static_cast<double>(op.cost.repeat);
     return est;
   }
 
-  const double launch_us = graph_mode ? 0.0 : sp.eager_launch_us;
+  const double launch_us = graph_mode ? sp.graph_op_launch_us : sp.eager_launch_us;
   const double single_us = std::max(est.compute_us, est.mem_us) + est.comm_us + launch_us;
   est.compute_us *= static_cast<double>(op.cost.repeat);
   est.mem_us *= static_cast<double>(op.cost.repeat);

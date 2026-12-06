@@ -12,6 +12,7 @@
 #include "finfer/core/scheduler.hpp"
 #include "finfer/sim/parallel_advisor.hpp"
 #include "finfer/sim/trace_driver.hpp"
+#include "models/qwen35_08b.hpp"
 #include "models/qwen35_35b_a3b.hpp"
 #include "models/toy_hybrid_moe.hpp"
 
@@ -20,9 +21,9 @@ namespace {
 void print_usage() {
   std::cerr
       << "Usage:\n"
-      << "  finfer-sim --model <qwen35-35b-a3b|toy-hybrid-moe> [--profile <hw_profile.json>]\n"
+      << "  finfer-sim --model <qwen35-35b-a3b|qwen35-0.8b|toy-hybrid-moe> [--profile <hw_profile.json>]\n"
       << "             --plan [--max-cards 4] [--max-tpot-ms 50] [--target-ctx 4096] [--json]\n"
-      << "  finfer-sim --model <qwen35-35b-a3b|toy-hybrid-moe> [--profile <hw_profile.json>]\n"
+      << "  finfer-sim --model <qwen35-35b-a3b|qwen35-0.8b|toy-hybrid-moe> [--profile <hw_profile.json>]\n"
       << "             --trace <trace.jsonl> [--cards 1] [--attn-tp 1] [--attn-dp 1] [--moe-ep 1]\n"
       << "             [--chunk 2048] [--max-seqs 64] [--num-layers N] [--out-workload <toml>] [--json]\n";
 }
@@ -31,6 +32,11 @@ finfer::ModelGraphFactory make_factory(const std::string& model, std::optional<u
   if (model == "qwen35-35b-a3b") {
     return [num_layers](const finfer::ParallelConfig& cfg) {
       return finfer::models::build_qwen35_35b_a3b_mxfp4(cfg, num_layers);
+    };
+  }
+  if (model == "qwen35-0.8b") {
+    return [num_layers](const finfer::ParallelConfig& cfg) {
+      return finfer::models::build_qwen35_08b_bf16(cfg, num_layers);
     };
   }
   if (model == "toy-hybrid-moe") {
