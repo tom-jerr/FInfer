@@ -485,6 +485,7 @@ int main(int argc, char** argv) {
   std::string model_dir = "/home/lzy/models/qwen3.5-0.8B";
   std::string weights = model_dir + "/model.safetensors-00001-of-00001.safetensors";
   std::string web_root = FINFER_SOURCE_DIR "/web";
+  std::string host = "0.0.0.0";
   int port = 18080;
   int gpu = 0;
   int max_seqs = 16;
@@ -503,6 +504,7 @@ int main(int argc, char** argv) {
       weights = model_dir + "/model.safetensors-00001-of-00001.safetensors";
     } else if (a == "--weights" && i + 1 < argc) weights = argv[++i];
     else if (a == "--web-root" && i + 1 < argc) web_root = argv[++i];
+    else if (a == "--host" && i + 1 < argc) host = argv[++i];
     else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
     else if (a == "--gpu" && i + 1 < argc) gpu = std::stoi(argv[++i]);
     else if (a == "--max-seqs" && i + 1 < argc) max_seqs = std::stoi(argv[++i]);
@@ -514,6 +516,14 @@ int main(int argc, char** argv) {
     else if (a == "--ipc-timeout-ms" && i + 1 < argc) ipc_timeout_ms = std::stoi(argv[++i]);
     else if (a == "--baseline") optimized = false;
     else if (a == "--optimized") optimized = true;
+  }
+
+  // Validate --host early before forking worker and loading GPU weights
+  if (host == "localhost") host = "127.0.0.1";
+  in_addr bind_ip{};
+  if (::inet_pton(AF_INET, host.c_str(), &bind_ip) != 1) {
+    std::cerr << "Invalid --host IPv4 address: " << host << "\n";
+    return 1;
   }
 
   auto t_boot0 = Clock::now();
@@ -617,10 +627,19 @@ int main(int argc, char** argv) {
   ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_addr = bind_ip;
   addr.sin_port = htons(static_cast<uint16_t>(port));
   if (::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(sfd, 128) != 0) {
-    std::cerr << "HTTP bind/listen failed on port " << port << "\n";
+    std::cerr << "HTTP bind/listen failed on " << host << ":" << port
+              << " (" << std::strerror(errno) << ")\n";
+    ::close(sfd);
+    if (!ch.peer_dead()) {
+      finfer::runtime::ShmOrder bye{};
+      bye.op = finfer::runtime::ShmOpCode::Shutdown;
+      if (ch.head_submit(bye, 2000).ok()) (void)ch.head_wait_answer(2000);
+    }
+    ch.close();
+    ::waitpid(worker_pid, nullptr, 0);
     return 1;
   }
   set_nonblocking(sfd);
@@ -635,7 +654,7 @@ int main(int argc, char** argv) {
   sev.data.fd = sfd;
   ::epoll_ctl(epfd, EPOLL_CTL_ADD, sfd, &sev);
 
-  std::cout << "finfer-serve ready on http://127.0.0.1:" << port
+  std::cout << "finfer-serve ready on http://" << host << ":" << port
             << " (model=qwen35-0.8b, worker_pid=" << worker_pid
             << ", epoll+SSE+continuous_batching, kv_pages=" << num_kv_pages
             << ", gdn_ckpts=" << num_gdn_ckpts << ", load=" << metrics.load_s << "s)\n"
