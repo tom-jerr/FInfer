@@ -1,0 +1,5 @@
+build/
+kern/
+*.swp
+*.o
+.DS_Store

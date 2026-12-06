@@ -1,0 +1,27 @@
+cmake_minimum_required(VERSION 3.20)
+project(FInfer VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_library(finfer_warnings INTERFACE)
+target_compile_options(finfer_warnings INTERFACE -Wall -Wextra -Werror)
+
+add_library(finfer_core STATIC
+  src/core/json.cpp
+)
+target_include_directories(finfer_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(finfer_core PUBLIC FINFER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(finfer_core PUBLIC finfer_warnings)
+
+enable_testing()
+
+function(finfer_add_test name src)
+  add_executable(${name} ${src})
+  target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(${name} PRIVATE finfer_warnings ${ARGN})
+  add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+finfer_add_test(test_json_and_types tests/test_json_and_types.cpp finfer_core)
