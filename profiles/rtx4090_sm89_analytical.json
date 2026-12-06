@@ -1,0 +1,15 @@
+{
+  "name": "NVIDIA RTX 4090 (sm_89 analytical baseline)",
+  "vram_gb": 24.0,
+  "comm_reserve_gb": 1.0,
+  "peak_bf16_tflops": 165.2,
+  "peak_fp8_tflops": 330.3,
+  "hbm_bw_gbps": 1008.0,
+  "link_bw_gbps": 25.0,
+  "link_alpha_us": 14.0,
+  "eager_launch_us": 6.0,
+  "graph_launch_us": 15.0,
+  "compute_eff": 0.65,
+  "bw_eff": 0.78,
+  "calibrated_tables": {}
+}
