@@ -64,6 +64,7 @@ if(FINFER_ENABLE_CUDA)
 
   add_library(finfer_hal_cuda STATIC
     src/hal/cuda/cuda_backend.cu
+    src/models/qwen35_08b_cuda.cu
   )
   set_target_properties(finfer_hal_cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED OFF)
   target_compile_options(finfer_hal_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
@@ -96,4 +97,5 @@ add_dependencies(test_finfer_sim_cli finfer-sim)
 finfer_add_test(test_rtx4060_qwen35_08b_calibration tests/test_rtx4060_qwen35_08b_calibration.cpp finfer_sim finfer_models)
 if(FINFER_ENABLE_CUDA)
   finfer_add_test(test_cuda_hal_and_safetensors tests/test_cuda_hal_and_safetensors.cpp finfer_hal_cuda)
+  finfer_add_test(test_qwen35_08b_cuda tests/test_qwen35_08b_cuda.cpp finfer_hal_cuda)
 endif()
