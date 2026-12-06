@@ -19,6 +19,11 @@ target_include_directories(finfer_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_compile_definitions(finfer_core PUBLIC FINFER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(finfer_core PUBLIC finfer_warnings)
 
+add_library(finfer_graph STATIC
+  src/graph/graph_verifier.cpp
+)
+target_link_libraries(finfer_graph PUBLIC finfer_core)
+
 enable_testing()
 
 function(finfer_add_test name src)
@@ -32,3 +37,4 @@ finfer_add_test(test_json_and_types tests/test_json_and_types.cpp finfer_core)
 finfer_add_test(test_state_pool tests/test_state_pool.cpp finfer_core)
 finfer_add_test(test_prefix_cache tests/test_prefix_cache.cpp finfer_core)
 finfer_add_test(test_scheduler tests/test_scheduler.cpp finfer_core)
+finfer_add_test(test_graph_verifier tests/test_graph_verifier.cpp finfer_graph)
