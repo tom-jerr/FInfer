@@ -7,7 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_library(finfer_warnings INTERFACE)
-target_compile_options(finfer_warnings INTERFACE -Wall -Wextra -Werror)
+target_compile_options(finfer_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror>)
 
 add_library(finfer_core STATIC
   src/core/json.cpp
@@ -45,6 +45,32 @@ add_library(finfer_models STATIC
 target_include_directories(finfer_models PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(finfer_models PUBLIC finfer_graph)
 
+add_library(finfer_runtime STATIC
+  src/runtime/safetensors.cpp
+)
+target_link_libraries(finfer_runtime PUBLIC finfer_core)
+
+option(FINFER_ENABLE_CUDA "Build CUDA 13 HAL and GPU engines" ON)
+if(FINFER_ENABLE_CUDA)
+  if(NOT DEFINED CMAKE_CUDA_COMPILER AND EXISTS "/usr/local/cuda/bin/nvcc")
+    set(CMAKE_CUDA_COMPILER "/usr/local/cuda/bin/nvcc" CACHE FILEPATH "" FORCE)
+  endif()
+  if(NOT DEFINED CMAKE_CUDA_HOST_COMPILER AND EXISTS "/usr/bin/g++")
+    set(CMAKE_CUDA_HOST_COMPILER "/usr/bin/g++" CACHE FILEPATH "" FORCE)
+  endif()
+  set(CMAKE_CUDA_ARCHITECTURES 89 CACHE STRING "" FORCE)
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+
+  add_library(finfer_hal_cuda STATIC
+    src/hal/cuda/cuda_backend.cu
+  )
+  set_target_properties(finfer_hal_cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED OFF)
+  target_compile_options(finfer_hal_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+  target_include_directories(finfer_hal_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(finfer_hal_cuda PUBLIC finfer_core finfer_runtime CUDA::cudart CUDA::cublas)
+endif()
+
 add_executable(finfer-sim apps/finfer_sim_main.cpp)
 target_link_libraries(finfer-sim PRIVATE finfer_sim finfer_models)
 
@@ -68,3 +94,6 @@ finfer_add_test(test_reference_models tests/test_reference_models.cpp finfer_sim
 finfer_add_test(test_finfer_sim_cli tests/test_finfer_sim_cli.cpp finfer_core)
 add_dependencies(test_finfer_sim_cli finfer-sim)
 finfer_add_test(test_rtx4060_qwen35_08b_calibration tests/test_rtx4060_qwen35_08b_calibration.cpp finfer_sim finfer_models)
+if(FINFER_ENABLE_CUDA)
+  finfer_add_test(test_cuda_hal_and_safetensors tests/test_cuda_hal_and_safetensors.cpp finfer_hal_cuda)
+endif()
