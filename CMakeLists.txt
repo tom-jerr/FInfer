@@ -47,8 +47,9 @@ target_link_libraries(finfer_models PUBLIC finfer_graph)
 
 add_library(finfer_runtime STATIC
   src/runtime/safetensors.cpp
+  src/runtime/shm_ipc.cpp
 )
-target_link_libraries(finfer_runtime PUBLIC finfer_core)
+target_link_libraries(finfer_runtime PUBLIC finfer_core rt pthread)
 
 option(FINFER_ENABLE_CUDA "Build CUDA 13 HAL and GPU engines" ON)
 if(FINFER_ENABLE_CUDA)
@@ -70,6 +71,17 @@ if(FINFER_ENABLE_CUDA)
   target_compile_options(finfer_hal_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
   target_include_directories(finfer_hal_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(finfer_hal_cuda PUBLIC finfer_core finfer_runtime CUDA::cudart CUDA::cublas)
+  add_executable(finfer-serve apps/finfer_serve_main.cpp)
+  target_link_libraries(finfer-serve PRIVATE finfer_hal_cuda)
+
+  add_executable(finfer-profile apps/finfer_profile_main.cpp)
+  target_link_libraries(finfer-profile PRIVATE finfer_hal_cuda)
+
+  add_executable(finfer-bench apps/finfer_bench_main.cpp)
+  target_link_libraries(finfer-bench PRIVATE finfer_hal_cuda)
+
+  add_executable(finfer-test apps/finfer_test_main.cpp)
+  target_link_libraries(finfer-test PRIVATE finfer_hal_cuda)
 endif()
 
 add_executable(finfer-sim apps/finfer_sim_main.cpp)
@@ -95,6 +107,7 @@ finfer_add_test(test_reference_models tests/test_reference_models.cpp finfer_sim
 finfer_add_test(test_finfer_sim_cli tests/test_finfer_sim_cli.cpp finfer_core)
 add_dependencies(test_finfer_sim_cli finfer-sim)
 finfer_add_test(test_rtx4060_qwen35_08b_calibration tests/test_rtx4060_qwen35_08b_calibration.cpp finfer_sim finfer_models)
+finfer_add_test(test_shm_ipc tests/test_shm_ipc.cpp finfer_runtime)
 if(FINFER_ENABLE_CUDA)
   finfer_add_test(test_cuda_hal_and_safetensors tests/test_cuda_hal_and_safetensors.cpp finfer_hal_cuda)
   finfer_add_test(test_qwen35_08b_cuda tests/test_qwen35_08b_cuda.cpp finfer_hal_cuda)
