@@ -1,0 +1,6 @@
+{"id":1,"arrival_us":0,"session_id":101,"prompt_tokens":128,"output_tokens":16,"history_boundary_tokens":96,"block_hashes":[1001,1002,1003,1004,1005,1006,1007,1008]}
+{"id":2,"arrival_us":50000,"session_id":102,"prompt_tokens":128,"output_tokens":16,"history_boundary_tokens":96,"block_hashes":[1001,1002,1003,2004,2005,2006,2007,2008]}
+{"id":3,"arrival_us":100000,"session_id":103,"prompt_tokens":128,"output_tokens":16,"history_boundary_tokens":96,"block_hashes":[1001,1002,1003,3004,3005,3006,3007,3008]}
+{"id":4,"arrival_us":900000,"session_id":101,"prompt_tokens":192,"output_tokens":16,"history_boundary_tokens":160,"block_hashes":[1001,1002,1003,1004,1005,1006,1091,1092,1093,1094,1095,1096]}
+{"id":5,"arrival_us":950000,"session_id":102,"prompt_tokens":192,"output_tokens":16,"history_boundary_tokens":160,"block_hashes":[1001,1002,1003,2004,2005,2006,2091,2092,2093,2094,2095,2096]}
+{"id":6,"arrival_us":1000000,"session_id":103,"prompt_tokens":192,"output_tokens":16,"history_boundary_tokens":160,"block_hashes":[1001,1002,1003,3004,3005,3006,3091,3092,3093,3094,3095,3096]}

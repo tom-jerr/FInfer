@@ -149,6 +149,21 @@ ModelGraph build_qwen35_35b_a3b_mxfp4(const ParallelConfig& topo,
       b.add_op(prog, std::move(op));
     }
 
+    if (topo.moe_tp > 1) {
+      // MoE-TP requires reducing partial expert outputs across moe_tp ranks (and gathering DP tokens if DP > 1).
+      const uint64_t dp_mult = std::min<uint64_t>(topo.attn_dp, topo.moe_tp);
+      OpNode op;
+      op.name = "moe_tp_allreduce";
+      op.kind = OpKind::CollectiveAllReduce;
+      op.reads = {{act, DType::BF16}};
+      op.writes = {{act, DType::BF16}};
+      op.cost.comm_bytes_per_token = kHidden * 2ull * dp_mult * (dp_mult > 1 ? 2ull : 1ull);
+      op.cost.comm_group_size = topo.moe_tp;
+      op.cost.repeat = layers;
+      op.variants = single("nccl_moe_tp_ar");
+      b.add_op(prog, std::move(op));
+    }
+
     if (topo.attn_tp > 1) {
       OpNode op;
       op.name = "tp_allreduce";

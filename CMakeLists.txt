@@ -16,7 +16,10 @@ add_library(finfer_core STATIC
   src/core/scheduler.cpp
 )
 target_include_directories(finfer_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_definitions(finfer_core PUBLIC FINFER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(finfer_core PUBLIC
+  FINFER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  FINFER_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+)
 target_link_libraries(finfer_core PUBLIC finfer_warnings)
 
 add_library(finfer_graph STATIC
@@ -40,6 +43,9 @@ add_library(finfer_models STATIC
 target_include_directories(finfer_models PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(finfer_models PUBLIC finfer_graph)
 
+add_executable(finfer-sim apps/finfer_sim_main.cpp)
+target_link_libraries(finfer-sim PRIVATE finfer_sim finfer_models)
+
 enable_testing()
 
 function(finfer_add_test name src)
@@ -57,3 +63,5 @@ finfer_add_test(test_graph_verifier tests/test_graph_verifier.cpp finfer_graph)
 finfer_add_test(test_cost_and_advisor tests/test_cost_and_advisor.cpp finfer_sim)
 finfer_add_test(test_trace_sim tests/test_trace_sim.cpp finfer_sim)
 finfer_add_test(test_reference_models tests/test_reference_models.cpp finfer_sim finfer_models)
+finfer_add_test(test_finfer_sim_cli tests/test_finfer_sim_cli.cpp finfer_core)
+add_dependencies(test_finfer_sim_cli finfer-sim)
