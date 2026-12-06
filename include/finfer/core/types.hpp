@@ -166,8 +166,8 @@ struct RankOrder {
   uint32_t max_ctx_len = 0;
   uint64_t kv_tokens_sum = 0;
   uint32_t spec_rows = 1;     // reserved for v2 MTP/speculative decoding; always 1 in v1
-  std::vector<PoolAct> acts;
-  std::vector<ScheduledSeq> seqs;
+  std::vector<PoolAct> acts = {};
+  std::vector<ScheduledSeq> seqs = {};
 };
 
 struct StepPlan {

@@ -28,6 +28,8 @@ add_library(finfer_sim STATIC
   src/sim/hw_profile.cpp
   src/sim/cost_model.cpp
   src/sim/parallel_advisor.cpp
+  src/sim/sim_backend.cpp
+  src/sim/trace_driver.cpp
 )
 target_link_libraries(finfer_sim PUBLIC finfer_graph)
 
@@ -46,3 +48,4 @@ finfer_add_test(test_prefix_cache tests/test_prefix_cache.cpp finfer_core)
 finfer_add_test(test_scheduler tests/test_scheduler.cpp finfer_core)
 finfer_add_test(test_graph_verifier tests/test_graph_verifier.cpp finfer_graph)
 finfer_add_test(test_cost_and_advisor tests/test_cost_and_advisor.cpp finfer_sim)
+finfer_add_test(test_trace_sim tests/test_trace_sim.cpp finfer_sim)
