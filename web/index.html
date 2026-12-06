@@ -1,0 +1,1260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FInfer · Qwen3.5-0.8B Serving Workbench</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-subtle: #f0f3f7;
+      --border: #e2e7ee;
+      --border-strong: #cdd5df;
+      --ink: #0f172a;
+      --ink-muted: #475467;
+      --accent: #175cd3;
+      --accent-hover: #144bb0;
+      --accent-soft: #eff4ff;
+      --emerald: #067647;
+      --emerald-soft: #ecfdf3;
+      --amber: #b54708;
+      --amber-soft: #fffaeb;
+      --danger: #b42318;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --text-h: 17px;
+      --text-body: 14px;
+      --text-meta: 13px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      overflow-x: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .tabular { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+    /* Top masthead: single compact line, crisp hairline separation */
+    header.masthead {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      height: 56px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: baseline;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .brand-wordmark {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .brand-context {
+      font-size: var(--text-meta);
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-shrink: 0;
+    }
+
+    .health-readout {
+      font-size: var(--text-meta);
+      color: var(--emerald);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .health-readout.unhealthy { color: var(--danger); }
+
+    /* Segmented control for mobile / panel focus */
+    .seg-control {
+      display: inline-flex;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px;
+    }
+    .seg-control button {
+      border: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      font-family: var(--font-sans);
+      font-size: var(--text-meta);
+      font-weight: 500;
+      padding: 5px 11px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: background-color 160ms var(--ease), color 160ms var(--ease);
+    }
+    .seg-control button[aria-pressed="true"] {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+    }
+
+    /* Main two-column architectural workbench */
+    main.workbench {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
+      min-height: calc(100vh - 56px);
+      max-width: 1680px;
+      margin: 0 auto;
+    }
+
+    /* Left pane: Streaming chat workbench */
+    section.chat-pane {
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      height: calc(100vh - 56px);
+      position: sticky;
+      top: 56px;
+    }
+
+    .pane-toolbar {
+      padding: 14px 24px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .pane-toolbar h1, .pane-toolbar h2 {
+      margin: 0;
+      font-size: var(--text-h);
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+
+    .toolbar-controls {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: var(--text-meta);
+      color: var(--ink-muted);
+    }
+
+    .toolbar-controls label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+
+    select.compact-select {
+      font-family: var(--font-sans);
+      font-size: var(--text-meta);
+      color: var(--ink);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 5px;
+      padding: 3px 8px;
+      cursor: pointer;
+    }
+
+    details.sys-prompt-bar {
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      padding: 8px 24px;
+      font-size: var(--text-meta);
+    }
+
+    details.sys-prompt-bar summary {
+      cursor: pointer;
+      color: var(--ink-muted);
+      font-weight: 500;
+      user-select: none;
+    }
+
+    details.sys-prompt-bar textarea {
+      width: 100%;
+      margin-top: 8px;
+      min-height: 72px;
+      padding: 8px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-meta);
+      line-height: 1.45;
+      resize: vertical;
+    }
+
+    .chat-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .empty-prompt-guide {
+      margin: auto 0;
+      max-width: 56ch;
+      color: var(--ink-muted);
+    }
+
+    .empty-prompt-guide h2 {
+      margin: 0 0 8px 0;
+      font-size: var(--text-h);
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .empty-prompt-guide p {
+      margin: 0 0 14px 0;
+      font-size: var(--text-body);
+    }
+
+    .sample-list {
+      display: flex;
+      flex-direction: column;
+      border-top: 1px solid var(--border);
+    }
+
+    .sample-row {
+      text-align: left;
+      background: transparent;
+      border: 0;
+      border-bottom: 1px solid var(--border);
+      padding: 10px 4px;
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      color: var(--ink);
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      transition: background-color 150ms var(--ease), color 150ms var(--ease);
+    }
+
+    .sample-row:hover {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .sample-row span.hint {
+      font-size: var(--text-meta);
+      color: var(--ink-muted);
+      flex-shrink: 0;
+    }
+
+    .msg {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-width: 65ch;
+    }
+
+    .msg.user {
+      align-self: flex-end;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+
+    .msg.assistant {
+      align-self: flex-start;
+      width: 100%;
+      padding: 2px 0 14px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .msg-role {
+      font-size: var(--text-meta);
+      font-weight: 600;
+      color: var(--ink-muted);
+    }
+
+    .msg-body {
+      font-size: var(--text-body);
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--ink);
+    }
+
+    .msg-meta {
+      margin-top: 6px;
+      font-size: var(--text-meta);
+      color: var(--ink-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+    .msg-meta .hit { color: var(--emerald); font-weight: 500; }
+
+    /* Burst results strip inside chat when testing multi-connection continuous batching */
+    .burst-panel {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-size: var(--text-meta);
+    }
+    .burst-panel-title {
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .burst-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .burst-cell {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+    .burst-cell-head {
+      display: flex;
+      justify-content: space-between;
+      font-weight: 500;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+    .burst-cell-text {
+      color: var(--ink-muted);
+      max-height: 76px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Composer */
+    form.composer {
+      border-top: 1px solid var(--border);
+      padding: 14px 24px 18px 24px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    form.composer textarea {
+      width: 100%;
+      min-height: 54px;
+      max-height: 160px;
+      padding: 10px 12px;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      color: var(--ink);
+      background: var(--surface);
+      resize: none;
+      outline: none;
+      transition: border-color 150ms var(--ease);
+    }
+
+    form.composer textarea:focus {
+      border-color: var(--accent);
+    }
+
+    .composer-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .composer-links {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      font-size: var(--text-meta);
+    }
+
+    .text-action {
+      background: none;
+      border: 0;
+      padding: 0;
+      color: var(--ink-muted);
+      font-family: var(--font-sans);
+      font-size: var(--text-meta);
+      font-weight: 500;
+      cursor: pointer;
+      transition: color 150ms var(--ease);
+    }
+    .text-action:hover { color: var(--accent); }
+    .text-action:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    button.primary-btn {
+      background: var(--accent);
+      color: #ffffff;
+      border: 0;
+      border-radius: 6px;
+      padding: 8px 18px;
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 150ms var(--ease), opacity 150ms var(--ease);
+    }
+    button.primary-btn:hover { background: var(--accent-hover); }
+    button.primary-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    /* Right pane: Precision live telemetry inspector */
+    section.telemetry-pane {
+      padding: 18px 24px 36px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .section-block {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+    }
+
+    .section-head h2 {
+      margin: 0;
+      font-size: var(--text-h);
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+
+    .section-head .sub {
+      font-size: var(--text-meta);
+      color: var(--ink-muted);
+    }
+
+    /* Core KPI strip separated by crisp hairlines (no card cages) */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .kpi-cell {
+      padding: 12px 14px;
+      border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .kpi-cell:nth-child(3n) { border-right: 0; }
+    .kpi-cell:nth-last-child(-n+3) { border-bottom: 0; }
+
+    .kpi-label {
+      font-size: var(--text-meta);
+      color: var(--ink-muted);
+    }
+
+    .kpi-value {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      line-height: 1.25;
+      white-space: nowrap;
+    }
+    .kpi-value.accent { color: var(--accent); }
+    .kpi-value.emerald { color: var(--emerald); }
+
+    .kpi-sub {
+      font-size: var(--text-meta);
+      color: var(--ink-muted);
+    }
+
+    /* Pool gauges & Prefix cache bars */
+    .gauge-list {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .gauge-row {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .gauge-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: var(--text-meta);
+    }
+    .gauge-head .k { color: var(--ink); font-weight: 500; }
+    .gauge-head .v { color: var(--ink-muted); }
+
+    .bar-track {
+      height: 7px;
+      background: var(--surface-subtle);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 4px;
+      transition: width 220ms var(--ease);
+    }
+    .bar-fill.emerald { background: var(--emerald); }
+    .bar-fill.amber { background: var(--amber); }
+
+    /* Engine stages & GPU kernel tables */
+    .data-table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+
+    table.metrics-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: var(--text-meta);
+    }
+
+    table.metrics-table th {
+      text-align: left;
+      font-weight: 500;
+      color: var(--ink-muted);
+      background: var(--bg);
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    table.metrics-table th.num, table.metrics-table td.num {
+      text-align: right;
+    }
+
+    table.metrics-table td {
+      padding: 7px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    table.metrics-table tr:last-child td { border-bottom: 0; }
+
+    .inline-bar-cell {
+      width: 110px;
+    }
+
+    /* Live step timeline SVG */
+    .timeline-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+
+    .timeline-legend {
+      display: flex;
+      justify-content: space-between;
+      font-size: var(--text-meta);
+      color: var(--ink-muted);
+      margin-bottom: 8px;
+    }
+
+    .timeline-svg {
+      width: 100%;
+      height: 104px;
+      display: block;
+    }
+
+    /* Responsive mobile (390x844 and narrow viewports) */
+    @media (max-width: 980px) {
+      header.masthead { padding: 0 14px; gap: 10px; }
+      .brand-context { display: none; }
+      .seg-control button[data-view="split"] { display: none; }
+      main.workbench {
+        grid-template-columns: minmax(0, 1fr);
+        min-height: auto;
+      }
+      section.chat-pane {
+        position: static;
+        height: 76vh;
+        min-height: 460px;
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+      }
+      .pane-toolbar, .chat-scroll, form.composer, details.sys-prompt-bar {
+        padding-left: 14px;
+        padding-right: 14px;
+      }
+      section.telemetry-pane {
+        padding: 16px 14px 28px 14px;
+        min-width: 0;
+      }
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .kpi-cell:nth-child(3n) { border-right: 1px solid var(--border); }
+      .kpi-cell:nth-child(2n) { border-right: 0; }
+      .kpi-cell:nth-last-child(-n+3) { border-bottom: 1px solid var(--border); }
+      .kpi-cell:nth-last-child(-n+2) { border-bottom: 0; }
+      .burst-grid { grid-template-columns: 1fr; }
+      main.workbench[data-view="chat"] section.telemetry-pane { display: none; }
+      main.workbench[data-view="telemetry"] section.chat-pane { display: none; }
+    }
+
+    @media (max-width: 640px) {
+      .health-readout { display: none; }
+      .kpi-value { font-size: 19px; }
+      .kpi-cell { padding: 10px 12px; }
+      .inline-bar-cell { width: 58px; }
+      table.metrics-table th, table.metrics-table td { padding: 6px 8px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand-group">
+      <div class="brand-wordmark">FInfer</div>
+      <div class="brand-context" id="headerContext">Qwen3.5-0.8B BF16 · RTX 4060 Laptop (sm_89) · epoll + SSE + Hybrid Radix Cache</div>
+    </div>
+    <div class="header-actions">
+      <div class="health-readout tabular" id="healthStatus">Engine ready</div>
+      <div class="seg-control" role="group" aria-label="Workspace view">
+        <button type="button" data-view="split" aria-pressed="true">Split</button>
+        <button type="button" data-view="chat" aria-pressed="false">Chat</button>
+        <button type="button" data-view="telemetry" aria-pressed="false">Metrics</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workbench" id="workbench" data-view="split">
+    <!-- Left: Multi-turn Streaming Chat Workbench -->
+    <section class="chat-pane" aria-label="Streaming chat workbench">
+      <div class="pane-toolbar">
+        <h1>Streaming dialogue</h1>
+        <div class="toolbar-controls">
+          <label>
+            Max tokens
+            <select id="maxTokensSelect" class="compact-select">
+              <option value="64">64</option>
+              <option value="128" selected>128</option>
+              <option value="256">256</option>
+              <option value="512">512</option>
+            </select>
+          </label>
+          <label>
+            <input type="checkbox" id="thinkingToggle" />
+            Thinking
+          </label>
+        </div>
+      </div>
+
+      <details class="sys-prompt-bar">
+        <summary>Shared system prompt (anchors Hybrid GDN + Paged KV prefix cache across turns)</summary>
+        <textarea id="sysPromptInput">You are FInfer, a concise systems and CUDA engineering assistant running locally on an RTX 4060 Laptop GPU with Qwen3.5-0.8B (18 Gated DeltaNet linear attention layers and 6 grouped-query full attention layers). Answer accurately and concisely in the same language as the user. Focus on concrete technical reasoning, hardware roofline limits, memory bandwidth, prefix caching, and continuous batching trade-offs.</textarea>
+      </details>
+
+      <div class="chat-scroll" id="chatScroll">
+        <div class="empty-prompt-guide" id="emptyGuide">
+          <h2>Direct local inference with real-time telemetry</h2>
+          <p>Messages stream token-by-token over Linux epoll SSE while sharing 64-token paged KV blocks and GPU Gated DeltaNet checkpoints across turns and concurrent sessions.</p>
+          <div class="sample-list">
+            <button type="button" class="sample-row" data-prompt="Explain in three short bullet points why prefix caching helps multi-turn coding agents.">
+              <span>Explain why prefix caching accelerates multi-turn coding agents</span>
+              <span class="hint">Turn 1 cold prefill</span>
+            </button>
+            <button type="button" class="sample-row" data-prompt="Now compare how Gated DeltaNet state checkpoints differ from KV cache pages during a prefix hit.">
+              <span>Compare GDN state checkpoints vs KV cache pages</span>
+              <span class="hint">Turn 2 prefix hit</span>
+            </button>
+            <button type="button" class="sample-row" data-prompt="用三句话总结为什么在 RTX 4060 Laptop 上 BF16 推理在 batch=1 时主要受显存带宽限制。">
+              <span>用三句话总结 RTX 4060 Laptop 上 BF16 batch=1 受显存带宽限制的原因</span>
+              <span class="hint">中文流式输出</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <form class="composer" id="chatForm">
+        <textarea id="promptInput" placeholder="Ask a question (Enter to send, Shift+Enter for newline)..." rows="2"></textarea>
+        <div class="composer-footer">
+          <div class="composer-links">
+            <button type="button" class="text-action" id="burstBtn">Run 4x concurrent SSE burst</button>
+            <button type="button" class="text-action" id="clearBtn">Clear conversation</button>
+          </div>
+          <button type="submit" class="primary-btn" id="sendBtn">Send</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Right: Precision Live Engine & Kernel Telemetry -->
+    <section class="telemetry-pane" aria-label="Engine and kernel telemetry">
+      <!-- 1. Throughput & Latency -->
+      <div class="section-block">
+        <div class="section-head">
+          <h2>Throughput and latency</h2>
+          <span class="sub tabular" id="activeSummary">Batch 0 / 16 · Queue 0</span>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi-cell">
+            <span class="kpi-label">Decode throughput</span>
+            <span class="kpi-value accent tabular" id="kpiDecodeTps">0.0 tok/s</span>
+            <span class="kpi-sub tabular" id="kpiTotalOut">0 output tokens</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Prefill throughput</span>
+            <span class="kpi-value tabular" id="kpiPrefillTps">0.0 tok/s</span>
+            <span class="kpi-sub tabular" id="kpiTotalIn">0 prompt tokens</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Prefix cache hit</span>
+            <span class="kpi-value emerald tabular" id="kpiHitPct">0.0%</span>
+            <span class="kpi-sub tabular" id="kpiHitTokens">0 cached tokens</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">TTFT (last)</span>
+            <span class="kpi-value tabular" id="kpiTtft">-</span>
+            <span class="kpi-sub tabular" id="kpiTtftP90">p50 - · p90 -</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">TPOT (last)</span>
+            <span class="kpi-value tabular" id="kpiTpot">-</span>
+            <span class="kpi-sub tabular" id="kpiTpotP90">p50 - · p90 -</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Completed requests</span>
+            <span class="kpi-value tabular" id="kpiReqs">0</span>
+            <span class="kpi-sub tabular" id="kpiConns">0 open sockets</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. Prefix Cache & State Pools -->
+      <div class="section-block">
+        <div class="section-head">
+          <h2>Hybrid prefix cache and state pools</h2>
+          <span class="sub tabular" id="hitMissLabel">0 hits · 0 misses</span>
+        </div>
+        <div class="gauge-list">
+          <div class="gauge-row">
+            <div class="gauge-head">
+              <span class="k">Token prefix reuse</span>
+              <span class="v tabular" id="gaugeHitText">0.0% (0 / 0 tokens)</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill emerald" id="gaugeHitBar" style="width: 0%"></div></div>
+          </div>
+          <div class="gauge-row">
+            <div class="gauge-head">
+              <span class="k">Paged KV pool (64 tok/page)</span>
+              <span class="v tabular" id="gaugeKvText">0 / 2048 pages (0 cached)</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" id="gaugeKvBar" style="width: 0%"></div></div>
+          </div>
+          <div class="gauge-row">
+            <div class="gauge-head">
+              <span class="k">GPU GDN checkpoint pool (18.6 MiB/ckpt)</span>
+              <span class="v tabular" id="gaugeGdnText">0 / 64 checkpoints</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill amber" id="gaugeGdnBar" style="width: 0%"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. Engine-Side Stage Overhead Breakdown -->
+      <div class="section-block">
+        <div class="section-head">
+          <h2>Engine stage overhead</h2>
+          <span class="sub">Rolling mean per invocation</span>
+        </div>
+        <div class="data-table-wrap">
+          <table class="metrics-table">
+            <thead>
+              <tr>
+                <th>Engine stage</th>
+                <th class="num">Mean latency</th>
+                <th class="inline-bar-cell">Relative</th>
+              </tr>
+            </thead>
+            <tbody id="engineStageBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 4. Live Step Timeline -->
+      <div class="section-block">
+        <div class="section-head">
+          <h2>Recent GPU step timeline</h2>
+          <span class="sub tabular" id="timelineSummary">Waiting for steps</span>
+        </div>
+        <div class="timeline-box">
+          <div class="timeline-legend">
+            <span>Cobalt: decode batch · Amber: prefill chunk</span>
+            <span class="tabular" id="timelinePeak">Peak -</span>
+          </div>
+          <svg class="timeline-svg" id="timelineSvg" viewBox="0 0 480 104" preserveAspectRatio="none" aria-label="Recent step latency chart"></svg>
+        </div>
+      </div>
+
+      <!-- 5. Per-Op CUDA Kernel Attribution -->
+      <div class="section-block">
+        <div class="section-head">
+          <h2>GPU operator attribution</h2>
+          <button type="button" class="text-action" id="reprofileBtn">Re-profile ops (B=1, ctx=512)</button>
+        </div>
+        <div class="data-table-wrap">
+          <table class="metrics-table">
+            <thead>
+              <tr>
+                <th>CUDA operator</th>
+                <th class="num">Time (µs)</th>
+                <th class="num">Share</th>
+                <th class="inline-bar-cell">Profile</th>
+              </tr>
+            </thead>
+            <tbody id="opBreakdownBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const chatScroll = document.getElementById('chatScroll');
+    const emptyGuide = document.getElementById('emptyGuide');
+    const chatForm = document.getElementById('chatForm');
+    const promptInput = document.getElementById('promptInput');
+    const sysPromptInput = document.getElementById('sysPromptInput');
+    const maxTokensSelect = document.getElementById('maxTokensSelect');
+    const thinkingToggle = document.getElementById('thinkingToggle');
+    const sendBtn = document.getElementById('sendBtn');
+    const burstBtn = document.getElementById('burstBtn');
+    const clearBtn = document.getElementById('clearBtn');
+    const reprofileBtn = document.getElementById('reprofileBtn');
+    const workbench = document.getElementById('workbench');
+
+    let conversation = [];
+    let busy = false;
+
+    // View toggle (desktop split / mobile single-pane focus)
+    function setViewMode(mode) {
+      document.querySelectorAll('.seg-control button').forEach(b =>
+        b.setAttribute('aria-pressed', b.dataset.view === mode ? 'true' : 'false')
+      );
+      workbench.dataset.view = mode;
+    }
+    document.querySelectorAll('.seg-control button').forEach(btn => {
+      btn.addEventListener('click', () => setViewMode(btn.dataset.view));
+    });
+    if (window.innerWidth <= 980) setViewMode('chat');
+
+    function cleanDisplayText(raw, thinkingEnabled) {
+      if (thinkingEnabled) return raw;
+      return raw.replace(/^\s*(?:<think>\s*<\/think>\s*|<\/think>\s*)+/, '');
+    }
+
+    // Sample prompt quick triggers
+    document.querySelectorAll('.sample-row').forEach(btn => {
+      btn.addEventListener('click', () => {
+        promptInput.value = btn.dataset.prompt;
+        chatForm.requestSubmit();
+      });
+    });
+
+    promptInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        chatForm.requestSubmit();
+      }
+    });
+
+    clearBtn.addEventListener('click', () => {
+      if (busy) return;
+      conversation = [];
+      chatScroll.innerHTML = '';
+      chatScroll.appendChild(emptyGuide);
+      emptyGuide.style.display = '';
+    });
+
+    function appendMessage(role, initialText) {
+      emptyGuide.style.display = 'none';
+      const wrap = document.createElement('div');
+      wrap.className = 'msg ' + role;
+      const roleEl = document.createElement('div');
+      roleEl.className = 'msg-role';
+      roleEl.textContent = role === 'user' ? 'User' : 'Qwen3.5-0.8B';
+      const bodyEl = document.createElement('div');
+      bodyEl.className = 'msg-body';
+      bodyEl.textContent = initialText;
+      wrap.appendChild(roleEl);
+      wrap.appendChild(bodyEl);
+      let metaEl = null;
+      if (role === 'assistant') {
+        metaEl = document.createElement('div');
+        metaEl.className = 'msg-meta tabular';
+        wrap.appendChild(metaEl);
+      }
+      chatScroll.appendChild(wrap);
+      chatScroll.scrollTop = chatScroll.scrollHeight;
+      return { bodyEl, metaEl };
+    }
+
+    async function streamChatRequest(messages, maxTokens, enableThinking, onDelta, onMeta) {
+      const resp = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages,
+          stream: true,
+          max_tokens: maxTokens,
+          enable_thinking: enableThinking
+        })
+      });
+      if (!resp.ok) {
+        const errText = await resp.text();
+        throw new Error('HTTP ' + resp.status + ': ' + errText);
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let sep;
+        while ((sep = buf.indexOf('\n\n')) !== -1) {
+          const block = buf.slice(0, sep).trim();
+          buf = buf.slice(sep + 2);
+          if (!block.startsWith('data:')) continue;
+          const payload = block.slice(5).trim();
+          if (payload === '[DONE]') return;
+          try {
+            const obj = JSON.parse(payload);
+            if (obj.error) throw new Error(obj.error);
+            const delta = obj.choices?.[0]?.delta?.content || '';
+            if (delta) onDelta(delta);
+            if (obj.finfer) onMeta(obj.finfer);
+          } catch (e) {
+            if (e.message && !e.message.includes('JSON')) throw e;
+          }
+        }
+      }
+    }
+
+    function renderMeta(el, m) {
+      if (!el || !m) return;
+      const hitPct = m.prompt_tokens > 0 ? (m.cached_tokens / m.prompt_tokens * 100) : 0;
+      const hitClass = m.cached_tokens > 0 ? 'hit' : '';
+      el.innerHTML =
+        `<span>TTFT ${m.ttft_ms.toFixed(1)} ms</span>` +
+        `<span>TPOT ${m.tpot_ms > 0 ? m.tpot_ms.toFixed(2) + ' ms' : '-'}</span>` +
+        `<span>${m.completion_tokens} tok</span>` +
+        `<span class="${hitClass}">Prefix hit ${m.cached_tokens}/${m.prompt_tokens} (${hitPct.toFixed(0)}%)</span>`;
+    }
+
+    chatForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      const text = promptInput.value.trim();
+      if (!text || busy) return;
+      busy = true;
+      sendBtn.disabled = true;
+      burstBtn.disabled = true;
+      promptInput.value = '';
+
+      appendMessage('user', text);
+      conversation.push({ role: 'user', content: text });
+      const { bodyEl, metaEl } = appendMessage('assistant', '');
+
+      const sys = sysPromptInput.value.trim();
+      const payloadMsgs = sys ? [{ role: 'system', content: sys }, ...conversation] : [...conversation];
+      let fullReply = '';
+      try {
+        await streamChatRequest(
+          payloadMsgs,
+          Number(maxTokensSelect.value),
+          thinkingToggle.checked,
+          delta => {
+            fullReply += delta;
+            bodyEl.textContent = cleanDisplayText(fullReply, thinkingToggle.checked);
+            chatScroll.scrollTop = chatScroll.scrollHeight;
+          },
+          meta => renderMeta(metaEl, meta)
+        );
+        conversation.push({ role: 'assistant', content: cleanDisplayText(fullReply, thinkingToggle.checked) });
+      } catch (err) {
+        bodyEl.textContent = 'Request failed: ' + err.message;
+      } finally {
+        busy = false;
+        sendBtn.disabled = false;
+        burstBtn.disabled = false;
+        pollMetrics();
+      }
+    });
+
+    // 4x Concurrent SSE Burst Test (demonstrates Linux epoll + Continuous Batching + Prefix Cache live!)
+    burstBtn.addEventListener('click', async () => {
+      if (busy) return;
+      busy = true;
+      sendBtn.disabled = true;
+      burstBtn.disabled = true;
+      emptyGuide.style.display = 'none';
+
+      const sys = sysPromptInput.value.trim();
+      const prompts = [
+        'In 2 short sentences, define continuous batching in LLM serving.',
+        'In 2 short sentences, define Radix prefix caching for multi-turn agents.',
+        'In 2 short sentences, explain why paged KV cache reduces VRAM fragmentation.',
+        'In 2 short sentences, explain why CUDA Graph reduces decode step latency.'
+      ];
+
+      const panel = document.createElement('div');
+      panel.className = 'burst-panel';
+      panel.innerHTML = `<div class="burst-panel-title"><span>4x concurrent SSE continuous-batching burst</span><span class="tabular" id="burstTimer">Running...</span></div><div class="burst-grid"></div>`;
+      const grid = panel.querySelector('.burst-grid');
+      const timerEl = panel.querySelector('#burstTimer');
+      chatScroll.appendChild(panel);
+      chatScroll.scrollTop = chatScroll.scrollHeight;
+
+      const t0 = performance.now();
+      const tasks = prompts.map((p, idx) => {
+        const cell = document.createElement('div');
+        cell.className = 'burst-cell';
+        cell.innerHTML = `<div class="burst-cell-head"><span>Stream #${idx + 1}</span><span class="tabular" data-st>Queued</span></div><div class="burst-cell-text"></div>`;
+        grid.appendChild(cell);
+        const stEl = cell.querySelector('[data-st]');
+        const txtEl = cell.querySelector('.burst-cell-text');
+        const msgs = sys ? [{ role: 'system', content: sys }, { role: 'user', content: p }] : [{ role: 'user', content: p }];
+        let acc = '';
+        return streamChatRequest(
+          msgs,
+          64,
+          false,
+          delta => {
+            acc += delta;
+            txtEl.textContent = cleanDisplayText(acc, false);
+            txtEl.scrollTop = txtEl.scrollHeight;
+          },
+          m => {
+            stEl.textContent = `TTFT ${m.ttft_ms.toFixed(0)}ms · Hit ${m.cached_tokens}/${m.prompt_tokens}`;
+          }
+        ).catch(err => {
+          stEl.textContent = 'Error';
+          txtEl.textContent = err.message;
+        });
+      });
+
+      await Promise.all(tasks);
+      const elapsed = (performance.now() - t0) / 1000;
+      timerEl.textContent = `4 streams finished in ${elapsed.toFixed(2)} s`;
+      busy = false;
+      sendBtn.disabled = false;
+      burstBtn.disabled = false;
+      pollMetrics();
+    });
+
+    reprofileBtn.addEventListener('click', async () => {
+      reprofileBtn.disabled = true;
+      reprofileBtn.textContent = 'Profiling...';
+      try {
+        const resp = await fetch('/v1/profile-ops', { method: 'POST' });
+        if (resp.ok) updateTelemetry(await resp.json());
+      } finally {
+        reprofileBtn.disabled = false;
+        reprofileBtn.textContent = 'Re-profile ops (B=1, ctx=512)';
+      }
+    });
+
+    function fmtUs(us) {
+      if (!us || us <= 0) return '0.0 µs';
+      if (us >= 1000) return (us / 1000).toFixed(2) + ' ms';
+      return us.toFixed(1) + ' µs';
+    }
+
+    function updateTelemetry(d) {
+      const hs = document.getElementById('healthStatus');
+      if (d.status === 'ok') {
+        hs.textContent = `Worker #${d.worker_pid} · Ready (${d.load_s.toFixed(2)}s boot)`;
+        hs.className = 'health-readout tabular';
+      } else {
+        hs.textContent = 'Worker offline';
+        hs.className = 'health-readout unhealthy tabular';
+      }
+
+      document.getElementById('activeSummary').textContent =
+        `Batch ${d.active_seqs} / ${d.max_seqs} · Queue ${d.queued_seqs}`;
+      document.getElementById('kpiDecodeTps').textContent = `${d.decode_tok_per_s.toFixed(1)} tok/s`;
+      document.getElementById('kpiTotalOut').textContent = `${d.total_out_tokens} output tokens`;
+      document.getElementById('kpiPrefillTps').textContent = `${d.prefill_tok_per_s.toFixed(0)} tok/s`;
+      document.getElementById('kpiTotalIn').textContent = `${d.total_prompt_tokens} prompt tokens`;
+      document.getElementById('kpiHitPct').textContent = `${d.prefix_hit_pct.toFixed(1)}%`;
+      document.getElementById('kpiHitTokens').textContent = `${d.total_cached_tokens} cached tokens`;
+
+      document.getElementById('kpiTtft').textContent =
+        d.ttft_ms_last > 0 ? `${d.ttft_ms_last.toFixed(1)} ms` : '-';
+      document.getElementById('kpiTtftP90').textContent =
+        d.ttft_ms_p50 > 0 ? `p50 ${d.ttft_ms_p50.toFixed(1)} · p90 ${d.ttft_ms_p90.toFixed(1)} ms` : 'p50 - · p90 -';
+      document.getElementById('kpiTpot').textContent =
+        d.tpot_ms_last > 0 ? `${d.tpot_ms_last.toFixed(2)} ms` : '-';
+      document.getElementById('kpiTpotP90').textContent =
+        d.tpot_ms_p50 > 0 ? `p50 ${d.tpot_ms_p50.toFixed(2)} · p90 ${d.tpot_ms_p90.toFixed(2)} ms` : 'p50 - · p90 -';
+      document.getElementById('kpiReqs').textContent = `${d.completed_requests} / ${d.total_requests}`;
+      document.getElementById('kpiConns').textContent = `${d.connections} epoll sockets`;
+
+      // Prefix cache & pools
+      document.getElementById('hitMissLabel').textContent =
+        `${d.prefix_hit_reqs} hits · ${d.prefix_miss_reqs} misses`;
+      document.getElementById('gaugeHitText').textContent =
+        `${d.prefix_hit_pct.toFixed(1)}% (${d.total_cached_tokens} / ${d.total_prompt_tokens} tokens)`;
+      document.getElementById('gaugeHitBar').style.width = `${Math.min(100, d.prefix_hit_pct)}%`;
+
+      const kvPct = d.kv_pages_total > 0 ? (d.kv_pages_used / d.kv_pages_total * 100) : 0;
+      document.getElementById('gaugeKvText').textContent =
+        `${d.kv_pages_used} / ${d.kv_pages_total} pages (${d.kv_pages_cached} cached, ${d.kv_pages_pinned} pinned)`;
+      document.getElementById('gaugeKvBar').style.width = `${Math.min(100, kvPct)}%`;
+
+      const gdnPct = d.gdn_ckpts_total > 0 ? (d.gdn_ckpts_used / d.gdn_ckpts_total * 100) : 0;
+      document.getElementById('gaugeGdnText').textContent = `${d.gdn_ckpts_used} / ${d.gdn_ckpts_total} checkpoints`;
+      document.getElementById('gaugeGdnBar').style.width = `${Math.min(100, gdnPct)}%`;
+
+      // Engine stages table
+      const st = d.engine_stages_us || {};
+      const stageRows = [
+        ['Decode GPU graph', st.decode_gpu_us || 0, ''],
+        ['Prefill GPU chunk', st.prefill_gpu_us || 0, 'amber'],
+        ['GDN checkpoint restore (D2D)', st.ckpt_restore_us || 0, 'emerald'],
+        ['GDN checkpoint save (D2D)', st.ckpt_save_us || 0, 'emerald'],
+        ['SHM SPSC ring IPC overhead', st.ipc_overhead_us || 0, ''],
+        ['C++ BPE tokenize', st.tokenize_us || 0, ''],
+        ['Scheduler and radix match', st.sched_radix_us || 0, ''],
+        ['epoll SSE flush', st.sse_flush_us || 0, '']
+      ];
+      const maxStage = Math.max(10, ...stageRows.map(r => r[1]));
+      const stageBody = document.getElementById('engineStageBody');
+      stageBody.innerHTML = stageRows.map(([name, us, cls]) => {
+        const w = Math.min(100, (us / maxStage) * 100);
+        return `<tr>
+          <td>${name}</td>
+          <td class="num mono">${fmtUs(us)}</td>
+          <td class="inline-bar-cell"><div class="bar-track"><div class="bar-fill ${cls}" style="width:${w.toFixed(1)}%"></div></div></td>
+        </tr>`;
+      }).join('');
+
+      // Recent step timeline SVG
+      const steps = d.recent_steps || [];
+      const svg = document.getElementById('timelineSvg');
+      if (steps.length === 0) {
+        document.getElementById('timelineSummary').textContent = 'No steps executed yet';
+        document.getElementById('timelinePeak').textContent = 'Peak -';
+        svg.innerHTML = `<text x="240" y="56" text-anchor="middle" fill="#475467" font-size="13" font-family="Inter, sans-serif">Send a chat message or run 4x burst to inspect live GPU steps</text>`;
+      } else {
+        const maxMs = Math.max(10, ...steps.map(s => s.gpu_ms + s.engine_ms));
+        const last = steps[steps.length - 1];
+        document.getElementById('timelineSummary').textContent =
+          `Last #${last.step_id}: ${last.kind} B=${last.batch_size} · ${last.gpu_ms.toFixed(2)} ms (${last.tok_per_s.toFixed(0)} tok/s)`;
+        document.getElementById('timelinePeak').textContent = `Peak ${maxMs.toFixed(1)} ms`;
+        const w = 480, h = 104, padB = 18;
+        const barW = Math.max(4, Math.floor((w - 16) / Math.max(steps.length, 24)) - 2);
+        const gap = 2;
+        const totalW = steps.length * (barW + gap);
+        const startX = Math.max(8, w - totalW - 6);
+        let rects = `<line x1="0" y1="${h - padB}" x2="${w}" y2="${h - padB}" stroke="#e2e7ee" stroke-width="1"/>`;
+        steps.forEach((s, idx) => {
+          const x = startX + idx * (barW + gap);
+          const totalH = Math.max(3, ((s.gpu_ms + s.engine_ms) / maxMs) * (h - padB - 8));
+          const y = (h - padB) - totalH;
+          const color = s.kind === 'prefill' ? '#b54708' : '#175cd3';
+          rects += `<rect x="${x}" y="${y.toFixed(1)}" width="${barW}" height="${totalH.toFixed(1)}" rx="1.5" fill="${color}"><title>#${s.step_id} ${s.kind} B=${s.batch_size} tok=${s.tokens} gpu=${s.gpu_ms.toFixed(2)}ms eng=${s.engine_ms.toFixed(2)}ms</title></rect>`;
+        });
+        svg.innerHTML = rects;
+      }
+
+      // GPU per-op attribution table
+      const ops = d.op_breakdown || [];
+      const opBody = document.getElementById('opBreakdownBody');
+      if (ops.length === 0) {
+        opBody.innerHTML = `<tr><td colspan="4" style="color:var(--ink-muted)">No operator profile available</td></tr>`;
+      } else {
+        const topPct = Math.max(1, ops[0].pct || 1);
+        opBody.innerHTML = ops.slice(0, 12).map(o => {
+          const w = Math.min(100, (o.pct / topPct) * 100);
+          return `<tr>
+            <td class="mono">${o.name}</td>
+            <td class="num mono">${o.us.toFixed(1)}</td>
+            <td class="num mono">${o.pct.toFixed(1)}%</td>
+            <td class="inline-bar-cell"><div class="bar-track"><div class="bar-fill" style="width:${w.toFixed(1)}%"></div></div></td>
+          </tr>`;
+        }).join('');
+      }
+    }
+
+    async function pollMetrics() {
+      try {
+        const resp = await fetch('/v1/metrics');
+        if (resp.ok) updateTelemetry(await resp.json());
+      } catch (_) {}
+    }
+
+    pollMetrics();
+    setInterval(pollMetrics, 900);
+  </script>
+</body>
+</html>

@@ -48,6 +48,7 @@ target_link_libraries(finfer_models PUBLIC finfer_graph)
 add_library(finfer_runtime STATIC
   src/runtime/safetensors.cpp
   src/runtime/shm_ipc.cpp
+  src/runtime/bpe_tokenizer.cpp
 )
 target_link_libraries(finfer_runtime PUBLIC finfer_core rt pthread)
 

@@ -13,24 +13,37 @@ static constexpr int kIpcMaxSeqs = 64;
 static constexpr uint64_t kIpcRingCap = 16;  // power of 2 bounded SPSC queue depth
 static constexpr uint64_t kIpcRingMask = kIpcRingCap - 1;
 
+static constexpr int kIpcMaxOps = 24;
+
 enum class ShmOpCode : uint32_t {
   None = 0,
   ResetSlot = 1,
   Prefill = 2,
   DecodeBatch = 3,
   Shutdown = 4,
+  SetPageTable = 5,
+  SetPageEntry = 6,
+  SaveGdnCkpt = 7,
+  RestoreGdnCkpt = 8,
+  ProfileOps = 9,
 };
 
 struct alignas(64) ShmOrder {
   uint64_t step_id = 0;
   ShmOpCode op = ShmOpCode::None;
   int32_t batch_size = 0;       // for DecodeBatch
-  int32_t num_tokens = 0;       // for Prefill
-  int32_t slot_id = 0;          // for ResetSlot / Prefill
-  int32_t start_pos = 0;        // for Prefill
+  int32_t num_tokens = 0;       // for Prefill / SetPageTable count
+  int32_t slot_id = 0;          // for ResetSlot / Prefill / PageTable / GdnCkpt
+  int32_t start_pos = 0;        // for Prefill / logical_page / ckpt_id
+  int32_t flags = 1;            // Prefill: bit0 = compute_logits (default 1)
   int32_t slots[kIpcMaxSeqs] = {};
   int32_t positions[kIpcMaxSeqs] = {};
   int32_t token_ids[kIpcMaxTokens] = {};
+};
+
+struct ShmOpTiming {
+  char name[24] = {};
+  double us = 0.0;
 };
 
 struct alignas(64) ShmAnswer {
@@ -39,6 +52,8 @@ struct alignas(64) ShmAnswer {
   int32_t count = 0;
   double elapsed_us = 0.0;
   int32_t out_tokens[kIpcMaxSeqs] = {};
+  int32_t op_count = 0;
+  ShmOpTiming ops[kIpcMaxOps] = {};
 };
 
 // Bounded SPSC lock-free ring buffers (Head->Worker orders, Worker->Head answers)

@@ -5,7 +5,7 @@
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
-#include <poll.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -19,23 +19,41 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 Status wait_fd_readable(int fd, int timeout_ms, const char* op) {
-  pollfd pfd{};
-  pfd.fd = fd;
-  pfd.events = POLLIN;
+  int epfd = ::epoll_create1(EPOLL_CLOEXEC);
+  if (epfd < 0) return Status::Error(ErrorCode::IoError, std::string(op) + " epoll_create1 failed");
+  epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.fd = fd;
+  if (::epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) != 0) {
+    ::close(epfd);
+    return Status::Error(ErrorCode::IoError, std::string(op) + " epoll_ctl failed");
+  }
   auto deadline = (timeout_ms >= 0) ? (Clock::now() + std::chrono::milliseconds(timeout_ms))
                                     : Clock::time_point::max();
   while (true) {
     int rem = -1;
     if (timeout_ms >= 0) {
       auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-      if (ms <= 0) return Status::Error(ErrorCode::Timeout, std::string(op) + " timed out");
+      if (ms <= 0) {
+        ::close(epfd);
+        return Status::Error(ErrorCode::Timeout, std::string(op) + " timed out");
+      }
       rem = static_cast<int>(ms);
     }
-    int r = ::poll(&pfd, 1, rem);
-    if (r > 0) return Status::Ok();
-    if (r == 0) return Status::Error(ErrorCode::Timeout, std::string(op) + " timed out");
+    epoll_event out_ev{};
+    int r = ::epoll_wait(epfd, &out_ev, 1, rem);
+    if (r > 0) {
+      ::close(epfd);
+      return Status::Ok();
+    }
+    if (r == 0) {
+      ::close(epfd);
+      return Status::Error(ErrorCode::Timeout, std::string(op) + " timed out");
+    }
     if (errno == EINTR) continue;
-    return Status::Error(ErrorCode::IoError, std::string(op) + " poll failed: " + std::strerror(errno));
+    int err = errno;
+    ::close(epfd);
+    return Status::Error(ErrorCode::IoError, std::string(op) + " epoll_wait failed: " + std::strerror(err));
   }
 }
 
