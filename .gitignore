@@ -1,5 +1,7 @@
 build/
 kern/
+compile_commands.json
 *.swp
 *.o
 .DS_Store
+thrid_party
