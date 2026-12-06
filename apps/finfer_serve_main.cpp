@@ -866,11 +866,13 @@ int main(int argc, char** argv) {
       req.stream = obj.contains("stream") ? obj["stream"].as_bool(false) : false;
       req.ignore_eos = obj.contains("ignore_eos") ? obj["ignore_eos"].as_bool(false) : false;
       req.max_tokens = std::clamp<int>(
-          obj.contains("max_tokens") ? static_cast<int>(obj["max_tokens"].as_int(256)) : 256, 1, 2048);
+          obj.contains("max_tokens") ? static_cast<int>(obj["max_tokens"].as_int(256)) : 256, 1, max_ctx);
       bool enable_thinking = obj.contains("enable_thinking") ? obj["enable_thinking"].as_bool(false) : false;
 
       if (obj.contains("prompt_ids") && obj["prompt_ids"].is_array()) {
         for (const auto& v : obj["prompt_ids"].as_array()) req.prompt_ids.push_back(static_cast<int32_t>(v.as_int()));
+      } else if (obj.contains("prompt") && obj["prompt"].is_array()) {
+        for (const auto& v : obj["prompt"].as_array()) req.prompt_ids.push_back(static_cast<int32_t>(v.as_int()));
       } else if (obj.contains("messages") && obj["messages"].is_array()) {
         std::vector<finfer::runtime::ChatMessage> msgs;
         for (const auto& m : obj["messages"].as_array()) {
@@ -944,6 +946,13 @@ int main(int argc, char** argv) {
       u["ttft_ms"] = ttft;
       u["tpot_ms"] = tpot;
       root["finfer"] = std::move(u);
+      if (done) {
+        finfer::JsonValue::Object usage;
+        usage["prompt_tokens"] = static_cast<int64_t>(r.prompt_ids.size());
+        usage["completion_tokens"] = static_cast<int64_t>(r.generated);
+        usage["total_tokens"] = static_cast<int64_t>(r.prompt_ids.size() + static_cast<size_t>(r.generated));
+        root["usage"] = std::move(usage);
+      }
     }
 
     std::string frame = "data: " + finfer::dump_json(finfer::JsonValue(std::move(root))) + "\n\n";
@@ -1175,7 +1184,7 @@ int main(int argc, char** argv) {
         auto& cand = waiting_reqs[pick_idx];
         int total_p = (static_cast<int>(cand.prompt_ids.size()) + kPageSize - 1) / kPageSize;
         auto [hit_p, ckpt_id] = pool.match_prefix(cand.prefix_hashes, std::max(0, total_p - 1));
-        int need_new = (total_p - hit_p) + 8;
+        int need_new = (total_p - hit_p) + std::max(8, (cand.max_tokens + kPageSize - 1) / kPageSize);
         if (pool.free_or_evictable_pages() >= need_new) {
           ServeRequest req = std::move(cand);
           waiting_reqs.erase(waiting_reqs.begin() + static_cast<ptrdiff_t>(pick_idx));
@@ -1249,9 +1258,9 @@ int main(int argc, char** argv) {
       int take = std::min(chunk_size, rem);
       int next_pos = r.prefill_pos + take;
       int aligned_end = (total_len / kPageSize) * kPageSize;
-      // Anchor block 0 (shared system prompt) once on cold prefill, and split at the last 64-token boundary
-      // so both Turn 2 and multi-turn chats always hit a saved GDN checkpoint!
-      if (r.prefill_pos == 0 && aligned_end > kPageSize &&
+      // Anchor block 0 (shared system prompt) once on cold short-chat prefill, and split at the last 64-token boundary
+      // so both Turn 2 and multi-turn chats always hit a saved GDN checkpoint without fragmenting 32K AgentX chunks!
+      if (r.prefill_pos == 0 && total_len <= 1024 && aligned_end > kPageSize &&
           pool.match_prefix(r.prefix_hashes, 1).second < 0) {
         take = std::min(take, kPageSize);
       } else if (r.prefill_pos < aligned_end && next_pos > aligned_end) {
