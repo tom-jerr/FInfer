@@ -16,8 +16,10 @@ finfer::cuda::Qwen35KernelConfig parse_cfg(const std::string& name) {
   auto c = finfer::cuda::Qwen35KernelConfig::baseline();
   if (name == "baseline") return c;
   if (name == "fused_norm") { c.fuse_residual_rmsnorm = true; return c; }
-  if (name == "gdn_opt") { c.gdn_vec4_state = true; return c; }
-  if (name == "lm_head_vec") { c.lm_head_vec_gemv = true; return c; }
+  if (name == "gdn_smem" || name == "gdn_opt") { c.gdn_smem_splitv = true; return c; }
+  if (name == "attn_splitkv") { c.attn_split_kv = true; return c; }
+  if (name == "argmax_fast") { c.argmax_fast = true; return c; }
+  if (name == "lm_head_b1" || name == "lm_head_vec") { c.lm_head_vec_gemv = true; return c; }
   if (name == "optimized" || name == "all") return finfer::cuda::Qwen35KernelConfig::optimized();
   return c;
 }

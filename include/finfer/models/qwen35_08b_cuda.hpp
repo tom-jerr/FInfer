@@ -12,11 +12,11 @@
 namespace finfer::cuda {
 
 struct Qwen35KernelConfig {
-  bool fuse_residual_rmsnorm = false;  // Fuse x += delta; h = rmsnorm(x)
-  bool fuse_gdn_conv_silu = false;     // Fuse conv1d + silu + a/b gate prep
-  bool gdn_vec4_state = false;         // Vectorized float4 (128-bit) GDN state load/store + warp-fused step
-  bool fuse_attn_qknorm_rope = false;  // Fuse QK-norm + partial RoPE + KV cache write
-  bool lm_head_vec_gemv = false;       // Custom vectorized BF16x8 GEMV for B<=4 lm_head (vs cuBLAS)
+  bool fuse_residual_rmsnorm = false;  // Fuse x += delta; h = rmsnorm(x) (128-bit uint4)
+  bool gdn_smem_splitv = false;        // 4-way Split-V SMEM-resident GDN + fused a/b + warp norm_gated
+  bool attn_split_kv = false;          // 1-warp uint4 Split-KV Flash-Decoding + zero-sync prefill attn
+  bool argmax_fast = false;            // 2-stage multi-block uint4 argmax over vocab
+  bool lm_head_vec_gemv = false;       // Custom uint4 BF16x8 GEMV for rows_out==1 (when-dispatched vs cuBLAS)
   bool use_cuda_graph = true;
 
   static Qwen35KernelConfig baseline() { return {}; }
