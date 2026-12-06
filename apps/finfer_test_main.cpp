@@ -20,6 +20,9 @@ finfer::cuda::Qwen35KernelConfig parse_cfg(const std::string& name) {
   if (name == "attn_splitkv") { c.attn_split_kv = true; return c; }
   if (name == "argmax_fast") { c.argmax_fast = true; return c; }
   if (name == "lm_head_b1" || name == "lm_head_vec") { c.lm_head_vec_gemv = true; return c; }
+  if (name == "round2") return finfer::cuda::Qwen35KernelConfig::round2();
+  if (name == "r2_chunk") { auto r = finfer::cuda::Qwen35KernelConfig::round2(); r.gdn_chunk_wy = true; return r; }
+  if (name == "r3_gemv1_lt") { auto r = finfer::cuda::Qwen35KernelConfig::optimized(); r.small_batch_gemv_max_b = 1; return r; }
   if (name == "optimized" || name == "all") return finfer::cuda::Qwen35KernelConfig::optimized();
   return c;
 }
@@ -44,13 +47,17 @@ double top20_kl(const std::vector<int32_t>& r_ids, const std::vector<float>& r_l
   return std::max(0.0, kl);
 }
 
-// Curated multi-prompt evaluation set (different contexts & lengths) for e2e-logits verification.
+// Curated multi-prompt evaluation set (short + long L=96 crossing chunk boundary) for e2e-logits verification.
 std::vector<std::vector<int32_t>> default_prompts() {
+  std::vector<int32_t> long_prompt;
+  const std::vector<int32_t> seg = {760, 6511, 314, 9338, 369, 11751, 13, 198};
+  for (int i = 0; i < 12; ++i) long_prompt.insert(long_prompt.end(), seg.begin(), seg.end());  // 96 tokens
   return {
       {760, 6511, 314, 9338, 369},                                       // "The capital of France is"
       {1986, 374, 264, 1273, 315, 4522, 10845, 304, 279, 1879, 13},      // technical sentence
       {40, 1079, 264, 15235, 17847, 13, 358, 646, 1492, 498, 448, 220},  // assistant prompt
       {755, 760, 220, 17, 15, 17, 21, 3272, 11, 279, 1429, 315, 15235},  // numeric + prose
+      long_prompt,                                                       // 96 tokens -> exercises chunked WY GDN (64+32)
   };
 }
 

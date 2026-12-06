@@ -19,6 +19,25 @@ finfer::cuda::Qwen35KernelConfig parse_cfg(const std::string& name) {
   if (name == "attn_splitkv") { c.attn_split_kv = true; return c; }
   if (name == "argmax_fast") { c.argmax_fast = true; return c; }
   if (name == "lm_head_b1" || name == "lm_head_vec") { c.lm_head_vec_gemv = true; return c; }
+  if (name == "round2") return finfer::cuda::Qwen35KernelConfig::round2();
+  if (name == "r2_lt") { auto r = finfer::cuda::Qwen35KernelConfig::round2(); r.use_cublas_lt = true; return r; }
+  if (name == "r2_qkv") { auto r = finfer::cuda::Qwen35KernelConfig::round2(); r.fuse_qkv_proj = true; return r; }
+  if (name == "r2_gemv1") { auto r = finfer::cuda::Qwen35KernelConfig::round2(); r.fuse_qkv_proj = true; r.small_batch_gemv_max_b = 1; return r; }
+  if (name == "r2_gemv4") { auto r = finfer::cuda::Qwen35KernelConfig::round2(); r.fuse_qkv_proj = true; r.small_batch_gemv_max_b = 4; return r; }
+  if (name == "r2_chunk") { auto r = finfer::cuda::Qwen35KernelConfig::round2(); r.gdn_chunk_wy = true; return r; }
+  if (name == "r3_gemv1_lt") {
+    auto r = finfer::cuda::Qwen35KernelConfig::optimized();
+    r.small_batch_gemv_max_b = 1;
+    return r;
+  }
+  if (name == "r3_lt_only") {
+    auto r = finfer::cuda::Qwen35KernelConfig::optimized();
+    r.small_batch_gemv_max_b = 0;
+    return r;
+  }
+  if (name == "r4_gemv4") { auto r = finfer::cuda::Qwen35KernelConfig::optimized(); r.small_batch_gemv_max_b = 4; r.use_cublas_lt = false; return r; }
+  if (name == "r4_gemv8") { auto r = finfer::cuda::Qwen35KernelConfig::optimized(); r.small_batch_gemv_max_b = 8; r.use_cublas_lt = false; return r; }
+  if (name == "r4_gemv4_lt") { auto r = finfer::cuda::Qwen35KernelConfig::optimized(); r.small_batch_gemv_max_b = 4; r.use_cublas_lt = true; return r; }
   if (name == "optimized" || name == "all") return finfer::cuda::Qwen35KernelConfig::optimized();
   if (name == "eager") { c.use_cuda_graph = false; return c; }
   return c;
@@ -145,14 +164,18 @@ int main(int argc, char** argv) {
   }
 
   if (profile_ops) {
-    auto bd = eng.profile_decode_ops(1, 512);
-    std::vector<std::pair<std::string, double>> sorted(bd.op_us.begin(), bd.op_us.end());
-    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-    std::cout << "mix (B=1, ctx=512, total=" << std::setprecision(2) << (bd.total_us / 1000.0) << " ms):\n";
-    for (const auto& [k, v] : sorted) {
-      std::cout << "  " << std::left << std::setw(22) << k << std::right << std::setw(8) << v
-                << " us (" << std::setw(5) << (v / bd.total_us * 100.0) << "%)\n";
-    }
+    auto print_bd = [](const char* title, const finfer::cuda::OpBreakdown& bd) {
+      std::vector<std::pair<std::string, double>> sorted(bd.op_us.begin(), bd.op_us.end());
+      std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+      std::cout << title << " (total=" << std::setprecision(2) << (bd.total_us / 1000.0) << " ms):\n";
+      for (const auto& [k, v] : sorted) {
+        std::cout << "  " << std::left << std::setw(22) << k << std::right << std::setw(8) << v
+                  << " us (" << std::setw(5) << (v / bd.total_us * 100.0) << "%)\n";
+      }
+    };
+    print_bd("mix decode B=1 ctx=512", eng.profile_decode_ops(1, 512));
+    print_bd("mix decode B=4 ctx=512", eng.profile_decode_ops(4, 512));
+    print_bd("mix prefill L=512", eng.profile_prefill_ops(512));
   }
   return 0;
 }

@@ -70,7 +70,7 @@ if(FINFER_ENABLE_CUDA)
   set_target_properties(finfer_hal_cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED OFF)
   target_compile_options(finfer_hal_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
   target_include_directories(finfer_hal_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(finfer_hal_cuda PUBLIC finfer_core finfer_runtime CUDA::cudart CUDA::cublas)
+  target_link_libraries(finfer_hal_cuda PUBLIC finfer_core finfer_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
   add_executable(finfer-serve apps/finfer_serve_main.cpp)
   target_link_libraries(finfer-serve PRIVATE finfer_hal_cuda)
 

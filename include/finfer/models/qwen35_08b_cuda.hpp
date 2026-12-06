@@ -18,10 +18,18 @@ struct Qwen35KernelConfig {
   bool argmax_fast = false;            // 2-stage multi-block uint4 argmax over vocab
   bool lm_head_vec_gemv = false;       // Custom uint4 BF16x8 GEMV for rows_out==1 (when-dispatched vs cuBLAS)
   bool use_cuda_graph = true;
+  // Round 3/4 optimizations:
+  bool use_cublas_lt = false;          // Autotuned cuBLASLt 13.1 heuristics per (M,N,K)
+  bool fuse_qkv_proj = false;          // Fuse GDN (qkv+z+ab -> 8224) and Attn (q+kv -> 5120) projections
+  int small_batch_gemv_max_b = 0;      // Use custom weight-reuse uint4 BF16x8 GEMV for M <= this (0=off, 1 or 4)
+  bool gdn_chunk_wy = false;           // FLA Chunkwise WY Tensor Core GDN for prefill (T >= 64)
 
   static Qwen35KernelConfig baseline() { return {}; }
+  static Qwen35KernelConfig round2() {
+    return {true, true, true, true, true, true, false, false, 0, false};
+  }
   static Qwen35KernelConfig optimized() {
-    return {true, true, true, true, true, true};
+    return {true, true, true, true, true, true, false, true, 4, true};
   }
 };
 
@@ -85,8 +93,9 @@ class Qwen35CudaEngine {
   double bench_decode_us(int B, int ctx, int iters = 20, int warmup = 5);
   // Benchmarks prefill(L) behind cold L2 flush and returns median microseconds.
   double bench_prefill_us(int L, int iters = 10, int warmup = 3);
-  // Profiles per-op breakdown of decode_batch(B, ctx) eagerly using CUDA events.
+  // Profiles per-op breakdown of decode_batch(B, ctx) or prefill(L) eagerly using CUDA events.
   OpBreakdown profile_decode_ops(int B, int ctx);
+  OpBreakdown profile_prefill_ops(int L);
 
  private:
   struct Impl;
