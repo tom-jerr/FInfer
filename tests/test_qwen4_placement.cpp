@@ -86,6 +86,44 @@ FINFER_TEST(qwen4_placement_tp2_ep2) {
     check_spans(placement.slice(gdn + "linear_attn.conv1d.weight", 1).rows, qkv_rank1);
   }
 
+  // GDN z/a projections split output rows; out_proj splits input columns.
+  {
+    const auto z = placement.slice(gdn + "linear_attn.in_proj_z.weight", 0);
+    FINFER_CHECK(!z.replicated);
+    check_spans(z.rows, {{0, 2048}});
+    const auto a = placement.slice(gdn + "linear_attn.in_proj_a.weight", 0);
+    FINFER_CHECK(!a.replicated);
+    check_spans(a.rows, {{0, 16}});
+    const auto out = placement.slice(gdn + "linear_attn.out_proj.weight", 0);
+    FINFER_CHECK(!out.replicated);
+    FINFER_CHECK(out.allreduce_after);
+    FINFER_CHECK_EQ(out.cols.begin, static_cast<uint64_t>(0));
+    FINFER_CHECK_EQ(out.cols.end, static_cast<uint64_t>(2048));
+  }
+
+  // DSA k/v projections split the KV heads.
+  {
+    check_spans(placement.slice(dsa + "self_attn.k_proj.weight", 0).rows, {{0, 256}});
+    check_spans(placement.slice(dsa + "self_attn.k_proj.weight", 1).rows, {{256, 512}});
+    check_spans(placement.slice(dsa + "self_attn.v_proj.weight", 0).rows, {{0, 256}});
+    check_spans(placement.slice(dsa + "self_attn.v_proj.weight", 1).rows, {{256, 512}});
+  }
+
+  // DSA indexer and the whole MTP head are replicated in M3.
+  {
+    const auto indexer = placement.slice(dsa + "self_attn.indexer.index_qk_proj.weight", 0);
+    FINFER_CHECK(indexer.replicated);
+    FINFER_CHECK(indexer.rows.empty());
+    const auto mtp_q = placement.slice("mtp.layers.0.self_attn.q_proj.weight", 1);
+    FINFER_CHECK(mtp_q.replicated);
+    FINFER_CHECK(mtp_q.rows.empty());
+    const auto mtp_expert = placement.slice("mtp.layers.0.mlp.experts.0.gate_proj.weight", 1);
+    FINFER_CHECK(mtp_expert.replicated);
+    FINFER_CHECK(mtp_expert.rows.empty());
+    FINFER_CHECK_EQ(mtp_expert.cols.begin, static_cast<uint64_t>(0));
+    FINFER_CHECK_EQ(mtp_expert.cols.end, static_cast<uint64_t>(0));
+  }
+
   // Routed experts are EP2 contiguous: rank0 0-127, rank1 128-255.
   FINFER_CHECK_EQ(placement.local_expert_begin(0), static_cast<uint32_t>(0));
   FINFER_CHECK_EQ(placement.local_expert_end(0), static_cast<uint32_t>(128));

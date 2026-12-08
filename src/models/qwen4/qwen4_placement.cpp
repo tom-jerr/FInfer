@@ -52,6 +52,11 @@ TensorSlice Qwen4Placement::slice(const std::string& tensor_name, uint32_t rank)
   TensorSlice s;
   s.replicated = true;
 
+  // MTP head and DSA indexer are replicated in M3.
+  if (tensor_name.starts_with("mtp.") || tensor_name.find(".self_attn.indexer.") != std::string::npos) {
+    return s;
+  }
+
   const uint32_t expert = index_after(tensor_name, ".mlp.experts.");
   if (expert != kNoIndex) {
     s.replicated = is_local_expert(rank, expert);
