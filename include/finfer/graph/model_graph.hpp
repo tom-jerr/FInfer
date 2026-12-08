@@ -93,8 +93,20 @@ struct CostSignature {
   uint64_t state_bytes_per_seq = 0;     // per-rank recurrent state read+write bytes per seq
   uint64_t comm_bytes_per_token = 0;    // collective payload bytes per token
   uint32_t comm_group_size = 1;
+  uint64_t host_bytes_per_token = 0;    // pinned-host lookup bytes per token (PCIe H2D, not HBM)
+  bool tokens_from_seqs = false;        // lm_head/sample: rows = active seqs, not prefill chunk tokens
   uint32_t repeat = 1;                  // optional multiplier for repeated identical layers
   bool is_moe_routed = false;
+  // Optional MoE active-expert saturation (Coupon Collector): f_active(T) = 1 - (1 - k/E)^T
+  uint32_t moe_num_experts = 0;
+  uint32_t moe_top_k = 0;
+  uint32_t moe_tokens_mult = 1;         // e.g., attn_dp when DP ranks share EP experts
+  uint32_t moe_ep_ranks = 1;            // if > 1, uses dynamic binomial load-imbalance gamma(T, ep)
+  // Optional Sparse Attention KV budget cap (e.g. Qwen4 DSA budget = 2048 tokens)
+  uint32_t sparse_kv_budget = 0;
+  // Optional comm-compute overlap specification (for comm ops on stream_id > 0)
+  double overlap_fraction = 0.0;        // max fraction of this comm op overlapable [0, 1]
+  std::string overlap_partner;          // op name (e.g. "shared_expert") or "*" for DBO layer compute
 };
 
 struct OpNode {
@@ -122,6 +134,7 @@ struct ModelGraph {
   std::vector<StateDesc> states;
   std::vector<BufferDesc> buffers;
   std::map<std::string, ProgramSpec> programs;
+  uint64_t host_resident_bytes = 0;  // pinned host tables (e.g. n-gram embedding), all ranks
 };
 
 class ModelGraphBuilder {
@@ -132,6 +145,7 @@ class ModelGraphBuilder {
   }
 
   void add_state(StateDesc s) { graph_.states.push_back(std::move(s)); }
+  void add_host_resident(uint64_t bytes) { graph_.host_resident_bytes += bytes; }
 
   uint32_t add_buffer(std::string name, DType dtype, BufferKind kind, uint64_t max_elements,
                       WeightRole role = WeightRole::Replicated) {

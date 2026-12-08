@@ -1,0 +1,121 @@
+{
+  "baseline": "vllm_baseline_32k",
+  "optimized": "vllm_optimized_4k_hcsp_graph",
+  "prompts": 16,
+  "exact_prompts": 2,
+  "token_prefix_match_pct": 19.921875,
+  "divergences": [
+    {
+      "prompt": 0,
+      "prefix": 1,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 16,
+      "optimized_at": 220
+    },
+    {
+      "prompt": 1,
+      "prefix": 2,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 15,
+      "optimized_at": 24
+    },
+    {
+      "prompt": 2,
+      "prefix": 4,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 21,
+      "optimized_at": 15
+    },
+    {
+      "prompt": 3,
+      "prefix": 0,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 220,
+      "optimized_at": 198
+    },
+    {
+      "prompt": 4,
+      "prefix": 2,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 24,
+      "optimized_at": 15
+    },
+    {
+      "prompt": 6,
+      "prefix": 3,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 24,
+      "optimized_at": 99524
+    },
+    {
+      "prompt": 7,
+      "prefix": 2,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 17,
+      "optimized_at": 16
+    },
+    {
+      "prompt": 8,
+      "prefix": 45,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 198,
+      "optimized_at": 15
+    },
+    {
+      "prompt": 9,
+      "prefix": 3,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 16,
+      "optimized_at": 17
+    },
+    {
+      "prompt": 10,
+      "prefix": 6,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 220,
+      "optimized_at": 16
+    },
+    {
+      "prompt": 11,
+      "prefix": 0,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 198,
+      "optimized_at": 271
+    },
+    {
+      "prompt": 13,
+      "prefix": 5,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 16,
+      "optimized_at": 86402
+    },
+    {
+      "prompt": 14,
+      "prefix": 1,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 16,
+      "optimized_at": 17
+    },
+    {
+      "prompt": 15,
+      "prefix": 2,
+      "baseline_len": 64,
+      "optimized_len": 64,
+      "baseline_at": 15,
+      "optimized_at": 24
+    }
+  ]
+}

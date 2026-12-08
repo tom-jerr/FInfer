@@ -9,6 +9,17 @@ namespace finfer {
 
 enum class WeightRole { Replicated, Attention, DenseOrRecurrent, RoutedExpert };
 
+enum class OverlapMode { None, SharedExpert, DualBatch };
+
+inline const char* overlap_mode_name(OverlapMode m) {
+  switch (m) {
+    case OverlapMode::None: return "none";
+    case OverlapMode::SharedExpert: return "se_overlap";
+    case OverlapMode::DualBatch: return "dbo";
+  }
+  return "none";
+}
+
 struct ParallelConfig {
   uint32_t world_size = 1;
   uint32_t attn_tp = 1;
@@ -16,6 +27,8 @@ struct ParallelConfig {
   uint32_t dcp = 1;
   uint32_t moe_ep = 1;
   uint32_t moe_tp = 1;
+  uint32_t pp = 1;
+  OverlapMode overlap = OverlapMode::None;
 
   bool operator==(const ParallelConfig&) const = default;
 };

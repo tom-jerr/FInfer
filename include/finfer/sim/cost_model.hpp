@@ -13,11 +13,25 @@ struct OpTimeEstimate {
   double compute_us = 0.0;
   double mem_us = 0.0;
   double comm_us = 0.0;
+  double io_us = 0.0;  // pinned-host gather + H2D over PCIe (e.g. PLE n-gram lookup)
   bool used_calibration = false;
+  // Raw traffic and physical (100% eff, no launch) ceilings for roofline reporting.
+  double flops = 0.0;
+  double bytes = 0.0;
+  uint64_t host_bytes = 0;
+  double l1_compute_us = 0.0;
+  double l1_mem_us = 0.0;
 };
 
 struct ProgramTimeEstimate {
   double total_us = 0.0;
+  double compute_us = 0.0;
+  double comm_us = 0.0;
+  double io_us = 0.0;
+  double overlapped_us = 0.0;
+  double l1_compute_us = 0.0;
+  double l1_mem_us = 0.0;
+  double l2_us = 0.0;  // per-op max(compute, mem), no launch/comm/IO overhead
   std::map<std::string, double> op_us;
 };
 

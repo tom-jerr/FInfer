@@ -1,0 +1,129 @@
+{
+  "name": "2x RTX 4090 (sm_89, PCIe/SHM, vLLM TP2+EP2 breakable-graph calibrated)",
+  "vram_gb": 23.516,
+  "comm_reserve_gb": 1.85,
+  "peak_bf16_tflops": 165.2,
+  "peak_fp8_tflops": 330.3,
+  "hbm_bw_gbps": 1008.0,
+  "link_bw_gbps": 12.4,
+  "link_alpha_us": 41.0,
+  "graph_comm_alpha_us": 41.0,
+  "comm_overlap_eff": 0.82,
+  "eager_launch_us": 5.5,
+  "graph_launch_us": 15.0,
+  "graph_op_launch_us": 1.2,
+  "compute_eff": 0.96,
+  "bw_eff": 0.91,
+  "fp8_moe_eff": 0.82,
+  "calibrated_tables": {
+    "allreduce": [
+      {
+        "x": 4096,
+        "us": 41.34
+      },
+      {
+        "x": 16384,
+        "us": 41.03
+      },
+      {
+        "x": 65536,
+        "us": 42.76
+      },
+      {
+        "x": 262144,
+        "us": 49.29
+      },
+      {
+        "x": 524288,
+        "us": 61.93
+      },
+      {
+        "x": 1048576,
+        "us": 101.77
+      },
+      {
+        "x": 4194304,
+        "us": 346.72
+      },
+      {
+        "x": 16777216,
+        "us": 1367.87
+      },
+      {
+        "x": 33554432,
+        "us": 2613.52
+      }
+    ],
+    "moe_alltoall": [
+      {
+        "x": 4096,
+        "us": 39.33
+      },
+      {
+        "x": 16384,
+        "us": 41.26
+      },
+      {
+        "x": 65536,
+        "us": 60.85
+      },
+      {
+        "x": 262144,
+        "us": 39.82
+      },
+      {
+        "x": 524288,
+        "us": 44.93
+      },
+      {
+        "x": 1048576,
+        "us": 66.60
+      },
+      {
+        "x": 4194304,
+        "us": 245.91
+      },
+      {
+        "x": 16777216,
+        "us": 855.87
+      },
+      {
+        "x": 33554432,
+        "us": 1679.01
+      }
+    ]
+  },
+  "host_io_base_us": 19.0,
+  "host_io_bw_gbps": 15.1,
+  "host_ram_gb": 80.24,
+  "calibration_refs": {
+    "engine": "vLLM 0.1.dev26393+gf247de72b (Qwen4 build)",
+    "model": "Qwen4-35B-A3B-FP8",
+    "flags": "TP=2 EP=2, prefix-caching, chunked-prefill, async-scheduling, breakable CUDA graph",
+    "decode_tpot_ms": {
+      "1": 6.78,
+      "2": 8.23,
+      "4": 9.21,
+      "8": 11.24
+    },
+    "decode_effective_concurrency_cap": 8,
+    "prefill_ttft_ms": {
+      "128": 44.16,
+      "256": 134.26,
+      "512": 135.24,
+      "1024": 134.11,
+      "2048": 142.54,
+      "4096": 403.38,
+      "8192": 902.66
+    },
+    "ngram_host_io": {
+      "bytes_per_token": 2048,
+      "base_us": 19.0,
+      "bw_gbps": 15.1
+    },
+    "three_way_overlap_eff": {
+      "decode_b64": 0.683,
+      "prefill_2048": 0.765
+    }
+  }
+}

@@ -28,11 +28,21 @@ Result<HwProfile> HwProfile::parse_json_str(std::string_view json_text) {
   if (root.contains("hbm_bw_gbps")) prof.spec.hbm_bw_gbps = root["hbm_bw_gbps"].as_double();
   if (root.contains("link_bw_gbps")) prof.spec.link_bw_gbps = root["link_bw_gbps"].as_double();
   if (root.contains("link_alpha_us")) prof.spec.link_alpha_us = root["link_alpha_us"].as_double();
+  if (root.contains("graph_comm_alpha_us")) {
+    prof.spec.graph_comm_alpha_us = root["graph_comm_alpha_us"].as_double();
+  }
+  if (root.contains("comm_overlap_eff")) {
+    prof.spec.comm_overlap_eff = root["comm_overlap_eff"].as_double();
+  }
   if (root.contains("eager_launch_us")) prof.spec.eager_launch_us = root["eager_launch_us"].as_double();
   if (root.contains("graph_launch_us")) prof.spec.graph_launch_us = root["graph_launch_us"].as_double();
   if (root.contains("graph_op_launch_us")) prof.spec.graph_op_launch_us = root["graph_op_launch_us"].as_double();
   if (root.contains("compute_eff")) prof.spec.compute_eff = root["compute_eff"].as_double();
   if (root.contains("bw_eff")) prof.spec.bw_eff = root["bw_eff"].as_double();
+  if (root.contains("fp8_moe_eff")) prof.spec.fp8_moe_eff = root["fp8_moe_eff"].as_double();
+  if (root.contains("host_io_base_us")) prof.spec.host_io_base_us = root["host_io_base_us"].as_double();
+  if (root.contains("host_io_bw_gbps")) prof.spec.host_io_bw_gbps = root["host_io_bw_gbps"].as_double();
+  if (root.contains("host_ram_gb")) prof.spec.host_ram_gb = root["host_ram_gb"].as_double();
 
   if (root.contains("calibrated_tables") && root["calibrated_tables"].is_object()) {
     for (const auto& [key, arr] : root["calibrated_tables"].as_object()) {

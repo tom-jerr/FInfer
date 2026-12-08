@@ -18,11 +18,18 @@ struct HwSpec {
   double hbm_bw_gbps = 1008.0;
   double link_bw_gbps = 25.0;
   double link_alpha_us = 12.0;
+  double graph_comm_alpha_us = 0.0;     // optional CUDA-graph collective alpha (0 -> link_alpha_us)
+  double comm_overlap_eff = 0.80;       // measured GPU-side comm-compute overlap efficiency [0, 1]
   double eager_launch_us = 6.0;
   double graph_launch_us = 15.0;
   double graph_op_launch_us = 0.0;  // optional per-op graph/inter-kernel tax (calibrated)
   double compute_eff = 0.65;
   double bw_eff = 0.78;
+  double fp8_moe_eff = 1.0;         // optional MoE FP8 grouped-GEMM kernel efficiency multiplier
+  // Pinned-host embedding lookup (e.g. Qwen4 PLE n-gram table): gather latency + PCIe H2D.
+  double host_io_base_us = 0.0;
+  double host_io_bw_gbps = 0.0;
+  double host_ram_gb = 0.0;         // 0 = unknown/unbounded
 };
 
 struct CalibPoint {

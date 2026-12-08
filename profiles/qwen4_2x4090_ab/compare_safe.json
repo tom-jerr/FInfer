@@ -1,0 +1,8 @@
+{
+  "baseline": "vllm_baseline_32k",
+  "optimized": "vllm_4k_nohc",
+  "prompts": 16,
+  "exact_prompts": 16,
+  "token_prefix_match_pct": 100.0,
+  "divergences": []
+}

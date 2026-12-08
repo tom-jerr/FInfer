@@ -24,6 +24,7 @@ struct ParallelCandidate {
   bool feasible = false;
   uint64_t weight_bytes_per_rank = 0;
   uint64_t free_kv_bytes_per_rank = 0;
+  uint64_t host_bytes_per_rank = 0;
   double decode_step_ms_b1 = 0.0;
   double max_slo_output_tok_s = 0.0;
   uint32_t max_slo_batch_per_dp = 0;

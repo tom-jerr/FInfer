@@ -7,14 +7,19 @@ Status SingleNodeTopology::validate() const {
   if (w != 1 && w != 2 && w != 4 && w != 8) {
     return Status::Error(ErrorCode::InvalidArg, "single-node world_size must be in {1, 2, 4, 8}");
   }
-  if (cfg_.attn_tp == 0 || cfg_.attn_dp == 0 || cfg_.dcp == 0 || cfg_.moe_ep == 0 || cfg_.moe_tp == 0) {
+  if (cfg_.attn_tp == 0 || cfg_.attn_dp == 0 || cfg_.dcp == 0 || cfg_.moe_ep == 0 || cfg_.moe_tp == 0 ||
+      cfg_.pp == 0) {
     return Status::Error(ErrorCode::InvalidArg, "parallelism degrees must be >= 1");
   }
-  if (cfg_.attn_tp * cfg_.attn_dp != w) {
-    return Status::Error(ErrorCode::InvalidArg, "attn_tp * attn_dp must equal world_size");
+  if ((w % cfg_.pp) != 0) {
+    return Status::Error(ErrorCode::InvalidArg, "pp must divide world_size");
   }
-  if (cfg_.moe_ep * cfg_.moe_tp != w) {
-    return Status::Error(ErrorCode::InvalidArg, "moe_ep * moe_tp must equal world_size");
+  const uint32_t stage_w = w / cfg_.pp;
+  if (cfg_.attn_tp * cfg_.attn_dp != stage_w) {
+    return Status::Error(ErrorCode::InvalidArg, "attn_tp * attn_dp * pp must equal world_size");
+  }
+  if (cfg_.moe_ep * cfg_.moe_tp != stage_w) {
+    return Status::Error(ErrorCode::InvalidArg, "moe_ep * moe_tp * pp must equal world_size");
   }
   if (cfg_.dcp > cfg_.attn_tp || (cfg_.attn_tp % cfg_.dcp) != 0) {
     return Status::Error(ErrorCode::InvalidArg, "dcp must divide attn_tp");
@@ -34,8 +39,8 @@ uint32_t SingleNodeTopology::weight_shard_factor(WeightRole role) const {
   switch (role) {
     case WeightRole::Replicated: return 1;
     case WeightRole::Attention:
-    case WeightRole::DenseOrRecurrent: return cfg_.attn_tp;
-    case WeightRole::RoutedExpert: return cfg_.moe_ep * cfg_.moe_tp;
+    case WeightRole::DenseOrRecurrent: return cfg_.attn_tp * cfg_.pp;
+    case WeightRole::RoutedExpert: return cfg_.moe_ep * cfg_.moe_tp * cfg_.pp;
   }
   return 1;
 }
