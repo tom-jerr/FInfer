@@ -31,6 +31,8 @@ Measured on **Qwen3.5-0.8B (BF16)**, **RTX 4060 Laptop (SM89)** (from `OPTIMIZAT
 | **AgentX-128 (Wave QPS=1.2, burst=0.5)** | TTFT p50              | **1.86s** (**2.24x** faster) |                   `4.17s` |
 | **AgentX-128 (Wave QPS=1.2, burst=0.5)** | TPOT p50              |                   **39.2ms** |                  `52.4ms` |
 
+For **Qwen3-0.6B W8A8+GPTQ+QuaRot+KV8-Block vs FInfer BF16 vs vLLM BF16** (L1/L2 roofline bounds, SM89 Tensor Core INT8 FlashAttention, full 1,319-problem GSM8K accuracy, and online serving benchmarks), see [docs/qwen3_06b_w8a8_vs_bf16_report.md](docs/qwen3_06b_w8a8_vs_bf16_report.md).
+
 ## Quick Start
 
 ### Build & Test
@@ -67,9 +69,10 @@ python3 scripts/bench_serving.py \
 
 ```text
 apps/          CLI entrypoints (finfer-serve, finfer-sim, finfer-profile, finfer-bench, finfer-agentx, finfer-test)
+server/        Modular per-(model, quant) serving binaries + shared epoll/SSE/SHM skeleton (server/common/)
 include/       Public C++20 headers (finfer/core, hal, models, runtime, sim)
 src/           Core scheduler, prefix/state pools, SHM IPC, BPE tokenizer, CUDA HAL & kernels, simulator
-models/        Model graph definitions (Qwen3.5-0.8B, Qwen3.5-35B-A3B, toy hybrid MoE)
+models/        Model graph definitions (Qwen3.5-0.8B, Qwen3.5-35B-A3B, Qwen3-0.6B BF16/W8A8, toy hybrid MoE)
 profiles/      Calibrated & analytical GPU roofline profiles
 web/           Live telemetry & serving workbench UI (index.html)
 workloads/     Agentic / multi-turn benchmark workloads
