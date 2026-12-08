@@ -74,6 +74,7 @@ if(FINFER_ENABLE_CUDA)
     src/hal/cuda/cuda_backend.cu
     src/models/qwen35_08b_cuda.cu
     src/models/qwen4/qwen4_gdn.cu
+    src/models/qwen4/qwen4_weights.cpp
   )
   set_target_properties(finfer_hal_cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED OFF)
   target_compile_options(finfer_hal_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
@@ -146,5 +147,21 @@ if(FINFER_ENABLE_CUDA)
     target_compile_definitions(test_qwen4_gdn PRIVATE
       FINFER_QWEN4_MODEL_DIR="${FINFER_QWEN4_MODEL_DIR}"
       FINFER_QWEN4_GDN_REF_DIR="${FINFER_QWEN4_GDN_REF_DIR}")
+  endif()
+
+  set(FINFER_QWEN4_WEIGHTS_REF_DIR "/tmp/qwen4_weights_slice"
+      CACHE PATH "Rank-slice dumps from scripts/qwen4_dump_slice.py")
+  # Layer 3 is the first full_attention layer of this checkpoint; layer 0 has no
+  # self_attn.q_proj. Run the script before configuring for these to be present.
+  if(EXISTS "${FINFER_QWEN4_MODEL_DIR}/config.json"
+     AND EXISTS "${FINFER_QWEN4_WEIGHTS_REF_DIR}/model.language_model.layers.3.self_attn.q_proj.weight/slice.bin"
+     AND EXISTS "${FINFER_QWEN4_WEIGHTS_REF_DIR}/model.language_model.layers.3.self_attn.o_proj.weight/slice.bin"
+     AND EXISTS "${FINFER_QWEN4_WEIGHTS_REF_DIR}/model.language_model.layers.0.mlp.experts.128.gate_proj.weight/slice.bin")
+    finfer_add_test(test_qwen4_weights tests/test_qwen4_weights.cu finfer_hal_cuda finfer_runtime)
+    set_target_properties(test_qwen4_weights PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+    target_compile_options(test_qwen4_weights PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    target_compile_definitions(test_qwen4_weights PRIVATE
+      FINFER_QWEN4_MODEL_DIR="${FINFER_QWEN4_MODEL_DIR}"
+      FINFER_QWEN4_WEIGHTS_REF_DIR="${FINFER_QWEN4_WEIGHTS_REF_DIR}")
   endif()
 endif()
