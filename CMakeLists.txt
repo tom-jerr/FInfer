@@ -41,6 +41,8 @@ add_library(finfer_models STATIC
   models/toy_hybrid_moe.cpp
   models/qwen35_35b_a3b.cpp
   models/qwen35_08b.cpp
+  models/qwen3_06b_w8a8.cpp
+  models/qwen3_06b_bf16.cpp
 )
 target_include_directories(finfer_models PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(finfer_models PUBLIC finfer_graph)
@@ -67,13 +69,28 @@ if(FINFER_ENABLE_CUDA)
   add_library(finfer_hal_cuda STATIC
     src/hal/cuda/cuda_backend.cu
     src/models/qwen35_08b_cuda.cu
+    src/models/qwen3_w8a8_cuda.cu
+    src/models/qwen3_bf16_cuda.cu
   )
   set_target_properties(finfer_hal_cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED OFF)
   target_compile_options(finfer_hal_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
   target_include_directories(finfer_hal_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(finfer_hal_cuda PUBLIC finfer_core finfer_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
   add_executable(finfer-serve apps/finfer_serve_main.cpp)
+  target_include_directories(finfer-serve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(finfer-serve PRIVATE finfer_hal_cuda)
+
+  add_executable(finfer-serve-qwen35-08b-bf16 server/qwen35_08b_bf16/main.cpp)
+  target_include_directories(finfer-serve-qwen35-08b-bf16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(finfer-serve-qwen35-08b-bf16 PRIVATE finfer_hal_cuda)
+
+  add_executable(finfer-serve-qwen3-06b-w8a8 server/qwen3_06b_w8a8/main.cpp)
+  target_include_directories(finfer-serve-qwen3-06b-w8a8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(finfer-serve-qwen3-06b-w8a8 PRIVATE finfer_hal_cuda)
+
+  add_executable(finfer-serve-qwen3-06b-bf16 server/qwen3_06b_bf16/main.cpp)
+  target_include_directories(finfer-serve-qwen3-06b-bf16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(finfer-serve-qwen3-06b-bf16 PRIVATE finfer_hal_cuda)
 
   add_executable(finfer-profile apps/finfer_profile_main.cpp)
   target_link_libraries(finfer-profile PRIVATE finfer_hal_cuda)
@@ -115,4 +132,7 @@ finfer_add_test(test_shm_ipc tests/test_shm_ipc.cpp finfer_runtime)
 if(FINFER_ENABLE_CUDA)
   finfer_add_test(test_cuda_hal_and_safetensors tests/test_cuda_hal_and_safetensors.cpp finfer_hal_cuda)
   finfer_add_test(test_qwen35_08b_cuda tests/test_qwen35_08b_cuda.cpp finfer_hal_cuda)
+  finfer_add_test(test_qwen3_w8a8_cuda tests/test_qwen3_w8a8_cuda.cpp finfer_hal_cuda)
+  finfer_add_test(test_rtx4060_qwen3_06b_w8a8_roofline tests/test_rtx4060_qwen3_06b_w8a8_roofline.cpp finfer_hal_cuda finfer_sim finfer_models)
+  finfer_add_test(test_qwen3_bf16_cuda tests/test_qwen3_bf16_cuda.cpp finfer_hal_cuda finfer_sim finfer_models)
 endif()

@@ -941,7 +941,7 @@
       wrap.className = 'msg ' + role;
       const roleEl = document.createElement('div');
       roleEl.className = 'msg-role';
-      roleEl.textContent = role === 'user' ? 'User' : 'Qwen3.5-0.8B';
+      roleEl.textContent = role === 'user' ? 'User' : (window.__activeModelLabel || 'FInfer');
       const bodyEl = document.createElement('div');
       bodyEl.className = 'msg-body';
       bodyEl.textContent = initialText;
@@ -1130,6 +1130,12 @@
     }
 
     function updateTelemetry(d) {
+      if (d.model && window.__activeModelLabel !== d.model) {
+        window.__activeModelLabel = d.model;
+        document.title = `FInfer · ${d.model} Serving Workbench`;
+        const hc = document.getElementById('headerContext');
+        if (hc) hc.textContent = `${d.model} · ${d.hardware || 'RTX 4060 Laptop (sm_89)'} · epoll + SSE + Radix Cache`;
+      }
       const hs = document.getElementById('healthStatus');
       if (d.status === 'ok') {
         hs.textContent = `Worker #${d.worker_pid} · Ready (${d.load_s.toFixed(2)}s boot)`;
