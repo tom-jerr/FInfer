@@ -51,6 +51,7 @@ add_library(finfer_runtime STATIC
   src/runtime/shm_ipc.cpp
   src/runtime/bpe_tokenizer.cpp
   src/models/qwen4_checkpoint.cpp
+  src/models/qwen4/qwen4_placement.cpp
 )
 target_link_libraries(finfer_runtime PUBLIC finfer_core rt pthread)
 
@@ -124,6 +125,9 @@ set(FINFER_QWEN4_MODEL_DIR "/root/public-storage/model/Qwen/Qwen4-35B-A3B-FP8"
 if(EXISTS "${FINFER_QWEN4_MODEL_DIR}/config.json")
   finfer_add_test(test_qwen4_checkpoint tests/test_qwen4_checkpoint.cpp finfer_runtime)
   target_compile_definitions(test_qwen4_checkpoint PRIVATE
+    FINFER_QWEN4_MODEL_DIR="${FINFER_QWEN4_MODEL_DIR}")
+  finfer_add_test(test_qwen4_placement tests/test_qwen4_placement.cpp finfer_runtime)
+  target_compile_definitions(test_qwen4_placement PRIVATE
     FINFER_QWEN4_MODEL_DIR="${FINFER_QWEN4_MODEL_DIR}")
 endif()
 finfer_add_test(test_shm_ipc tests/test_shm_ipc.cpp finfer_runtime)
