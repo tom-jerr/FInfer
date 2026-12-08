@@ -72,6 +72,7 @@ if(FINFER_ENABLE_CUDA)
   add_library(finfer_hal_cuda STATIC
     src/hal/cuda/cuda_backend.cu
     src/models/qwen35_08b_cuda.cu
+    src/models/qwen4/qwen4_gdn.cu
   )
   set_target_properties(finfer_hal_cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED OFF)
   target_compile_options(finfer_hal_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
