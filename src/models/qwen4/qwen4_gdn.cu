@@ -173,10 +173,11 @@ Status qwen4_gdn_forward(const GdnLayerWeights& w, const GdnDims& dims, const bf
                          int T, float* state, cudaStream_t stream) {
   const int hk = dims.hk, hv = dims.hv, d = dims.d, qkv_dim = dims.qkv_dim, z_dim = dims.z_dim;
   if (T <= 0 || hk <= 0 || hv <= 0 || d <= 0 || (d & 31) != 0 || (hv % hk) != 0 ||
-      qkv_dim != 2 * hk * d + hv * d || z_dim != hv * d) {
+      dims.h <= 0 || qkv_dim != 2 * hk * d + hv * d || z_dim != hv * d) {
     return Status::Error(ErrorCode::InvalidArg, "qwen4_gdn_forward: invalid GdnDims");
   }
 
+  // shortcut: per-call temporaries, pass a context-owned workspace when the runner lands
   const size_t tokens = static_cast<size_t>(T);
   auto qkv = CudaBuffer::alloc(tokens * qkv_dim * 2);
   auto z = CudaBuffer::alloc(tokens * z_dim * 2);

@@ -119,3 +119,12 @@ FINFER_TEST(qwen4_gdn_layer0_matches_pytorch_reference) {
   FINFER_CHECK(y1 < 2e-2f);
   FINFER_CHECK(y512 < 2e-2f);
 }
+
+// A forgotten GdnDims::h must fail loudly instead of returning Ok with `out` untouched.
+FINFER_TEST(qwen4_gdn_rejects_zero_hidden) {
+  GdnLayerWeights w;
+  const GdnDims dims{kHk, kHv, kD, kQkv, kZ};  // h omitted -> 0
+  const auto st = finfer::qwen4::qwen4_gdn_forward(w, dims, nullptr, nullptr, 1, nullptr, nullptr);
+  FINFER_CHECK(!st.ok());
+  FINFER_CHECK(st.code == finfer::ErrorCode::InvalidArg);
+}
