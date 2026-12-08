@@ -51,9 +51,10 @@ OpTimeEstimate CostModel::estimate_op_us(const OpNode& op, const ShapeCtx& ctx, 
        static_cast<double>(op.cost.state_bytes_per_seq) * seqs) *
       scale;
 
-  const bool is_fp8 =
-      (op.cost.compute_dtype == DType::FP8E4M3 || op.cost.compute_dtype == DType::FP8E5M2);
-  const double peak_tflops = is_fp8 ? sp.peak_fp8_tflops : sp.peak_bf16_tflops;
+  const bool is_8bit_tc =
+      (op.cost.compute_dtype == DType::FP8E4M3 || op.cost.compute_dtype == DType::FP8E5M2 ||
+       op.cost.compute_dtype == DType::I8);
+  const double peak_tflops = is_8bit_tc ? sp.peak_fp8_tflops : sp.peak_bf16_tflops;
 
   OpTimeEstimate est;
   est.compute_us = (flops > 0.0 && peak_tflops > 0.0) ? flops / (sp.compute_eff * peak_tflops * 1e6) : 0.0;
