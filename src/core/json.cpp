@@ -214,6 +214,29 @@ void dump_impl(std::ostringstream& os, const JsonValue& v, int indent, int depth
 
 }  // namespace
 
+const std::string& JsonValue::as_string() const {
+  static const std::string empty;
+  return is_string() ? std::get<std::string>(data_) : empty;
+}
+
+const JsonValue::Array& JsonValue::as_array() const {
+  static const Array empty;
+  return is_array() ? std::get<Array>(data_) : empty;
+}
+
+const JsonValue::Object& JsonValue::as_object() const {
+  static const Object empty;
+  return is_object() ? std::get<Object>(data_) : empty;
+}
+
+const JsonValue& JsonValue::operator[](const std::string& k) const {
+  static const JsonValue null_val;
+  if (!is_object()) return null_val;
+  const auto& obj = std::get<Object>(data_);
+  auto it = obj.find(k);
+  return it == obj.end() ? null_val : it->second;
+}
+
 Result<JsonValue> parse_json(std::string_view input) { return Parser(input).parse(); }
 
 std::string dump_json(const JsonValue& value, int indent) {

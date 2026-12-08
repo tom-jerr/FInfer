@@ -71,6 +71,7 @@ enum class DType {
   I32,
   I64,
   U8,
+  I8,
 };
 
 inline const char* dtype_name(DType dt) {
@@ -84,6 +85,7 @@ inline const char* dtype_name(DType dt) {
     case DType::I32: return "i32";
     case DType::I64: return "i64";
     case DType::U8: return "u8";
+    case DType::I8: return "i8";
   }
   return "unknown";
 }
@@ -97,7 +99,8 @@ inline uint64_t tensor_bytes(DType dt, uint64_t n) {
     case DType::I64: return n * 8;
     case DType::FP8E4M3:
     case DType::FP8E5M2:
-    case DType::U8: return n;
+    case DType::U8:
+    case DType::I8: return n;
     case DType::MXFP4:
       // OCP MXFP4: 4-bit E2M1 payload + 1-byte E8M0 scale per 32 elements.
       return (n + 1) / 2 + (n + 31) / 32;

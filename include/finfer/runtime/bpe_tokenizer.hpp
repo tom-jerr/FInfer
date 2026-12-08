@@ -32,13 +32,23 @@ class BpeTokenizer {
   std::string decode_token(int32_t token_id) const;
   std::string decode(const std::vector<int32_t>& token_ids) const;
   bool is_stop_token(int32_t token_id) const {
-    return token_id == kEosId || token_id == kImEndId;
+    return token_id == eos_id_ || token_id == im_end_id_;
   }
+  int32_t eos_id() const { return eos_id_; }
+  int32_t im_start_id() const { return im_start_id_; }
+  int32_t im_end_id() const { return im_end_id_; }
+  int32_t think_start_id() const { return think_start_id_; }
+  int32_t think_end_id() const { return think_end_id_; }
   size_t vocab_size() const { return id_to_bytes_.size(); }
 
  private:
   void encode_piece(const std::string& piece, std::vector<int32_t>& out) const;
 
+  int32_t eos_id_ = kEosId;
+  int32_t im_start_id_ = kImStartId;
+  int32_t im_end_id_ = kImEndId;
+  int32_t think_start_id_ = kThinkStartId;
+  int32_t think_end_id_ = kThinkEndId;
   std::string byte_to_sym_[256];
   std::unordered_map<std::string, uint8_t> sym_to_byte_;
   std::unordered_map<std::string, int32_t> token_to_id_;

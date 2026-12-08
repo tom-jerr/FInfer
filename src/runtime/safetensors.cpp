@@ -2,9 +2,12 @@
 
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
+#include <sstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 #include "finfer/core/json.hpp"
 
@@ -20,6 +23,7 @@ Result<DType> parse_st_dtype(const std::string& s) {
   if (s == "I32") return DType::I32;
   if (s == "I64") return DType::I64;
   if (s == "U8") return DType::U8;
+  if (s == "I8") return DType::I8;
   return Status::Error(ErrorCode::NotSupported, "unsupported safetensors dtype: " + s);
 }
 
@@ -121,6 +125,69 @@ const uint8_t* SafetensorsFile::data_ptr(const std::string& name) const {
   const auto* ti = info(name);
   if (!ti || !mapped_) return nullptr;
   return static_cast<const uint8_t*>(mapped_) + payload_offset_ + ti->data_offset;
+}
+
+Result<ShardedSafetensors> ShardedSafetensors::open(const std::string& path_or_dir) {
+  struct stat st{};
+  if (stat(path_or_dir.c_str(), &st) != 0) {
+    return Status::Error(ErrorCode::IoError, "path does not exist: " + path_or_dir);
+  }
+  ShardedSafetensors out;
+  if (!S_ISDIR(st.st_mode)) {
+    auto sf = SafetensorsFile::open(path_or_dir);
+    if (!sf.ok()) return sf.status();
+    for (const auto& [k, _] : sf.value().tensors()) out.key_to_shard_[k] = 0;
+    out.shards_.push_back(std::move(sf.value()));
+    return out;
+  }
+
+  std::string index_path = path_or_dir + "/model.safetensors.index.json";
+  std::ifstream ifs(index_path);
+  if (!ifs) {
+    std::string single_path = path_or_dir + "/model.safetensors";
+    return ShardedSafetensors::open(single_path);
+  }
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  auto parsed = parse_json(oss.str());
+  if (!parsed.ok()) return parsed.status();
+  if (!parsed.value().is_object() || !parsed.value().contains("weight_map")) {
+    return Status::Error(ErrorCode::InvalidArg, "invalid safetensors index: " + index_path);
+  }
+
+  std::unordered_map<std::string, size_t> shard_idx;
+  for (const auto& [tkey, sval] : parsed.value()["weight_map"].as_object()) {
+    const std::string rel = sval.as_string();
+    auto it = shard_idx.find(rel);
+    size_t idx = 0;
+    if (it == shard_idx.end()) {
+      auto sf = SafetensorsFile::open(path_or_dir + "/" + rel);
+      if (!sf.ok()) return sf.status();
+      idx = out.shards_.size();
+      shard_idx[rel] = idx;
+      out.shards_.push_back(std::move(sf.value()));
+    } else {
+      idx = it->second;
+    }
+    out.key_to_shard_[tkey] = idx;
+  }
+  return out;
+}
+
+bool ShardedSafetensors::contains(const std::string& name) const {
+  return key_to_shard_.count(name) > 0;
+}
+
+const TensorInfo* ShardedSafetensors::info(const std::string& name) const {
+  auto it = key_to_shard_.find(name);
+  if (it == key_to_shard_.end()) return nullptr;
+  return shards_[it->second].info(name);
+}
+
+const uint8_t* ShardedSafetensors::data_ptr(const std::string& name) const {
+  auto it = key_to_shard_.find(name);
+  if (it == key_to_shard_.end()) return nullptr;
+  return shards_[it->second].data_ptr(name);
 }
 
 }  // namespace finfer

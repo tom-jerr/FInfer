@@ -49,4 +49,20 @@ class SafetensorsFile {
   std::map<std::string, TensorInfo> tensors_;
 };
 
+// Multi-shard Hugging Face safetensors loader (reads model.safetensors.index.json or single file).
+class ShardedSafetensors {
+ public:
+  ShardedSafetensors() = default;
+  static Result<ShardedSafetensors> open(const std::string& path_or_dir);
+
+  bool contains(const std::string& name) const;
+  const TensorInfo* info(const std::string& name) const;
+  const uint8_t* data_ptr(const std::string& name) const;
+  size_t num_shards() const { return shards_.size(); }
+
+ private:
+  std::vector<SafetensorsFile> shards_;
+  std::map<std::string, size_t> key_to_shard_;
+};
+
 }  // namespace finfer

@@ -41,30 +41,15 @@ class JsonValue {
   uint64_t as_u64(uint64_t def = 0) const {
     return (is_number() && std::get<double>(data_) >= 0.0) ? static_cast<uint64_t>(std::get<double>(data_)) : def;
   }
-  const std::string& as_string() const {
-    static const std::string empty;
-    return is_string() ? std::get<std::string>(data_) : empty;
-  }
-  const Array& as_array() const {
-    static const Array empty;
-    return is_array() ? std::get<Array>(data_) : empty;
-  }
-  const Object& as_object() const {
-    static const Object empty;
-    return is_object() ? std::get<Object>(data_) : empty;
-  }
+  const std::string& as_string() const;
+  const Array& as_array() const;
+  const Object& as_object() const;
 
   bool contains(const std::string& k) const {
     return is_object() && std::get<Object>(data_).count(k) > 0;
   }
 
-  const JsonValue& operator[](const std::string& k) const {
-    static const JsonValue null_val;
-    if (!is_object()) return null_val;
-    const auto& obj = std::get<Object>(data_);
-    auto it = obj.find(k);
-    return it == obj.end() ? null_val : it->second;
-  }
+  const JsonValue& operator[](const std::string& k) const;
 
  private:
   std::variant<std::monostate, bool, double, std::string, Array, Object> data_;
