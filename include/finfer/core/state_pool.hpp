@@ -53,6 +53,7 @@ class IStatePool {
   virtual const PoolBudget& budget() const = 0;
   virtual Result<LeaseResult> lease(uint32_t worst_case_tokens) = 0;
   virtual Result<LeaseResult> lease_from(CheckpointHandle ckpt, uint32_t worst_case_tokens) = 0;
+  virtual Status grow_lease(LeaseHandle lease, uint32_t target_tokens) = 0;
   virtual Result<CheckpointResult> checkpoint(LeaseHandle lease, uint32_t token_len) = 0;
   virtual Result<CheckpointHandle> retire(LeaseHandle lease, uint32_t final_token_len) = 0;
   virtual void release_lease(LeaseHandle lease) = 0;
@@ -69,6 +70,7 @@ class FixedArenaStatePool final : public IStatePool {
   const PoolBudget& budget() const override { return budget_; }
   Result<LeaseResult> lease(uint32_t worst_case_tokens) override;
   Result<LeaseResult> lease_from(CheckpointHandle ckpt, uint32_t worst_case_tokens) override;
+  Status grow_lease(LeaseHandle lease, uint32_t target_tokens) override;
   Result<CheckpointResult> checkpoint(LeaseHandle lease, uint32_t token_len) override;
   Result<CheckpointHandle> retire(LeaseHandle lease, uint32_t final_token_len) override;
   void release_lease(LeaseHandle lease) override;

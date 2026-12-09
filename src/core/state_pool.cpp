@@ -132,6 +132,26 @@ Result<LeaseResult> FixedArenaStatePool::lease_from(CheckpointHandle ckpt, uint3
   return LeaseResult{LeaseHandle{id}, std::move(acts)};
 }
 
+Status FixedArenaStatePool::grow_lease(LeaseHandle lease, uint32_t target_tokens) {
+  auto it = leases_.find(lease.id);
+  if (it == leases_.end()) {
+    return Status::Error(ErrorCode::InvalidArg, "unknown lease handle");
+  }
+  auto& rec = it->second;
+  const uint32_t needed_pages = std::max<uint32_t>(1, pages_for(target_tokens));
+  if (needed_pages <= rec.pages.size()) return Status::Ok();
+  if (needed_pages > budget_.total_pages) {
+    return Status::Error(ErrorCode::ExceedsPool, "target_tokens exceeds pool capacity");
+  }
+  const uint32_t add = needed_pages - static_cast<uint32_t>(rec.pages.size());
+  if (free_pages_.size() < add) {
+    return Status::Error(ErrorCode::Busy, "insufficient free pages to grow lease");
+  }
+  rec.pages.reserve(needed_pages);
+  for (uint32_t i = 0; i < add; ++i) rec.pages.push_back(alloc_page());
+  return Status::Ok();
+}
+
 Result<CheckpointResult> FixedArenaStatePool::checkpoint(LeaseHandle lease, uint32_t token_len) {
   auto it = leases_.find(lease.id);
   if (it == leases_.end()) {

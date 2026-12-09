@@ -65,6 +65,56 @@ python3 scripts/bench_serving.py \
 ./build/finfer-sim --model qwen35-0.8b --profile profiles/rtx4060_laptop_sm89_calibrated.json --plan
 ```
 
+## Autonomous Optimization: KDA + Codex Judge (`kda/`)
+
+FInfer integrates an evidence-first **Kernel Design Agents (KDA)** + **Humanize/Codex RLCR Judge** workflow for both **GPU kernels** and **engine subsystems** (scheduler, radix prefix cache, KV pool), with deterministic anti-hacking / anti-special-case gates (`kda/judge/check_contract.py`) and read-only independent `codex exec` review (`kda/judge/run_judge.sh`).
+
+### Setup Optional Knowledge & Profiling Skills
+
+```bash
+mkdir -p third_party
+git clone --depth 1 https://github.com/mit-han-lab/ncu-report-skill.git third_party/ncu-report-skill
+git clone --depth 1 https://github.com/mit-han-lab/KernelWiki.git third_party/KernelWiki
+```
+
+For local RTX 4060 Laptop (`sm_89`, WSL2) Nsight Compute notes, see [docs/ncu_sm89_wsl2.md](docs/ncu_sm89_wsl2.md).
+
+### Kernel KDA Example (`kda/kernels/gdn_int8_q8kv8`)
+
+Symmetric frozen-baseline vs. candidate harness (identical ABI, stream, preallocated buffers, and `nvcc` flags) with independent FP32 oracle, 14 production/regression cases, interleaved CUDA-Event timing, and NCU profiling:
+
+```bash
+# 1. Build & run 14/14 correctness/regression gate + interleaved A/B benchmark
+make -C kda/kernels/gdn_int8_q8kv8 run
+
+# 2. Collect Nsight Compute profile (follow Profile -> Diagnose -> Plan)
+ncu --set detailed --import-source yes --launch-skip 4 --launch-count 4 \
+  -o kda/kernels/gdn_int8_q8kv8/profile/run_custom.ncu-rep \
+  kda/kernels/gdn_int8_q8kv8/build/bench_gdn --profile-solution 512
+
+# 3. Run static contract gate + independent read-only Codex Kernel Judge
+./kda/judge/run_judge.sh kda/kernels/gdn_int8_q8kv8 kernel
+```
+
+### Engine KDA Example (`kda/engine/sched_radix_kv`)
+
+Evaluates general `src/core/` optimizations (scheduler, radix eviction, KV pool) against QPS-driven **Public Dev + Hidden Holdout + Chaos + 24-Point Parameter Sweep** workloads in `finfer-sim`, enforcing immutable path locks, complexity/branch budgets, and zero workload-specific special cases:
+
+```bash
+# 1. Generate Dev(2) + Holdout(4) + Chaos(2) + Sweep(24) QPS traces
+python3 kda/engine/sched_radix_kv/bench/gen_workloads.py
+
+# 2. Rebuild & run all CTests + 32-trace finfer-sim evaluation
+cmake --build build -j && ctest --test-dir build --output-on-failure
+python3 kda/engine/sched_radix_kv/bench/eval_suite.py --tag cand --sweep \
+  --out kda/engine/sched_radix_kv/docs/cand.json
+
+# 3. Run static anti-special-case gate + independent read-only Codex Engine Judge
+./kda/judge/run_judge.sh kda/engine/sched_radix_kv engine
+```
+
+See [kda/README.md](kda/README.md) for task templates (`kda/templates/`) and contract rules.
+
 ## Project Layout
 
 ```text
@@ -73,6 +123,7 @@ server/        Modular per-(model, quant) serving binaries + shared epoll/SSE/SH
 include/       Public C++20 headers (finfer/core, hal, models, runtime, sim)
 src/           Core scheduler, prefix/state pools, SHM IPC, BPE tokenizer, CUDA HAL & kernels, simulator
 models/        Model graph definitions (Qwen3.5-0.8B, Qwen3.5-35B-A3B, Qwen3-0.6B BF16/W8A8, toy hybrid MoE)
+kda/           Kernel & engine KDA workspaces, task contracts, anti-hack static gate, and Codex Judge rubrics
 profiles/      Calibrated & analytical GPU roofline profiles
 web/           Live telemetry & serving workbench UI (index.html)
 workloads/     Agentic / multi-turn benchmark workloads
@@ -83,4 +134,5 @@ tests/         CTest unit & CUDA parity test suite
 ## Acknowledgments
 
 - **[kern](https://github.com/pegainfer-project/kern)**: Core inspiration for agent-native, per-model/per-GPU minimal inference architecture and autonomous kernel-engine co-design.
+- **KDA & Agentic Profiling Ecosystem**: [NVlabs/kda](https://github.com/NVlabs/kda), [BBuf/KDA-Pilot](https://github.com/BBuf/KDA-Pilot), [mit-han-lab/ncu-report-skill](https://github.com/mit-han-lab/ncu-report-skill), [mit-han-lab/KernelWiki](https://github.com/mit-han-lab/KernelWiki), and [PolyArch/humanize](https://github.com/PolyArch/humanize).
 - **Related Projects**: [vLLM](https://github.com/vllm-project/vllm) (PagedAttention & OpenAI-compatible serving/benchmarking baseline), [SGLang](https://github.com/sgl-project/sglang) (RadixAttention prefix caching), and [FlashAttention](https://github.com/Dao-AILab/flash-attention) / [FLA](https://github.com/fla-org/flash-linear-attention) (Tensor Core GQA and Chunkwise WY linear-attention primitives).

@@ -20,6 +20,9 @@ struct SchedulerPolicy {
   std::vector<uint32_t> decode_buckets = {1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128};
   bool has_recurrent_state = false;
   uint32_t page_tokens = 16;
+  uint32_t max_prefilling_per_dp = 1;
+  double wait_aging_per_sec = 0.25;
+  bool interleave_prefill_decode = true;
 };
 
 struct SchedulerMetrics {
@@ -60,6 +63,11 @@ class LockstepScheduler final : public IScheduler {
   const IStatePool& rank_pool(uint32_t rank) const { return *rank_pools_.at(rank); }
 
  private:
+  struct WaitingReq {
+    Request req;
+    uint64_t submit_us = 0;
+  };
+
   struct ActiveSeq {
     Request req;
     uint32_t dp_group = 0;
@@ -74,6 +82,8 @@ class LockstepScheduler final : public IScheduler {
 
   uint32_t bucket_for(uint32_t n) const;
   uint32_t active_count_in_group(uint32_t g) const;
+  uint32_t reserved_worst_pages_in_group(uint32_t g) const;
+  bool ensure_decode_pages(ActiveSeq& seq, uint32_t target_tokens);
   bool try_admit_one(const Request& req, uint64_t now_us, std::vector<std::vector<PoolAct>>& rank_acts);
   bool evict_from_group(uint32_t g);
   void release_seq_leases(ActiveSeq& seq);
@@ -84,11 +94,12 @@ class LockstepScheduler final : public IScheduler {
   SchedulerPolicy policy_;
   std::vector<std::unique_ptr<IStatePool>> rank_pools_;
   std::vector<std::unique_ptr<IPrefixCache>> dp_caches_;
-  std::deque<Request> waiting_;
+  std::deque<WaitingReq> waiting_;
   std::vector<std::deque<ActiveSeq>> prefilling_;  // per DP group
   std::vector<std::vector<ActiveSeq>> running_;    // per DP group
   std::vector<std::vector<PoolAct>> pending_acts_; // per rank acts queued for next step
   std::optional<StepPlan> in_flight_;
+  bool last_step_was_prefill_ = false;
   uint64_t next_step_id_ = 1;
   SchedulerMetrics metrics_;
 };

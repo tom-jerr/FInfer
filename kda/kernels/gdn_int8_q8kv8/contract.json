@@ -1,0 +1,29 @@
+{
+  "task_id": "gdn_int8_q8kv8",
+  "kind": "kernel",
+  "baseline_commit": "dc6c8a0",
+  "allowed_paths": [
+    "kda/kernels/gdn_int8_q8kv8/solution",
+    "kda/kernels/gdn_int8_q8kv8/docs",
+    "kda/kernels/gdn_int8_q8kv8/profile"
+  ],
+  "immutable_paths": [
+    "kda/kernels/gdn_int8_q8kv8/baseline",
+    "kda/kernels/gdn_int8_q8kv8/bench",
+    "kda/kernels/gdn_int8_q8kv8/Makefile",
+    "kda/kernels/gdn_int8_q8kv8/contract.json"
+  ],
+  "max_added_loc": 900,
+  "max_added_branches": 90,
+  "forbidden_patterns": [
+    "qwen35",
+    "agentx",
+    "seed\\s*==\\s*42"
+  ],
+  "required_evidence": [
+    "docs/draft.md",
+    "docs/plan.md",
+    "docs/results.md",
+    "docs/candidates.jsonl"
+  ]
+}

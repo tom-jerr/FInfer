@@ -5,6 +5,8 @@
 #include <limits>
 #include <sstream>
 
+#include "finfer/core/json.hpp"
+
 namespace finfer::runtime {
 namespace {
 
@@ -147,44 +149,9 @@ Result<BpeTokenizer> BpeTokenizer::load(const std::string& model_dir) {
     }
   }
 
-  // Register special tokens (auto-detect Qwen3 vs Qwen3.5 from tokenizer_config.json)
-  std::ifstream tcfs(model_dir + "/tokenizer_config.json", std::ios::binary);
-  if (tcfs) {
-    std::ostringstream tcss;
-    tcss << tcfs.rdbuf();
-    std::string tcfg = tcss.str();
-    auto find_added_id = [&](const std::string& content_tok) -> int32_t {
-      std::string needle = "\"content\": \"" + content_tok + "\"";
-      size_t pos = tcfg.find(needle);
-      if (pos == std::string::npos) {
-        needle = "\"content\":\"" + content_tok + "\"";
-        pos = tcfg.find(needle);
-      }
-      if (pos == std::string::npos) return -1;
-      // Search backward for the nearest numeric key `"151645": {`
-      size_t brace = tcfg.rfind('{', pos);
-      if (brace == std::string::npos) return -1;
-      size_t colon = tcfg.rfind(':', brace);
-      if (colon == std::string::npos) return -1;
-      size_t q2 = tcfg.rfind('"', colon);
-      if (q2 == std::string::npos || q2 == 0) return -1;
-      size_t q1 = tcfg.rfind('"', q2 - 1);
-      if (q1 == std::string::npos) return -1;
-      std::string id_str = tcfg.substr(q1 + 1, q2 - q1 - 1);
-      if (id_str.empty()) return -1;
-      for (char ch : id_str) {
-        if (ch < '0' || ch > '9') return -1;
-      }
-      return std::stoi(id_str);
-    };
-    int32_t id = 0;
-    if ((id = find_added_id("<|endoftext|>")) >= 0) tok.eos_id_ = id;
-    if ((id = find_added_id("<|im_start|>")) >= 0) tok.im_start_id_ = id;
-    if ((id = find_added_id("<|im_end|>")) >= 0) tok.im_end_id_ = id;
-    if ((id = find_added_id("<think>")) >= 0) tok.think_start_id_ = id;
-    if ((id = find_added_id("</think>")) >= 0) tok.think_end_id_ = id;
-  }
-  auto ensure_special = [&](int32_t sid, const std::string& label) {
+  // Register added/special tokens from tokenizer_config.json (auto-detect Qwen3 vs Qwen3.5,
+  // preserving non-stop tags such as <tool_call>, </tool_call>, <tool_response>, <think>, </think>).
+  auto ensure_added = [&](int32_t sid, const std::string& label) {
     if (sid >= 0) {
       if (static_cast<size_t>(sid) >= tok.id_to_bytes_.size()) {
         tok.id_to_bytes_.resize(static_cast<size_t>(sid) + 1);
@@ -192,11 +159,43 @@ Result<BpeTokenizer> BpeTokenizer::load(const std::string& model_dir) {
       tok.id_to_bytes_[static_cast<size_t>(sid)] = label;
     }
   };
-  ensure_special(tok.eos_id_, "<|endoftext|>");
-  ensure_special(tok.im_start_id_, "<|im_start|>");
-  ensure_special(tok.im_end_id_, "<|im_end|>");
-  ensure_special(tok.think_start_id_, "<think>");
-  ensure_special(tok.think_end_id_, "</think>");
+  std::ifstream tcfs(model_dir + "/tokenizer_config.json", std::ios::binary);
+  if (tcfs) {
+    std::ostringstream tcss;
+    tcss << tcfs.rdbuf();
+    auto parsed = parse_json(tcss.str());
+    if (parsed.ok() && parsed.value().is_object() && parsed.value().contains("added_tokens_decoder")) {
+      const auto& atd = parsed.value()["added_tokens_decoder"];
+      if (atd.is_object()) {
+        for (const auto& [id_str, entry] : atd.as_object()) {
+          if (id_str.empty() || !entry.is_object() || !entry.contains("content") || !entry["content"].is_string()) {
+            continue;
+          }
+          bool all_digits = true;
+          for (char ch : id_str) {
+            if (ch < '0' || ch > '9') {
+              all_digits = false;
+              break;
+            }
+          }
+          if (!all_digits) continue;
+          int32_t sid = std::stoi(id_str);
+          const std::string& content = entry["content"].as_string();
+          ensure_added(sid, content);
+          if (content == "<|endoftext|>") tok.eos_id_ = sid;
+          else if (content == "<|im_start|>") tok.im_start_id_ = sid;
+          else if (content == "<|im_end|>") tok.im_end_id_ = sid;
+          else if (content == "<think>") tok.think_start_id_ = sid;
+          else if (content == "</think>") tok.think_end_id_ = sid;
+        }
+      }
+    }
+  }
+  ensure_added(tok.eos_id_, "<|endoftext|>");
+  ensure_added(tok.im_start_id_, "<|im_start|>");
+  ensure_added(tok.im_end_id_, "<|im_end|>");
+  ensure_added(tok.think_start_id_, "<think>");
+  ensure_added(tok.think_end_id_, "</think>");
 
   // 3. Load merges.txt
   std::ifstream mfs(model_dir + "/merges.txt");
@@ -322,12 +321,16 @@ std::vector<int32_t> BpeTokenizer::encode_chat(const std::vector<ChatMessage>& m
 
 std::string BpeTokenizer::decode_token(int32_t token_id) const {
   if (token_id < 0 || static_cast<size_t>(token_id) >= id_to_bytes_.size()) return "";
+  if (is_stop_token(token_id)) return "";
   return id_to_bytes_[static_cast<size_t>(token_id)];
 }
 
 std::string BpeTokenizer::decode(const std::vector<int32_t>& token_ids) const {
   std::string out;
-  for (int32_t id : token_ids) out += decode_token(id);
+  for (int32_t id : token_ids) {
+    if (is_stop_token(id)) continue;
+    out += decode_token(id);
+  }
   return out;
 }
 

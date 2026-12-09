@@ -1,0 +1,43 @@
+{
+  "task_id": "sched_radix_kv",
+  "kind": "engine",
+  "baseline_commit": "dc6c8a0",
+  "allowed_paths": [
+    "include/finfer/core/scheduler.hpp",
+    "src/core/scheduler.cpp",
+    "include/finfer/core/prefix_cache.hpp",
+    "src/core/prefix_cache.cpp",
+    "include/finfer/core/state_pool.hpp",
+    "src/core/state_pool.cpp",
+    "kda/engine/sched_radix_kv/docs"
+  ],
+  "immutable_paths": [
+    "kda/engine/sched_radix_kv/bench",
+    "kda/engine/sched_radix_kv/contract.json",
+    "kda/engine/sched_radix_kv/workloads",
+    "scripts/bench_serving.py",
+    "src/sim/trace_driver.cpp",
+    "tests/test_scheduler.cpp",
+    "tests/test_prefix_cache.cpp",
+    "tests/test_state_pool.cpp"
+  ],
+  "max_added_loc": 1100,
+  "max_added_branches": 120,
+  "forbidden_patterns": [
+    "qwen35",
+    "qwen3",
+    "agentx",
+    "holdout",
+    "chaos",
+    "seed\\s*==\\s*42",
+    "==\\s*101\\b",
+    "==\\s*202\\b",
+    "==\\s*303\\b"
+  ],
+  "required_evidence": [
+    "docs/draft.md",
+    "docs/plan.md",
+    "docs/results.md",
+    "docs/candidates.jsonl"
+  ]
+}

@@ -26,6 +26,7 @@ struct CacheInsertMeta {
 class IPrefixCache {
  public:
   virtual ~IPrefixCache() = default;
+  virtual PrefixHit peek(const std::vector<uint64_t>& block_hashes, uint32_t prompt_tokens) const = 0;
   virtual PrefixHit lookup(const std::vector<uint64_t>& block_hashes, uint32_t prompt_tokens, uint64_t now_us) = 0;
   virtual uint64_t insert(const std::vector<uint64_t>& block_hashes, uint32_t token_len, CheckpointHandle ckpt,
                           const CacheInsertMeta& meta) = 0;
@@ -37,6 +38,7 @@ class RadixPrefixCache final : public IPrefixCache {
  public:
   explicit RadixPrefixCache(uint32_t page_tokens);
 
+  PrefixHit peek(const std::vector<uint64_t>& block_hashes, uint32_t prompt_tokens) const override;
   PrefixHit lookup(const std::vector<uint64_t>& block_hashes, uint32_t prompt_tokens, uint64_t now_us) override;
   uint64_t insert(const std::vector<uint64_t>& block_hashes, uint32_t token_len, CheckpointHandle ckpt,
                   const CacheInsertMeta& meta) override;
@@ -59,6 +61,7 @@ class RadixPrefixCache final : public IPrefixCache {
     CheckpointHandle ckpt;
     uint64_t session_id = 0;
     uint64_t last_hit_us = 0;
+    uint32_t hit_count = 0;
     bool stateful = false;
     bool superseded = false;
     std::set<uint64_t> sessions;

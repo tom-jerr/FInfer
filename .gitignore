@@ -4,5 +4,4 @@ compile_commands.json
 *.swp
 *.o
 .DS_Store
-third_party
 docs/superpowers

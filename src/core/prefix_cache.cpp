@@ -10,6 +10,31 @@ RadixPrefixCache::RadixPrefixCache(uint32_t page_tokens) : page_tokens_(page_tok
   nodes_.emplace(0, std::move(root));
 }
 
+PrefixHit RadixPrefixCache::peek(const std::vector<uint64_t>& block_hashes, uint32_t prompt_tokens) const {
+  PrefixHit best;
+  uint64_t cur = 0;
+  auto inspect_node = [&](uint64_t nid) {
+    const auto& node = nodes_.at(nid);
+    for (const auto& [len, eid] : node.ckpt_by_len) {
+      if (len > 0 && len < prompt_tokens && len > best.matched_tokens) {
+        const auto& e = entries_.at(eid);
+        best.checkpoint = e.ckpt;
+        best.matched_tokens = len;
+        best.entry_id = eid;
+      }
+    }
+  };
+  inspect_node(0);
+  for (uint64_t h : block_hashes) {
+    const auto& node = nodes_.at(cur);
+    auto it = node.children.find(h);
+    if (it == node.children.end()) break;
+    cur = it->second;
+    inspect_node(cur);
+  }
+  return best;
+}
+
 PrefixHit RadixPrefixCache::lookup(const std::vector<uint64_t>& block_hashes, uint32_t prompt_tokens,
                                    uint64_t now_us) {
   PrefixHit best;
@@ -19,11 +44,14 @@ PrefixHit RadixPrefixCache::lookup(const std::vector<uint64_t>& block_hashes, ui
   auto inspect_node = [&](uint64_t nid) {
     const auto& node = nodes_.at(nid);
     for (const auto& [len, eid] : node.ckpt_by_len) {
-      if (len > 0 && len < prompt_tokens && len > best.matched_tokens) {
-        const auto& e = entries_.at(eid);
-        best.checkpoint = e.ckpt;
-        best.matched_tokens = len;
-        best.entry_id = eid;
+      if (len > 0 && len < prompt_tokens) {
+        matched_entries.push_back(eid);
+        if (len > best.matched_tokens) {
+          const auto& e = entries_.at(eid);
+          best.checkpoint = e.ckpt;
+          best.matched_tokens = len;
+          best.entry_id = eid;
+        }
       }
     }
   };
@@ -37,10 +65,15 @@ PrefixHit RadixPrefixCache::lookup(const std::vector<uint64_t>& block_hashes, ui
     inspect_node(cur);
   }
 
-  // Only refresh recency when at least one token actually matched (Review Focus #1).
+  // Only refresh recency & hit_count when at least one token actually matched (Review Focus #1).
   if (best.matched_tokens > 0 && best.entry_id != 0) {
-    auto it = entries_.find(best.entry_id);
-    if (it != entries_.end()) it->second.last_hit_us = now_us;
+    for (uint64_t eid : matched_entries) {
+      auto it = entries_.find(eid);
+      if (it != entries_.end()) {
+        it->second.last_hit_us = now_us;
+        ++it->second.hit_count;
+      }
+    }
   }
   return best;
 }
@@ -72,7 +105,8 @@ uint64_t RadixPrefixCache::insert(const std::vector<uint64_t>& block_hashes, uin
   if (meta.parent_entry_id.has_value()) {
     auto pit = entries_.find(*meta.parent_entry_id);
     if (pit != entries_.end()) {
-      if (pit->second.session_id == meta.session_id) {
+      if (pit->second.session_id == meta.session_id && pit->second.hit_count <= 1 &&
+          pit->second.sessions.size() <= 1) {
         pit->second.superseded = true;
       } else {
         pit->second.sessions.insert(meta.session_id);
@@ -129,15 +163,29 @@ void RadixPrefixCache::prune_empty_nodes(uint64_t node_id) {
 std::optional<CheckpointHandle> RadixPrefixCache::evict_one() {
   if (entries_.empty()) return std::nullopt;
 
+  // Sharing- and frequency-aware tiered eviction:
+  //   Tier 0: superseded single-session stateful checkpoints (oldest LRU first)
+  //   Tier 1: single-session, never-reused (hit_count == 0) leaves (oldest LRU first)
+  //   Tier 2: remaining leaves by lowest (reuse_score, last_hit_us)
+  //   Tier 3: internal nodes by lowest (reuse_score, last_hit_us)
   auto pick_best = [&](int tier_filter) -> std::optional<uint64_t> {
     std::optional<uint64_t> victim;
+    uint64_t best_reuse = std::numeric_limits<uint64_t>::max();
     uint64_t best_ts = std::numeric_limits<uint64_t>::max();
     for (const auto& [eid, e] : entries_) {
       const bool is_superseded_single = e.stateful && e.superseded && e.sessions.size() <= 1;
       const bool is_leaf = !has_descendant_ckpt(e.node_id);
+      const bool is_cold_leaf = is_leaf && e.sessions.size() <= 1 && e.hit_count == 0;
       if (tier_filter == 0 && !is_superseded_single) continue;
-      if (tier_filter == 1 && !is_leaf) continue;
-      if (!victim.has_value() || e.last_hit_us < best_ts) {
+      if (tier_filter == 1 && !is_cold_leaf) continue;
+      if (tier_filter == 2 && !is_leaf) continue;
+
+      const uint64_t reuse = (tier_filter <= 1)
+                                 ? 0u
+                                 : (static_cast<uint64_t>(1u + e.hit_count) *
+                                    std::max<uint64_t>(1u, e.sessions.size()));
+      if (!victim.has_value() || reuse < best_reuse || (reuse == best_reuse && e.last_hit_us < best_ts)) {
+        best_reuse = reuse;
         best_ts = e.last_hit_us;
         victim = eid;
       }
@@ -148,6 +196,7 @@ std::optional<CheckpointHandle> RadixPrefixCache::evict_one() {
   auto victim = pick_best(0);
   if (!victim.has_value()) victim = pick_best(1);
   if (!victim.has_value()) victim = pick_best(2);
+  if (!victim.has_value()) victim = pick_best(3);
   if (!victim.has_value()) return std::nullopt;
 
   Entry e = entries_.at(*victim);

@@ -28,7 +28,43 @@ uint32_t LockstepScheduler::active_count_in_group(uint32_t g) const {
   return static_cast<uint32_t>(prefilling_[g].size() + running_[g].size());
 }
 
-Status LockstepScheduler::submit(Request req, uint64_t /*now_us*/) {
+uint32_t LockstepScheduler::reserved_worst_pages_in_group(uint32_t g) const {
+  const uint32_t pt = rank_pools_[topo_.ranks_in_dp_group(g)[0]]->budget().page_tokens;
+  auto pages_of = [pt](uint32_t toks) -> uint32_t { return std::max<uint32_t>(1, (toks + pt - 1) / pt); };
+  uint32_t sum = 0;
+  for (const auto& s : prefilling_[g]) sum += pages_of(s.req.prompt_tokens + s.req.max_new_tokens);
+  for (const auto& s : running_[g]) sum += pages_of(s.req.prompt_tokens + s.req.max_new_tokens);
+  return sum;
+}
+
+bool LockstepScheduler::ensure_decode_pages(ActiveSeq& seq, uint32_t target_tokens) {
+  const auto ranks = topo_.ranks_in_dp_group(seq.dp_group);
+  const uint32_t pt = rank_pools_[ranks[0]]->budget().page_tokens;
+  const uint32_t needed_pages = std::max<uint32_t>(1, (target_tokens + pt - 1) / pt);
+  while (true) {
+    bool all_have_room = true;
+    for (size_t i = 0; i < ranks.size(); ++i) {
+      const auto cur = static_cast<uint32_t>(rank_pools_[ranks[i]]->lease_pages(seq.rank_leases[i]).size());
+      if (needed_pages <= cur) continue;
+      const auto st = rank_pools_[ranks[i]]->stats();
+      const uint32_t free_p = st.pages_total > st.pages_used ? (st.pages_total - st.pages_used) : 0u;
+      if (free_p < (needed_pages - cur)) {
+        all_have_room = false;
+        break;
+      }
+    }
+    if (all_have_room) {
+      for (size_t i = 0; i < ranks.size(); ++i) {
+        auto st = rank_pools_[ranks[i]]->grow_lease(seq.rank_leases[i], target_tokens);
+        if (!st.ok()) return false;
+      }
+      return true;
+    }
+    if (!evict_from_group(seq.dp_group)) return false;
+  }
+}
+
+Status LockstepScheduler::submit(Request req, uint64_t now_us) {
   if (req.prompt_tokens == 0) {
     ++metrics_.rejected;
     return Status::Error(ErrorCode::InvalidArg, "prompt_tokens must be > 0");
@@ -41,7 +77,7 @@ Status LockstepScheduler::submit(Request req, uint64_t /*now_us*/) {
     return Status::Error(ErrorCode::ExceedsPool, "request exceeds rank pool capacity");
   }
   ++metrics_.submitted;
-  waiting_.push_back(std::move(req));
+  waiting_.push_back(WaitingReq{std::move(req), now_us});
   return Status::Ok();
 }
 
@@ -55,7 +91,7 @@ void LockstepScheduler::release_seq_leases(ActiveSeq& seq) {
 
 void LockstepScheduler::abort(uint64_t request_id, uint64_t /*now_us*/) {
   for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
-    if (it->id == request_id) {
+    if (it->req.id == request_id) {
       waiting_.erase(it);
       ++metrics_.aborted;
       return;
@@ -103,7 +139,12 @@ bool LockstepScheduler::try_admit_one(const Request& req, uint64_t now_us,
 
   for (uint32_t g = 0; g < topo_.config().attn_dp; ++g) {
     if (active_count_in_group(g) >= policy_.max_seqs_per_dp_rank) continue;
-    auto hit = dp_caches_[g]->lookup(req.block_hashes, req.prompt_tokens, now_us);
+    if (policy_.max_prefilling_per_dp > 0 && prefilling_[g].size() >= policy_.max_prefilling_per_dp) continue;
+    const auto& budget = rank_pools_[topo_.ranks_in_dp_group(g)[0]]->budget();
+    const uint32_t worst_pages =
+        std::max<uint32_t>(1, (req.prompt_tokens + req.max_new_tokens + budget.page_tokens - 1) / budget.page_tokens);
+    if (reserved_worst_pages_in_group(g) + worst_pages > budget.total_pages) continue;
+    auto hit = dp_caches_[g]->peek(req.block_hashes, req.prompt_tokens);
     uint32_t act = active_count_in_group(g);
     uint32_t pages = rank_pools_[topo_.ranks_in_dp_group(g)[0]]->stats().pages_used;
     bool better = (best_g == std::numeric_limits<uint32_t>::max()) ||
@@ -119,8 +160,13 @@ bool LockstepScheduler::try_admit_one(const Request& req, uint64_t now_us,
   }
   if (best_g == std::numeric_limits<uint32_t>::max()) return false;
 
+  // Refresh recency/hit_count only on the selected DP group.
+  best_hit = dp_caches_[best_g]->lookup(req.block_hashes, req.prompt_tokens, now_us);
+
   const auto ranks = topo_.ranks_in_dp_group(best_g);
-  const uint32_t worst = req.prompt_tokens + req.max_new_tokens;
+  // On-demand KV page allocation: lease prompt pages now (decode pages grow lazily via grow_lease),
+  // while memory safety is guaranteed by reserved_worst_pages_in_group above.
+  const uint32_t initial_tokens = req.prompt_tokens;
 
   while (true) {
     std::vector<LeaseHandle> acquired;
@@ -129,8 +175,8 @@ bool LockstepScheduler::try_admit_one(const Request& req, uint64_t now_us,
 
     for (size_t i = 0; i < ranks.size(); ++i) {
       auto res = best_hit.checkpoint.has_value()
-                     ? rank_pools_[ranks[i]]->lease_from(*best_hit.checkpoint, worst)
-                     : rank_pools_[ranks[i]]->lease(worst);
+                     ? rank_pools_[ranks[i]]->lease_from(*best_hit.checkpoint, initial_tokens)
+                     : rank_pools_[ranks[i]]->lease(initial_tokens);
       if (!res.ok()) {
         // Roll back any leases acquired on earlier TP ranks.
         for (size_t j = 0; j < acquired.size(); ++j) {
@@ -191,6 +237,13 @@ void LockstepScheduler::checkpoint_seq(ActiveSeq& seq, uint32_t token_len, uint6
       local_acts[i] = std::move(res.value().acts);
     }
     if (!busy) {
+      // Skip redundant checkpoint if an exact match already exists in the radix cache.
+      auto existing_hit = dp_caches_[seq.dp_group]->peek(seq.req.block_hashes, token_len + 1);
+      if (existing_hit.matched_tokens == token_len && existing_hit.entry_id != 0) {
+        for (size_t i = 0; i < ranks.size(); ++i) rank_pools_[ranks[i]]->drop_checkpoint(cks[i]);
+        seq.parent_cache_entry = existing_hit.entry_id;
+        return;
+      }
       for (size_t i = 0; i < ranks.size(); ++i) {
         for (auto& act : local_acts[i]) rank_acts[ranks[i]].push_back(act);
       }
@@ -207,9 +260,36 @@ void LockstepScheduler::checkpoint_seq(ActiveSeq& seq, uint32_t token_len, uint6
 }
 
 std::optional<StepPlan> LockstepScheduler::schedule_step(uint64_t now_us) {
+  // Prefix-locality + wait-time aging admission (with head-of-line skip).
   while (!waiting_.empty()) {
-    if (!try_admit_one(waiting_.front(), now_us, pending_acts_)) break;
-    waiting_.pop_front();
+    std::vector<std::pair<double, size_t>> order;
+    order.reserve(waiting_.size());
+    for (size_t i = 0; i < waiting_.size(); ++i) {
+      const auto& w = waiting_[i];
+      uint32_t best_match = 0;
+      for (uint32_t g = 0; g < topo_.config().attn_dp; ++g) {
+        best_match = std::max(best_match, dp_caches_[g]->peek(w.req.block_hashes, w.req.prompt_tokens).matched_tokens);
+      }
+      const double hit_ratio =
+          w.req.prompt_tokens > 0 ? static_cast<double>(best_match) / static_cast<double>(w.req.prompt_tokens) : 0.0;
+      const double wait_s =
+          now_us > w.submit_us ? static_cast<double>(now_us - w.submit_us) / 1e6 : 0.0;
+      order.emplace_back(hit_ratio + policy_.wait_aging_per_sec * wait_s, i);
+    }
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+      if (a.first != b.first) return a.first > b.first;
+      return a.second < b.second;
+    });
+
+    bool admitted = false;
+    for (const auto& [_, idx] : order) {
+      if (try_admit_one(waiting_[idx].req, now_us, pending_acts_)) {
+        waiting_.erase(waiting_.begin() + static_cast<ptrdiff_t>(idx));
+        admitted = true;
+        break;
+      }
+    }
+    if (!admitted) break;
   }
 
   bool any_prefill = false;
@@ -220,11 +300,15 @@ std::optional<StepPlan> LockstepScheduler::schedule_step(uint64_t now_us) {
   }
   if (!any_prefill && !any_decode) return std::nullopt;
 
+  const bool run_prefill =
+      any_prefill && (!any_decode || !policy_.interleave_prefill_decode || !last_step_was_prefill_);
+  last_step_was_prefill_ = run_prefill;
+
   StepPlan plan;
   plan.step_id = next_step_id_++;
   plan.rank_orders.resize(topo_.config().world_size);
 
-  if (any_prefill) {
+  if (run_prefill) {
     plan.mode = BatchMode::ChunkedPrefill;
     plan.program_id = "prefill";
     for (uint32_t g = 0; g < topo_.config().attn_dp; ++g) {
@@ -282,11 +366,18 @@ std::optional<StepPlan> LockstepScheduler::schedule_step(uint64_t now_us) {
       uint32_t max_ctx = 0;
       uint64_t kv_sum = 0;
       std::vector<ScheduledSeq> seqs;
-      for (const auto& s : running_[g]) {
-        uint32_t ctx = s.pos + 1;
+      for (auto it = running_[g].begin(); it != running_[g].end();) {
+        uint32_t ctx = it->pos + 1;
+        if (!ensure_decode_pages(*it, ctx)) {
+          release_seq_leases(*it);
+          ++metrics_.aborted;
+          it = running_[g].erase(it);
+          continue;
+        }
         max_ctx = std::max(max_ctx, ctx);
         kv_sum += ctx;
-        seqs.push_back({s.req.id, 1, ctx, true});
+        seqs.push_back({it->req.id, 1, ctx, true});
+        ++it;
       }
       if (seqs.empty()) seqs.push_back({0, 1, 1, false});
       for (uint32_t r : ranks) {
@@ -294,8 +385,9 @@ std::optional<StepPlan> LockstepScheduler::schedule_step(uint64_t now_us) {
         ord.rank = r;
         ord.program_id = "decode";
         ord.mode = BatchMode::DecodeStep;
-        ord.active_seqs = static_cast<uint32_t>(running_[g].size());
-        ord.active_rows = static_cast<uint32_t>(running_[g].size());
+        uint32_t scheduled_active = seqs[0].valid ? static_cast<uint32_t>(seqs.size()) : 0u;
+        ord.active_seqs = scheduled_active;
+        ord.active_rows = scheduled_active;
         ord.padded_rows = padded;
         ord.max_ctx_len = std::max<uint32_t>(1, max_ctx);
         ord.kv_tokens_sum = std::max<uint64_t>(1, kv_sum);
@@ -371,23 +463,34 @@ void LockstepScheduler::on_step_complete(const std::vector<RankAnswer>& answers,
       it->generated += inc;
       it->pos += inc;
       if (done || it->generated >= it->req.max_new_tokens) {
-        // Pure-paged always retires; recurrent-state retires only if no history_boundary checkpoint was saved.
-        bool should_retire = !policy_.has_recurrent_state || !it->history_checkpointed;
+        // Pure-paged always retires; stateful retires if no history_boundary checkpoint was saved
+        // or if the slot pool has ample free headroom (avoids thrashing shared template slots).
+        const auto pstats = rank_pools_[ranks[0]]->stats();
+        const uint32_t free_slots =
+            pstats.slots_total > pstats.slots_used ? (pstats.slots_total - pstats.slots_used) : 0u;
+        const bool slot_headroom =
+            !policy_.has_recurrent_state || (free_slots > std::max<uint32_t>(2u, pstats.slots_total / 4u));
+        const bool should_retire = !policy_.has_recurrent_state || !it->history_checkpointed || slot_headroom;
         if (should_retire) {
-          std::vector<CheckpointHandle> cks;
-          for (size_t i = 0; i < ranks.size(); ++i) {
-            auto rck = rank_pools_[ranks[i]]->retire(it->rank_leases[i], it->pos);
-            if (rck.ok()) cks.push_back(rck.value());
+          auto existing_hit = dp_caches_[g]->peek(it->req.block_hashes, it->pos + 1);
+          if (existing_hit.matched_tokens == it->pos && existing_hit.entry_id != 0) {
+            release_seq_leases(*it);
+          } else {
+            std::vector<CheckpointHandle> cks;
+            for (size_t i = 0; i < ranks.size(); ++i) {
+              auto rck = rank_pools_[ranks[i]]->retire(it->rank_leases[i], it->pos);
+              if (rck.ok()) cks.push_back(rck.value());
+            }
+            if (!cks.empty()) {
+              CacheInsertMeta meta;
+              meta.session_id = it->req.session_id;
+              meta.now_us = now_us;
+              meta.stateful = policy_.has_recurrent_state;
+              meta.parent_entry_id = it->parent_cache_entry;
+              dp_caches_[g]->insert(it->req.block_hashes, it->pos, cks[0], meta);
+            }
+            it->rank_leases.clear();
           }
-          if (!cks.empty()) {
-            CacheInsertMeta meta;
-            meta.session_id = it->req.session_id;
-            meta.now_us = now_us;
-            meta.stateful = policy_.has_recurrent_state;
-            meta.parent_entry_id = it->parent_cache_entry;
-            dp_caches_[g]->insert(it->req.block_hashes, it->pos, cks[0], meta);
-          }
-          it->rank_leases.clear();
         } else {
           release_seq_leases(*it);
         }

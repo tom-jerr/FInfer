@@ -1,0 +1,3 @@
+{"id":"baseline","parent":null,"status":"baseline","ctest":"16/16 PASS","note":"Frozen dc6c8a0 LockstepScheduler + RadixPrefixCache + FixedArenaStatePool"}
+{"id":"cand1_interleave_aging_grow","parent":"baseline","status":"superseded","ctest":"16/16 PASS","note":"TPOT p99 2.3x-17x better, but unconditional stateful retire + superseded marking on shared templates regressed hot_85pct Hit% 55.9%->44.5%"}
+{"id":"cand2_slot_safe_retire","parent":"cand1_interleave_aging_grow","status":"promoted_pending_judge","ctest":"16/16 PASS","note":"Fixed duplicate checkpoint slot leak, protected multi-hit prefixes from superseded, added slot-headroom stateful retire; AgentX Dev/Holdout +14-15% Tok/s, +13-14pp Hit%, 15-17x TPOT p99 reduction"}
