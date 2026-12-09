@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -71,6 +72,15 @@ def main() -> int:
                 f"{r['evictions']:5d} | {r['ttft_p50_ms']:8.1f}/{r['ttft_p99_ms']:9.1f} | "
                 f"{r['tpot_p50_ms']:8.2f}/{r['tpot_p99_ms']:9.2f}"
             )
+
+    holdout_toks = [
+        r["output_tok_per_s"]
+        for r in results["runs"].values()
+        if r.get("group") == "holdout" and r.get("output_tok_per_s", 0) > 0
+    ]
+    if holdout_toks:
+        geomean = math.exp(sum(math.log(x) for x in holdout_toks) / len(holdout_toks))
+        print(f"SCORE holdout_geomean_tok_s: {geomean:.3f}")
 
     if args.sweep:
         sweep_dir = wl_dir / "sweep"

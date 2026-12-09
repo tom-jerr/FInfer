@@ -7,12 +7,24 @@
     "kda/kernels/gdn_int8_q8kv8/docs",
     "kda/kernels/gdn_int8_q8kv8/profile"
   ],
+  "code_paths": [
+    "kda/kernels/gdn_int8_q8kv8/solution"
+  ],
   "immutable_paths": [
     "kda/kernels/gdn_int8_q8kv8/baseline",
     "kda/kernels/gdn_int8_q8kv8/bench",
     "kda/kernels/gdn_int8_q8kv8/Makefile",
-    "kda/kernels/gdn_int8_q8kv8/contract.json"
+    "kda/kernels/gdn_int8_q8kv8/contract.json",
+    "kda/kernels/gdn_int8_q8kv8/state"
   ],
+  "gate": {
+    "timeout_s": 1800,
+    "cmds": [
+      ["make", "-C", "kda/kernels/gdn_int8_q8kv8", "all"],
+      ["kda/kernels/gdn_int8_q8kv8/build/bench_gdn"]
+    ],
+    "metric_regex": "Geomean Speedup \\(6 production shapes\\): ([0-9.]+)x"
+  },
   "max_added_loc": 900,
   "max_added_branches": 90,
   "forbidden_patterns": [
