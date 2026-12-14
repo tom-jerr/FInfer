@@ -1,0 +1,16 @@
+[package]
+name = "finfer-py"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "finfer_py"
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+finfer-core = { path = "../finfer-core" }
+finfer-control = { path = "../finfer-control" }
+pyo3 = { version = "0.29", features = ["extension-module"] }
+bytemuck = { workspace = true }
+serde_json = { workspace = true }

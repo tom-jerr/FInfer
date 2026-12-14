@@ -4,6 +4,7 @@ members = [
     "crates/finfer-core",
     "crates/finfer-control",
     "crates/finfer-sim",
+    "crates/finfer-py",
 ]
 
 [workspace.dependencies]
