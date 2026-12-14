@@ -1,6 +1,27 @@
 """FInfer V2 Rust + Python inference engine package."""
 
-from finfer.runtime.plan_ring import PlanRing, PlanView
+from finfer.adapters import (
+    FlashInferAttention,
+    FlashInferAttentionAdapter,
+    KVStoreAdapter,
+    NormAdapter,
+    SamplerAdapter,
+    TorchLinearAdapter,
+    TorchRefAttention,
+    TorchRefAttentionAdapter,
+)
+from finfer.builder import Engine, EngineBuilder
+from finfer.models import Qwen3
+from finfer.parallel import (
+    AttentionDP,
+    CommGroupSpec,
+    DeviceMesh,
+    ParallelStrategy,
+    SingleGPU,
+    TensorParallel,
+    validate_sync_rule,
+)
+from finfer.runtime import Executor, GenerateOutput, KVPool, PlanRing, PlanView
 from finfer.specs import (
     ABI_VERSION,
     CollectiveKind,
@@ -33,32 +54,53 @@ from finfer.specs import (
 
 __all__ = [
     "ABI_VERSION",
+    "AttentionDP",
     "CollectiveKind",
     "CollectivePhase",
     "CollectiveSchedule",
+    "CommGroupSpec",
     "CoreOffsets",
     "CoreOffsetsSpec",
+    "DeviceMesh",
+    "Engine",
+    "EngineBuilder",
+    "Executor",
     "ExtensionFieldSpec",
     "FieldLayout",
     "FieldLayoutSpec",
     "FixedSlotStorageSpec",
+    "FlashInferAttention",
+    "FlashInferAttentionAdapter",
+    "GenerateOutput",
     "IdlePolicy",
+    "KVPool",
+    "KVStoreAdapter",
     "ModelConfig",
+    "NormAdapter",
     "PLAN_FIELD_ALIGN",
     "PLAN_HEADER_BYTES",
     "PLAN_RING_SLOTS",
     "PagedStorageSpec",
+    "ParallelStrategy",
     "PlanFlags",
     "PlanLayout",
     "PlanLayoutSpec",
     "PlanRing",
     "PlanView",
     "PrefixReusePolicy",
+    "Qwen3",
     "RollbackPolicy",
     "RuntimeConfig",
     "RuntimeConfigSpec",
+    "SamplerAdapter",
+    "SingleGPU",
     "StateKind",
     "StateSpec",
     "StepMode",
     "SyncRule",
+    "TensorParallel",
+    "TorchLinearAdapter",
+    "TorchRefAttention",
+    "TorchRefAttentionAdapter",
+    "validate_sync_rule",
 ]
