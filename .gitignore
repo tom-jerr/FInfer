@@ -9,4 +9,5 @@ __pycache__/
 .venv/
 target/
 python/finfer/*.so
+python/finfer/kernels/adallm/*.so
 profiles/bench_results/

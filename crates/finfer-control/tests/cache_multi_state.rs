@@ -1224,3 +1224,73 @@ fn try_new_rejects_incompatible_sliding_window_and_storage_prefix_combinations()
         Err(CacheError::InvalidState(_))
     ));
 }
+
+#[test]
+fn deferred_decode_overlap_and_mid_pipeline_eos_cancellation() {
+    let specs = vec![make_kv_spec(16, 16)];
+    let cfg = RuntimeConfig {
+        layout: PlanLayout::new_core(0, 4, 256, 64, 0),
+        max_prefill_tokens: 64,
+        max_in_flight: 1,
+        decode_headroom_pages: 0,
+        recompute_cost_per_token: 100,
+        cost_gate_enabled: true,
+        states: specs.clone(),
+        sync_rule: SyncRule::default(),
+        runtime_generation: 1,
+    };
+
+    let mut sched = Scheduler::new(cfg, CacheManager::new(specs, true));
+    let mut rec = RecordingTarget::new();
+
+    // 15 tokens + first generated token (501) -> hits page 0..16 boundary on decode step N.
+    let prompt: Vec<u32> = (10..25).collect();
+    let h1 = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: prompt.clone(),
+            max_new_tokens: 5,
+            priority: 0,
+        })
+        .unwrap();
+    let s1 = sched.schedule_step(1, &mut rec).unwrap().unwrap();
+    assert_eq!(s1.header.step_mode, StepMode::Prefill as u32);
+    sched.complete_step(s1.header.step_id, &[501], 0).unwrap();
+
+    // Decode step N (consumes 501 at pos=15 -> seq_len=16, completes page 0!): schedule & defer.
+    let s_dec1 = sched.schedule_step(2, &mut rec).unwrap().unwrap();
+    assert_eq!(s_dec1.header.step_mode, StepMode::Decode as u32);
+    let active1 = sched
+        .complete_decode_deferred(s_dec1.header.step_id)
+        .unwrap();
+    assert_eq!(active1, vec![(ReqId(1), h1)]);
+
+    // Decode step N+1 scheduled while N's real token is still in flight on GPU!
+    let s_dec2 = sched.schedule_step(3, &mut rec).unwrap().unwrap();
+    assert_eq!(s_dec2.header.step_mode, StepMode::Decode as u32);
+
+    // Patch step N with real token 502 and EOS (bit 0) -> commits [prompt, 501] (16 tokens)
+    // to RadixCache, and marks speculative step N+1 cancelled cleanly!
+    let out1 = sched
+        .patch_deferred_decode(s_dec1.header.step_id, &[502], 1)
+        .unwrap();
+    assert_eq!(out1.emitted.len(), 1);
+    assert_eq!(out1.emitted[0].token_id, 502);
+    assert!(out1.emitted[0].finished);
+    assert_eq!(out1.finished, vec![(ReqId(1), h1)]);
+
+    // Complete speculative step N+1: dropped cleanly with 0 leaked pages.
+    let out2 = sched
+        .complete_step(s_dec2.header.step_id, &[999], 0)
+        .unwrap();
+    assert!(out2.emitted.is_empty());
+    assert_eq!(out2.cancelled, vec![(ReqId(1), h1)]);
+    assert_eq!(sched.cache().leaked_pages(), 0);
+    assert_eq!(sched.cache().active_pages(KV_STATE), Some(0));
+
+    // Verify RadixCache published the true KV-stored prefix [prompt, 501] (16 tokens).
+    let mut full_seq = prompt.clone();
+    full_seq.push(501);
+    let hit = sched.cache_mut().match_prefix(&full_seq, 100);
+    assert_eq!(hit.matched_tokens, 16);
+}

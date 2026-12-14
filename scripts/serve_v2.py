@@ -129,6 +129,7 @@ def main() -> None:
     ap.add_argument("--dtype", default="bfloat16", choices=["auto", "bfloat16", "float16"])
     ap.add_argument("--page-size", type=int, default=16)
     ap.add_argument("--no-cuda-graph", action="store_true")
+    ap.add_argument("--no-overlap", action="store_true")
 
     # Internal flags when invoked as MiniInfer frontend bridge subprocess
     ap.add_argument("--_frontend-only", action="store_true")
@@ -214,6 +215,8 @@ def main() -> None:
         ]
         if args.no_cuda_graph:
             worker_cmd.append("--no-cuda-graph")
+        if args.no_overlap:
+            worker_cmd.append("--no-overlap")
         eng_proc = subprocess.Popen(worker_cmd, env=env_worker)
 
         _wait_for_sockets([tok_sock, eng_sock], [tok_proc, eng_proc])

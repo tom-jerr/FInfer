@@ -62,6 +62,17 @@ class _RequestState:
 _DEFAULT_DECODE_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
 
 
+@dataclass
+class _PendingDecode:
+    step_id: int
+    req_ids: list[int]
+    recs: list[_RequestState]
+    seq_lens: list[int]
+    buf_idx: int
+    n_req: int
+    event: torch.cuda.Event
+
+
 class Executor:
     """Drives the continuous-batching step loop over Rust `PyEngineCore` + `PlanRing`."""
 
@@ -77,6 +88,7 @@ class Executor:
         sampler: SamplerAdapter,
         enable_cuda_graph: bool = True,
         cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
+        enable_overlap: bool = True,
     ) -> None:
         self.runtime_config = runtime_config
         self.plan_ring = plan_ring  # Kept alive for the entire lifetime of PyEngineCore.
@@ -132,6 +144,27 @@ class Executor:
             and hasattr(attention, "prepare_graph_capture")
         ):
             self._capture_decode_graphs()
+
+        self.enable_overlap = bool(enable_overlap) and (
+            kv_pool.device.type == "cuda"
+        ) and bool(self._decode_graphs)
+        self._future_token_buf = torch.zeros(
+            self._max_batch, dtype=torch.int64, device=kv_pool.device
+        )
+        self._slot_idx_buf = torch.zeros(
+            self._max_batch, dtype=torch.int64, device=kv_pool.device
+        )
+        self._sampled_pin = [
+            torch.zeros(self._max_batch, dtype=torch.int32, pin_memory=True)
+            for _ in range(2)
+        ]
+        self._done_events = (
+            [torch.cuda.Event() for _ in range(2)]
+            if kv_pool.device.type == "cuda"
+            else []
+        )
+        self._pending_decode: _PendingDecode | None = None
+        self._overlap_buf_idx: int = 0
 
     @torch.no_grad()
     def _capture_decode_graphs(self) -> None:
@@ -240,6 +273,8 @@ class Executor:
 
     def cancel(self, slot: int, generation: int) -> None:
         """Cancels a live request identified by ``(slot, generation)``."""
+        if self._pending_decode is not None:
+            self._drain_pending_decode()
         self.core.cancel_request(int(slot), int(generation))
         req_id = self._active_by_slot.pop((int(slot), int(generation)), None)
         if req_id is not None and req_id in self._requests:
@@ -247,28 +282,27 @@ class Executor:
             rec.cancelled = True
             rec.finished = True
 
-    def _sample_batch(
+    def _sample_to_gpu(
         self,
         logits: torch.Tensor,
         recs: list[_RequestState],
         seq_lens: torch.Tensor,
-    ) -> list[int]:
+    ) -> torch.Tensor:
         n = len(recs)
         if n == 0:
-            return []
+            return torch.empty(0, dtype=torch.int32, device=logits.device)
         first_cfg = (recs[0].temperature, recs[0].top_k, recs[0].top_p)
         uniform = all((r.temperature, r.top_k, r.top_p) == first_cfg for r in recs)
         if uniform:
             temp, tk, tp = first_cfg
             if temp <= 0.0 or tk == 1:
-                toks = self.sampler.sample(
+                return self.sampler.sample(
                     logits, None, None, temperature=temp, top_k=tk, top_p=tp
                 )
-                return [int(t) for t in toks.tolist()]
             for i, rec in enumerate(recs):
                 self._seed_pin[i] = rec.seed
             self._seed_gpu[:n].copy_(self._seed_pin[:n], non_blocking=True)
-            toks = self.sampler.sample(
+            return self.sampler.sample(
                 logits,
                 self._seed_gpu[:n],
                 seq_lens,
@@ -276,9 +310,8 @@ class Executor:
                 top_k=tk,
                 top_p=tp,
             )
-            return [int(t) for t in toks.tolist()]
 
-        out: list[int] = []
+        out = torch.empty(n, dtype=torch.int32, device=logits.device)
         for i, rec in enumerate(recs):
             if rec.temperature <= 0.0 or rec.top_k == 1:
                 tok = self.sampler.sample(
@@ -300,62 +333,33 @@ class Executor:
                     top_k=rec.top_k,
                     top_p=rec.top_p,
                 )
-            out.append(int(tok[0].item()))
+            out[i : i + 1].copy_(tok[:1])
         return out
 
-    @torch.no_grad()
-    def step_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:
-        """Schedules, executes, samples, completes one step, and returns emitted tokens (or ``None`` if idle)."""
-        hdr = self.core.schedule_step(int(epoch))
-        if hdr is None:
-            return None
+    def _sample_batch(
+        self,
+        logits: torch.Tensor,
+        recs: list[_RequestState],
+        seq_lens: torch.Tensor,
+    ) -> list[int]:
+        if not recs:
+            return []
+        return [int(t) for t in self._sample_to_gpu(logits, recs, seq_lens).tolist()]
 
-        ring_slot, step_id, _step_mode, num_requests, _num_tokens, _npd, _nso = hdr
-        plan_view = self.plan_ring.view(ring_slot, hdr)
-
-        self.kv_store.apply_page_deltas(plan_view, self.kv_pool)
-        bucket = self._pick_decode_bucket(int(num_requests), plan_view)
-        shared_meta = None
-        if hasattr(self.kv_store, "prepare"):
-            self.kv_store.prepare(plan_view, self.kv_pool, pad_to_batch=bucket)  # type: ignore[attr-defined]
-            if bucket is not None and hasattr(self.kv_store, "_meta"):
-                shared_meta = (
-                    self.kv_store._meta,  # type: ignore[attr-defined]
-                    self.kv_store._prepared_total_pages,  # type: ignore[attr-defined]
-                    self.kv_store._prepared_pin_slot,  # type: ignore[attr-defined]
-                )
-        if bucket is not None:
-            self.attention.prepare(
-                plan_view,
-                self.kv_pool,
-                pad_to_batch=bucket,  # type: ignore[call-arg]
-                shared_meta=shared_meta,  # type: ignore[call-arg]
-            )
-            n_req = int(num_requests)
-            self._graph_input_ids[bucket][:n_req].copy_(
-                plan_view.token_ids[:n_req], non_blocking=True
-            )
-            self._decode_graphs[bucket].replay()
-            logits = self._graph_logits[bucket][:n_req]
-        else:
-            self.attention.prepare(plan_view, self.kv_pool)
-            logits = self.model.forward_step(
-                plan_view, self.kv_pool, self.attention, self.kv_store
-            )
-
-        req_slots = plan_view.req_slots.tolist()
-        req_gens = plan_view.req_generations.tolist()
-        seq_lens_list = plan_view.seq_lens.tolist()
-        recs = [
-            self._requests[self._active_by_slot[(int(s), int(g))]]
-            for s, g in zip(req_slots, req_gens)
-        ]
-
-        sampled_list = self._sample_batch(logits, recs, plan_view.seq_lens)
+    def _finish_synced_tokens(
+        self,
+        step_id: int,
+        recs: list[_RequestState],
+        seq_lens_list: list[int],
+        sampled_list: list[int],
+        *,
+        is_prefill: bool,
+        is_deferred: bool,
+    ) -> list[tuple[int, int, bool]]:
         eos_mask = 0
         for idx, (rec, seq_len) in enumerate(zip(recs, seq_lens_list)):
             prefill_target = len(rec.prompt_ids) + len(rec.token_ids)
-            if plan_view.is_prefill and seq_len < prefill_target:
+            if is_prefill and seq_len < prefill_target:
                 sampled_list[idx] = 0
                 continue
             if rec.max_new_tokens == 0:
@@ -364,7 +368,11 @@ class Executor:
             if not rec.ignore_eos and sampled_list[idx] in self.eos_token_ids:
                 eos_mask |= 1 << idx
 
-        emitted = self.core.complete_step(step_id, sampled_list, eos_mask)
+        if is_deferred:
+            emitted = self.core.patch_deferred_decode(step_id, sampled_list, eos_mask)
+        else:
+            emitted = self.core.complete_step(step_id, sampled_list, eos_mask)
+
         emitted_out: list[tuple[int, int, bool]] = []
         for req_id, tok_id, fin_flag in emitted:
             rid = int(req_id)
@@ -386,14 +394,259 @@ class Executor:
 
         return emitted_out
 
+    def _drain_pending_decode(self) -> list[tuple[int, int, bool]]:
+        prev = self._pending_decode
+        if prev is None:
+            return []
+        self._pending_decode = None
+        prev.event.synchronize()
+        sampled_list = [int(t) for t in self._sampled_pin[prev.buf_idx][: prev.n_req].tolist()]
+        return self._finish_synced_tokens(
+            prev.step_id,
+            prev.recs,
+            prev.seq_lens,
+            sampled_list,
+            is_prefill=False,
+            is_deferred=False,
+        )
+
+    @torch.no_grad()
+    def _launch_decode_graph_async(
+        self,
+        plan_view,
+        bucket: int,
+        *,
+        use_future_tokens: bool,
+    ) -> _PendingDecode:
+        n_req = int(plan_view.num_requests)
+        req_slots = plan_view.req_slots.tolist()
+        req_gens = plan_view.req_generations.tolist()
+        seq_lens_list = plan_view.seq_lens.tolist()
+        recs = [
+            self._requests[self._active_by_slot[(int(s), int(g))]]
+            for s, g in zip(req_slots, req_gens)
+        ]
+
+        self.kv_store.apply_page_deltas(plan_view, self.kv_pool)
+        shared_meta = None
+        if hasattr(self.kv_store, "prepare"):
+            self.kv_store.prepare(plan_view, self.kv_pool, pad_to_batch=bucket)  # type: ignore[attr-defined]
+            if hasattr(self.kv_store, "_meta"):
+                shared_meta = (
+                    self.kv_store._meta,  # type: ignore[attr-defined]
+                    self.kv_store._prepared_total_pages,  # type: ignore[attr-defined]
+                    self.kv_store._prepared_pin_slot,  # type: ignore[attr-defined]
+                )
+        self.attention.prepare(
+            plan_view,
+            self.kv_pool,
+            pad_to_batch=bucket,  # type: ignore[call-arg]
+            shared_meta=shared_meta,  # type: ignore[call-arg]
+        )
+
+        slot_idx_gpu = self._slot_idx_buf[:n_req]
+        slot_idx_gpu.copy_(plan_view.req_slots[:n_req], non_blocking=True)
+        if use_future_tokens:
+            self._graph_input_ids[bucket][:n_req].copy_(
+                self._future_token_buf.index_select(0, slot_idx_gpu)
+            )
+        else:
+            self._graph_input_ids[bucket][:n_req].copy_(
+                plan_view.token_ids[:n_req], non_blocking=True
+            )
+
+        self._decode_graphs[bucket].replay()
+        logits = self._graph_logits[bucket][:n_req]
+        sampled_gpu = self._sample_to_gpu(logits, recs, plan_view.seq_lens)
+        self._future_token_buf.index_copy_(0, slot_idx_gpu, sampled_gpu.to(torch.int64))
+
+        cur_buf = self._overlap_buf_idx
+        self._overlap_buf_idx = 1 - cur_buf
+        self._sampled_pin[cur_buf][:n_req].copy_(sampled_gpu, non_blocking=True)
+        ev = self._done_events[cur_buf]
+        ev.record()
+
+        return _PendingDecode(
+            step_id=int(plan_view.step_id),
+            req_ids=[r.req_id for r in recs],
+            recs=recs,
+            seq_lens=seq_lens_list,
+            buf_idx=cur_buf,
+            n_req=n_req,
+            event=ev,
+        )
+
+    @torch.no_grad()
+    def step_overlap_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:
+        """Single-thread ZOS depth=1 overlap step: launches N+1 before syncing step N."""
+        if not self.enable_overlap:
+            return self.step_with_outputs(epoch)
+
+        prev = self._pending_decode
+        if prev is not None:
+            can_overlap = (
+                len(self._active_by_slot) == prev.n_req
+                and all(
+                    (not r.cancelled)
+                    and (len(r.token_ids) + 1 < r.max_new_tokens)
+                    for r in prev.recs
+                )
+            )
+            if not can_overlap:
+                return self._drain_pending_decode()
+
+            # Free ring slot & schedule decode step N+1 immediately while GPU finishes step N.
+            self.core.complete_decode_deferred(prev.step_id)
+            hdr = self.core.schedule_step(int(epoch))
+            if hdr is None:
+                self._pending_decode = None
+                prev.event.synchronize()
+                sampled_list = [
+                    int(t) for t in self._sampled_pin[prev.buf_idx][: prev.n_req].tolist()
+                ]
+                return self._finish_synced_tokens(
+                    prev.step_id,
+                    prev.recs,
+                    prev.seq_lens,
+                    sampled_list,
+                    is_prefill=False,
+                    is_deferred=True,
+                )
+
+            ring_slot, _step_id, _step_mode, num_requests, _num_tokens, _npd, _nso = hdr
+            plan_view = self.plan_ring.view(ring_slot, hdr)
+            bucket = self._pick_decode_bucket(int(num_requests), plan_view)
+            if bucket is None:
+                # Fallback: drain prev via deferred patch, then finish this step synchronously.
+                self._pending_decode = None
+                prev.event.synchronize()
+                sampled_list = [
+                    int(t) for t in self._sampled_pin[prev.buf_idx][: prev.n_req].tolist()
+                ]
+                out = self._finish_synced_tokens(
+                    prev.step_id,
+                    prev.recs,
+                    prev.seq_lens,
+                    sampled_list,
+                    is_prefill=False,
+                    is_deferred=True,
+                )
+                out.extend(self._execute_scheduled_sync(plan_view))
+                return out
+
+            new_pending = self._launch_decode_graph_async(
+                plan_view, bucket, use_future_tokens=True
+            )
+            self._pending_decode = new_pending
+
+            # CPU work for step N overlaps GPU execution of step N+1!
+            prev.event.synchronize()
+            sampled_list = [
+                int(t) for t in self._sampled_pin[prev.buf_idx][: prev.n_req].tolist()
+            ]
+            return self._finish_synced_tokens(
+                prev.step_id,
+                prev.recs,
+                prev.seq_lens,
+                sampled_list,
+                is_prefill=False,
+                is_deferred=True,
+            )
+
+        # No pending decode yet: schedule a new step.
+        hdr = self.core.schedule_step(int(epoch))
+        if hdr is None:
+            return None
+        ring_slot, _step_id, _step_mode, num_requests, _num_tokens, _npd, _nso = hdr
+        plan_view = self.plan_ring.view(ring_slot, hdr)
+        bucket = self._pick_decode_bucket(int(num_requests), plan_view)
+        if bucket is not None:
+            req_slots = plan_view.req_slots.tolist()
+            req_gens = plan_view.req_generations.tolist()
+            recs = [
+                self._requests[self._active_by_slot[(int(s), int(g))]]
+                for s, g in zip(req_slots, req_gens)
+            ]
+            if all(len(r.token_ids) + 1 < r.max_new_tokens for r in recs):
+                self._pending_decode = self._launch_decode_graph_async(
+                    plan_view, bucket, use_future_tokens=False
+                )
+                return []
+        return self._execute_scheduled_sync(plan_view)
+
+    def _execute_scheduled_sync(self, plan_view) -> list[tuple[int, int, bool]]:
+        num_requests = int(plan_view.num_requests)
+        self.kv_store.apply_page_deltas(plan_view, self.kv_pool)
+        bucket = self._pick_decode_bucket(num_requests, plan_view)
+        shared_meta = None
+        if hasattr(self.kv_store, "prepare"):
+            self.kv_store.prepare(plan_view, self.kv_pool, pad_to_batch=bucket)  # type: ignore[attr-defined]
+            if bucket is not None and hasattr(self.kv_store, "_meta"):
+                shared_meta = (
+                    self.kv_store._meta,  # type: ignore[attr-defined]
+                    self.kv_store._prepared_total_pages,  # type: ignore[attr-defined]
+                    self.kv_store._prepared_pin_slot,  # type: ignore[attr-defined]
+                )
+        if bucket is not None:
+            self.attention.prepare(
+                plan_view,
+                self.kv_pool,
+                pad_to_batch=bucket,  # type: ignore[call-arg]
+                shared_meta=shared_meta,  # type: ignore[call-arg]
+            )
+            self._graph_input_ids[bucket][:num_requests].copy_(
+                plan_view.token_ids[:num_requests], non_blocking=True
+            )
+            self._decode_graphs[bucket].replay()
+            logits = self._graph_logits[bucket][:num_requests]
+        else:
+            self.attention.prepare(plan_view, self.kv_pool)
+            logits = self.model.forward_step(
+                plan_view, self.kv_pool, self.attention, self.kv_store
+            )
+
+        req_slots = plan_view.req_slots.tolist()
+        req_gens = plan_view.req_generations.tolist()
+        seq_lens_list = plan_view.seq_lens.tolist()
+        recs = [
+            self._requests[self._active_by_slot[(int(s), int(g))]]
+            for s, g in zip(req_slots, req_gens)
+        ]
+
+        sampled_list = self._sample_batch(logits, recs, plan_view.seq_lens)
+        return self._finish_synced_tokens(
+            int(plan_view.step_id),
+            recs,
+            seq_lens_list,
+            sampled_list,
+            is_prefill=bool(plan_view.is_prefill),
+            is_deferred=False,
+        )
+
+    @torch.no_grad()
+    def step_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:
+        """Schedules, executes, samples, completes one step, and returns emitted tokens (or ``None`` if idle)."""
+        if self._pending_decode is not None:
+            return self._drain_pending_decode()
+        hdr = self.core.schedule_step(int(epoch))
+        if hdr is None:
+            return None
+        ring_slot = hdr[0]
+        plan_view = self.plan_ring.view(ring_slot, hdr)
+        return self._execute_scheduled_sync(plan_view)
+
     def step(self, epoch: int = 0) -> bool:
         """Schedules, executes, samples, and completes one step. Returns ``False`` if idle."""
         return self.step_with_outputs(epoch) is not None
 
-    def run_until_done(self) -> None:
+    def run_until_done(self, *, overlap: bool = False) -> None:
         """Steps continuously until no live requests remain in `PyEngineCore`."""
-        while self.core.live_requests() > 0:
-            progressed = self.step()
+        while self.core.live_requests() > 0 or self._pending_decode is not None:
+            if overlap and self.enable_overlap:
+                res = self.step_overlap_with_outputs()
+                progressed = res is not None
+            else:
+                progressed = self.step()
             if not progressed:
                 raise RuntimeError(
                     "Executor stalled with live requests remaining and no step scheduled"

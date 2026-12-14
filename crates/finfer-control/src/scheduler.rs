@@ -3,6 +3,7 @@
 use core::cmp::Reverse;
 use core::fmt;
 use core::marker::PhantomData;
+use std::collections::HashMap;
 
 use finfer_core::abi::{PlanFlags, PlanHeader, PlanLayout, ABI_VERSION, PLAN_RING_SLOTS};
 use finfer_core::config::{RuntimeConfig, StepMode};
@@ -665,12 +666,22 @@ impl StepPlan<ReservedPlan> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DeferredDecodeEntry {
+    handle: SlotHandle,
+    req_id: ReqId,
+    new_seq_len: u32,
+    gen_idx: usize,
+    pre_cancelled: bool,
+}
+
 /// Model- and backend-agnostic continuous batching scheduler.
 pub struct Scheduler<C: CachePort> {
     config: RuntimeConfig,
     cache: C,
     slots: Vec<SlotRecord>,
     in_flight: [InFlightSlot; PLAN_RING_SLOTS],
+    deferred_decodes: HashMap<u64, Vec<DeferredDecodeEntry>>,
     next_ring_slot: usize,
     next_step_id: u64,
     next_submit_seq: u64,
@@ -697,6 +708,7 @@ impl<C: CachePort> Scheduler<C> {
             cache,
             slots,
             in_flight: std::array::from_fn(|_| InFlightSlot::Free),
+            deferred_decodes: HashMap::new(),
             next_ring_slot: 0,
             next_step_id: 1,
             next_submit_seq: 0,
@@ -1037,6 +1049,210 @@ impl<C: CachePort> Scheduler<C> {
                 let req = slot_rec.request.take().expect("finished request present");
                 slot_rec.gen = slot_rec.gen.next();
                 self.cache.release_request(entry.handle);
+                outcome.finished.push((req.req_id, entry.handle));
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    /// Defers token materialization for an in-flight `Decode` step so step `N+1`
+    /// can be scheduled immediately while the GPU computes step `N`.
+    ///
+    /// Frees the ring slot and pushes a temporary placeholder in `generated_tokens`
+    /// without publishing into the prefix cache until [`Self::patch_deferred_decode`].
+    pub fn complete_decode_deferred(
+        &mut self,
+        step_id: u64,
+    ) -> Result<Vec<(ReqId, SlotHandle)>, ScheduleError> {
+        let Some(ring_idx) = self.in_flight.iter().position(|slot| match slot {
+            InFlightSlot::Free => false,
+            InFlightSlot::InFlight { step_id: id, .. } => *id == step_id,
+        }) else {
+            return Err(ScheduleError::UnknownStep(step_id));
+        };
+
+        let taken = std::mem::replace(&mut self.in_flight[ring_idx], InFlightSlot::Free);
+        let InFlightSlot::InFlight {
+            entries,
+            cancel_mask,
+            ..
+        } = taken
+        else {
+            unreachable!("matched InFlight variant above");
+        };
+
+        if entries.iter().any(|e| e.was_prefill) {
+            self.in_flight[ring_idx] = InFlightSlot::InFlight {
+                step_id,
+                entries,
+                cancel_mask,
+            };
+            return Err(ScheduleError::InvalidRequest(
+                "complete_decode_deferred requires a Decode step",
+            ));
+        }
+
+        let mut deferred = Vec::with_capacity(entries.len());
+        let mut active_out = Vec::with_capacity(entries.len());
+
+        for (idx, entry) in entries.iter().enumerate() {
+            let bit = 1u64 << idx;
+            let is_cancelled = (cancel_mask & bit) != 0;
+            if is_cancelled {
+                self.cache.release_request(entry.handle);
+                deferred.push(DeferredDecodeEntry {
+                    handle: entry.handle,
+                    req_id: entry.req_id,
+                    new_seq_len: entry.new_seq_len,
+                    gen_idx: 0,
+                    pre_cancelled: true,
+                });
+                continue;
+            }
+
+            let slot_idx = entry.handle.slot.0 as usize;
+            let Some(slot_rec) = self.slots.get_mut(slot_idx) else {
+                self.cache.release_request(entry.handle);
+                deferred.push(DeferredDecodeEntry {
+                    handle: entry.handle,
+                    req_id: entry.req_id,
+                    new_seq_len: entry.new_seq_len,
+                    gen_idx: 0,
+                    pre_cancelled: true,
+                });
+                continue;
+            };
+            if !slot_rec.matches(entry.handle) {
+                self.cache.release_request(entry.handle);
+                deferred.push(DeferredDecodeEntry {
+                    handle: entry.handle,
+                    req_id: entry.req_id,
+                    new_seq_len: entry.new_seq_len,
+                    gen_idx: 0,
+                    pre_cancelled: true,
+                });
+                continue;
+            }
+
+            let req = slot_rec
+                .request
+                .as_mut()
+                .expect("slot_rec.matches checked is_some");
+            let gen_idx = req.generated_tokens.len();
+            req.generated_tokens.push(0);
+            req.committed_len = entry.new_seq_len;
+            deferred.push(DeferredDecodeEntry {
+                handle: entry.handle,
+                req_id: entry.req_id,
+                new_seq_len: entry.new_seq_len,
+                gen_idx,
+                pre_cancelled: false,
+            });
+            active_out.push((entry.req_id, entry.handle));
+        }
+
+        self.deferred_decodes.insert(step_id, deferred);
+        Ok(active_out)
+    }
+
+    /// Patches real GPU-sampled tokens into a previously deferred decode step,
+    /// committing them to the prefix cache and safely handling mid-pipeline EOS/finish.
+    pub fn patch_deferred_decode(
+        &mut self,
+        step_id: u64,
+        sampled_tokens: &[u32],
+        eos_mask: u64,
+    ) -> Result<StepOutcome, ScheduleError> {
+        let Some(entries) = self.deferred_decodes.remove(&step_id) else {
+            return Err(ScheduleError::UnknownStep(step_id));
+        };
+        if sampled_tokens.len() != entries.len() {
+            let expected = entries.len();
+            self.deferred_decodes.insert(step_id, entries);
+            return Err(ScheduleError::TokenCountMismatch {
+                expected,
+                actual: sampled_tokens.len(),
+            });
+        }
+
+        let mut outcome = StepOutcome {
+            step_id,
+            emitted: Vec::new(),
+            finished: Vec::new(),
+            cancelled: Vec::new(),
+        };
+
+        for (idx, entry) in entries.into_iter().enumerate() {
+            if entry.pre_cancelled {
+                outcome.cancelled.push((entry.req_id, entry.handle));
+                continue;
+            }
+
+            let slot_idx = entry.handle.slot.0 as usize;
+            let matches_live = self
+                .slots
+                .get(slot_idx)
+                .is_some_and(|s| s.matches(entry.handle));
+            if !matches_live {
+                outcome.cancelled.push((entry.req_id, entry.handle));
+                continue;
+            }
+
+            let tok = sampled_tokens[idx];
+            let is_eos = ((eos_mask >> idx) & 1) != 0;
+
+            let (finished_now, kv_tok) = {
+                let req = self.slots[slot_idx]
+                    .request
+                    .as_mut()
+                    .expect("matches_live checked");
+                if entry.gen_idx < req.generated_tokens.len() {
+                    req.generated_tokens[entry.gen_idx] = tok;
+                }
+                let kv_tok = req.token_at(entry.new_seq_len.saturating_sub(1) as usize);
+                let done = is_eos || ((entry.gen_idx + 1) as u32 >= req.max_new_tokens);
+                if done {
+                    req.fsm.transition(FsmEvent::Finish)?;
+                }
+                outcome.emitted.push(TokenEmission {
+                    req_id: req.req_id,
+                    handle: entry.handle,
+                    token_id: tok,
+                    finished: done,
+                });
+                (done, kv_tok)
+            };
+
+            self.cache
+                .commit_step(entry.handle, entry.new_seq_len, &[kv_tok]);
+
+            if finished_now {
+                let slot_rec = &mut self.slots[slot_idx];
+                let req = slot_rec.request.take().expect("finished request present");
+                slot_rec.gen = slot_rec.gen.next();
+
+                // If step N+1 was already scheduled speculatively for this handle, cancel
+                // its in-flight slot so it drops the extra token and releases pages later.
+                let mut marked_in_flight = false;
+                for ring_slot in &mut self.in_flight {
+                    if let InFlightSlot::InFlight {
+                        entries: inf_entries,
+                        cancel_mask,
+                        ..
+                    } = ring_slot
+                    {
+                        for (inf_idx, inf_entry) in inf_entries.iter().enumerate() {
+                            if inf_entry.handle == entry.handle {
+                                *cancel_mask |= 1u64 << inf_idx;
+                                marked_in_flight = true;
+                            }
+                        }
+                    }
+                }
+                if !marked_in_flight {
+                    self.cache.release_request(entry.handle);
+                }
                 outcome.finished.push((req.req_id, entry.handle));
             }
         }

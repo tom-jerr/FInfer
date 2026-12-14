@@ -179,6 +179,52 @@ impl PyEngineCore {
             .collect())
     }
 
+    /// Defers a Decode step's token materialization so step N+1 can be scheduled immediately.
+    fn complete_decode_deferred(
+        &mut self,
+        py: Python<'_>,
+        step_id: u64,
+    ) -> PyResult<Vec<(u64, u32, u32)>> {
+        let active = py
+            .detach(|| self.scheduler.complete_decode_deferred(step_id))
+            .map_err(schedule_err_to_py)?;
+        Ok(active
+            .into_iter()
+            .map(|(rid, h)| (rid.0, h.slot.0, h.gen.0))
+            .collect())
+    }
+
+    /// Patches real sampled tokens into a deferred Decode step, returning `[(req_id, tok_id, finished)]`.
+    fn patch_deferred_decode(
+        &mut self,
+        py: Python<'_>,
+        step_id: u64,
+        sampled_tokens: Vec<u32>,
+        eos_mask: u64,
+    ) -> PyResult<Vec<(u64, u32, u32)>> {
+        let outcome = py
+            .detach(|| {
+                self.scheduler
+                    .patch_deferred_decode(step_id, &sampled_tokens, eos_mask)
+            })
+            .map_err(schedule_err_to_py)?;
+
+        for (_, handle) in outcome.finished.iter().chain(outcome.cancelled.iter()) {
+            if let Some(entry) = self.live_gens.get_mut(handle.slot.0 as usize) {
+                if *entry == Some(handle.gen.0) {
+                    *entry = None;
+                    self.live_count = self.live_count.saturating_sub(1);
+                }
+            }
+        }
+
+        Ok(outcome
+            .emitted
+            .into_iter()
+            .map(|e| (e.req_id.0, e.token_id, u32::from(e.finished)))
+            .collect())
+    }
+
     #[pyo3(signature = (state_id = 0))]
     fn free_pages(&self, state_id: u16) -> Option<u32> {
         self.scheduler.cache().free_pages(StateId(state_id))

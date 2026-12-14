@@ -1,0 +1,225 @@
+"""Python bindings & adapters for AdaLLM SM89 NVFP4xFP8 GEMM/GEMV and FP8 KV Attention."""
+
+from __future__ import annotations
+
+import ctypes
+import math
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+
+from finfer.kernels.adallm.cutedsl_ops import cutedsl_fp8_kv_append, cutedsl_fp8_quantize
+from finfer.kernels.adallm.quant import pack_nvfp4_weights, quantize_fp8_e4m3_per_tensor
+
+_LIB: ctypes.CDLL | None = None
+_DEFAULT_SO = Path(__file__).resolve().with_name("libfinfer_adallm.so")
+
+
+def _load_lib() -> ctypes.CDLL:
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+    if not _DEFAULT_SO.is_file():
+        raise FileNotFoundError(
+            f"Missing {_DEFAULT_SO}; build with bash /home/lzy/finfer-v2/scripts/build_adallm_kernels.sh"
+        )
+    lib = ctypes.CDLL(str(_DEFAULT_SO))
+    lib.finfer_adallm_nvfp4_fp8_linear.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.finfer_adallm_nvfp4_fp8_linear.restype = ctypes.c_int
+
+    lib.finfer_adallm_fp8_paged_decode_attention.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.finfer_adallm_fp8_paged_decode_attention.restype = ctypes.c_int
+    _LIB = lib
+    return lib
+
+
+def nvfp4_fp8_linear(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_global_scale: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Computes `Out[M, N] = (X_fp8 * x_scale) @ (Dequant(W_nvfp4))^T` on SM89."""
+    lib = _load_lib()
+    m, k = x_fp8.shape
+    n, k_half = w_packed.shape
+    if k != k_half * 2:
+        raise ValueError(f"K mismatch: x_fp8={k}, w_packed={k_half * 2}")
+    if out is None:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x_fp8.device)
+    stream_ptr = torch.cuda.current_stream(x_fp8.device).cuda_stream
+    rc = lib.finfer_adallm_nvfp4_fp8_linear(
+        x_fp8.data_ptr(),
+        x_scale.data_ptr(),
+        w_packed.data_ptr(),
+        w_scale.data_ptr(),
+        w_global_scale.data_ptr(),
+        out.data_ptr(),
+        int(m),
+        int(n),
+        int(k),
+        ctypes.c_void_p(stream_ptr),
+    )
+    if rc != 0:
+        raise RuntimeError(f"finfer_adallm_nvfp4_fp8_linear failed with rc={rc}")
+    return out
+
+
+class FP8KVAttentionWorkspace:
+    """Pre-allocated static Split-KV reduction workspace (100% CUDA Graph safe)."""
+
+    def __init__(
+        self,
+        max_batch: int,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim: int = 128,
+        num_splits: int = 8,
+        device: str | torch.device = "cuda",
+    ) -> None:
+        gqa_group = num_qo_heads // num_kv_heads
+        self.ws_o = torch.empty(
+            (max_batch, num_kv_heads, num_splits, gqa_group, head_dim),
+            dtype=torch.float32,
+            device=device,
+        )
+        self.ws_lse = torch.empty(
+            (max_batch, num_kv_heads, num_splits, gqa_group),
+            dtype=torch.float32,
+            device=device,
+        )
+
+
+def fp8_paged_decode_attention(
+    q: torch.Tensor,
+    kv_cache_fp8: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    kv_last_page_len: torch.Tensor,
+    *,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    sm_scale: float | None = None,
+    workspace: FP8KVAttentionWorkspace | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Runs SM89 Split-KV paged decode attention over `float8_e4m3fn` NHD KV cache."""
+    lib = _load_lib()
+    b, num_qo_heads, head_dim = q.shape
+    _, _, page_size, num_kv_heads, kv_head_dim = kv_cache_fp8.shape
+    if head_dim != kv_head_dim:
+        raise ValueError(f"head_dim mismatch: q={head_dim}, kv={kv_head_dim}")
+    if workspace is None:
+        workspace = FP8KVAttentionWorkspace(
+            b, num_qo_heads, num_kv_heads, head_dim=head_dim, device=q.device
+        )
+    if out is None:
+        out = torch.empty_like(q, dtype=torch.bfloat16)
+    scale = (1.0 / math.sqrt(head_dim)) if sm_scale is None else float(sm_scale)
+    stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
+    rc = lib.finfer_adallm_fp8_paged_decode_attention(
+        q.data_ptr(),
+        kv_cache_fp8.data_ptr(),
+        kv_indptr.data_ptr(),
+        kv_indices.data_ptr(),
+        kv_last_page_len.data_ptr(),
+        float(k_scale),
+        float(v_scale),
+        float(scale),
+        workspace.ws_o.data_ptr(),
+        workspace.ws_lse.data_ptr(),
+        out.data_ptr(),
+        int(b),
+        int(num_qo_heads),
+        int(num_kv_heads),
+        int(head_dim),
+        int(page_size),
+        ctypes.c_void_p(stream_ptr),
+    )
+    if rc != 0:
+        raise RuntimeError(f"finfer_adallm_fp8_paged_decode_attention failed with rc={rc}")
+    return out
+
+
+class AdaLLMNVFP4LinearAdapter(nn.Module):
+    """Drop-in LinearAdapter storing NVFP4 weights and executing `NVFP4 x FP8` on SM89."""
+
+    def __init__(
+        self,
+        weight_bf16: torch.Tensor,
+        *,
+        bias: torch.Tensor | None = None,
+        act_scale: float | None = None,
+    ) -> None:
+        super().__init__()
+        w_packed, w_scale, w_gscale = pack_nvfp4_weights(weight_bf16)
+        self.out_features, self.in_features = int(weight_bf16.shape[0]), int(weight_bf16.shape[1])
+        self.register_buffer("w_packed", w_packed, persistent=False)
+        self.register_buffer("w_scale", w_scale, persistent=False)
+        self.register_buffer("w_gscale", w_gscale, persistent=False)
+        if bias is not None:
+            self.register_buffer("bias", bias.to(dtype=torch.bfloat16), persistent=False)
+        else:
+            self.bias: torch.Tensor | None = None
+        if act_scale is not None:
+            self.register_buffer(
+                "static_act_scale",
+                torch.tensor(float(act_scale), dtype=torch.float32, device=weight_bf16.device),
+                persistent=False,
+            )
+        else:
+            self.static_act_scale: torch.Tensor | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        if self.static_act_scale is not None:
+            x_fp8, x_scale = cutedsl_fp8_quantize(x_2d, self.static_act_scale)
+        else:
+            x_fp8, x_scale = quantize_fp8_e4m3_per_tensor(x_2d)
+        out = nvfp4_fp8_linear(x_fp8, x_scale, self.w_packed, self.w_scale, self.w_gscale)
+        if self.bias is not None:
+            out = out + self.bias
+        return out.view(*orig_shape[:-1], self.out_features)
+
+
+__all__ = [
+    "AdaLLMNVFP4LinearAdapter",
+    "FP8KVAttentionWorkspace",
+    "cutedsl_fp8_kv_append",
+    "cutedsl_fp8_quantize",
+    "fp8_paged_decode_attention",
+    "nvfp4_fp8_linear",
+]

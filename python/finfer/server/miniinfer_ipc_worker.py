@@ -254,6 +254,7 @@ def main() -> None:
     ap.add_argument("--dtype", default="bfloat16", choices=["auto", "bfloat16", "float16"])
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.80)
     ap.add_argument("--no-cuda-graph", action="store_true")
+    ap.add_argument("--no-overlap", action="store_true")
     args = ap.parse_args()
 
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", str(args.gpu))
@@ -273,6 +274,7 @@ def main() -> None:
         page_size=int(args.page_size),
         vram_budget_gb=vram_budget_gb,
         enable_cuda_graph=not args.no_cuda_graph,
+        enable_overlap=not args.no_overlap,
     ).build()
 
     _warmup_engine(engine, int(args.max_prefill_tokens), int(args.max_context_len))
@@ -339,7 +341,10 @@ def main() -> None:
             if engine.live_requests() == 0:
                 continue
 
-            emitted = engine.step_with_outputs()
+            if args.no_overlap:
+                emitted = engine.step_with_outputs()
+            else:
+                emitted = engine.step_overlap_with_outputs()
             if emitted:
                 for eng_rid, tok_id, fin in emitted:
                     info = eng_to_fe.get(eng_rid)

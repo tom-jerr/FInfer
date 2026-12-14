@@ -77,8 +77,11 @@ class Engine:
     def step_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:
         return self.executor.step_with_outputs(epoch)
 
-    def run_until_done(self) -> None:
-        self.executor.run_until_done()
+    def step_overlap_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:
+        return self.executor.step_overlap_with_outputs(epoch)
+
+    def run_until_done(self, *, overlap: bool = False) -> None:
+        self.executor.run_until_done(overlap=overlap)
 
     def outputs(self, req_id: int | None = None) -> GenerateOutput | list[GenerateOutput]:
         return self.executor.outputs(req_id)
@@ -195,6 +198,7 @@ class EngineBuilder:
         cost_gate_enabled: bool = True,
         enable_cuda_graph: bool = True,
         cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
+        enable_overlap: bool = True,
     ) -> None:
         self.model = model
         self.parallel: ParallelStrategy = parallel if parallel is not None else SingleGPU()
@@ -213,6 +217,7 @@ class EngineBuilder:
         self.cost_gate_enabled = bool(cost_gate_enabled)
         self.enable_cuda_graph = bool(enable_cuda_graph)
         self.cuda_graph_buckets = cuda_graph_buckets
+        self.enable_overlap = bool(enable_overlap)
 
     def _validate_pre_initialized_attention(
         self,
@@ -442,6 +447,7 @@ class EngineBuilder:
             sampler=sampler,
             enable_cuda_graph=self.enable_cuda_graph,
             cuda_graph_buckets=self.cuda_graph_buckets,
+            enable_overlap=self.enable_overlap,
         )
         model_path = getattr(self.model, "model_path", None)
         return Engine(executor, model_path=str(model_path) if model_path is not None else None)

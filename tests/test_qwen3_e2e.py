@@ -242,6 +242,53 @@ def test_qwen3_single_request_parity_and_chunked_prefill(
         _clear_cuda()
 
 
+def test_qwen3_overlap_decode_exact_hf_parity(
+    hf_reference: dict[str, object],
+) -> None:
+    prompts: dict[str, list[int]] = hf_reference["prompts"]  # type: ignore[assignment]
+    hf_tokens: dict[str, list[int]] = hf_reference["tokens"]  # type: ignore[assignment]
+
+    engine = EngineBuilder(
+        model=Qwen3(_MODEL_DIR, device="cuda"),
+        parallel=SingleGPU(),
+        attention=FlashInferAttention(),
+        max_batch=4,
+        max_seq_len=512,
+        max_prefill_tokens=128,
+        page_size=_PAGE_SIZE,
+        vram_budget_gb=4.5,
+        enable_cuda_graph=True,
+        enable_overlap=True,
+    ).build()
+    try:
+        req_a, _, _ = engine.submit(prompts["prefix_a"], max_new_tokens=_MAX_NEW_TOKENS)
+        req_b, _, _ = engine.submit(prompts["prefix_b"], max_new_tokens=_MAX_NEW_TOKENS)
+        engine.run_until_done(overlap=True)
+
+        out_a = engine.outputs(req_a)
+        out_b = engine.outputs(req_b)
+        assert out_a.finished is True  # type: ignore[union-attr]
+        assert out_b.finished is True  # type: ignore[union-attr]
+        assert out_a.token_ids == hf_tokens["prefix_a"]  # type: ignore[union-attr]
+        assert out_b.token_ids == hf_tokens["prefix_b"]  # type: ignore[union-attr]
+        assert engine.live_requests() == 0
+        assert engine.active_pages() == 0
+        assert engine.free_pages() == engine.total_pages()
+        assert engine.evictable_pages() > 0
+        assert engine.executor.core.leaked_pages() == 0
+
+        # Re-submit same prompt to confirm RadixCache committed real (non-placeholder) tokens.
+        req_a2, _, _ = engine.submit(prompts["prefix_a"], max_new_tokens=8)
+        engine.run_until_done(overlap=True)
+        out_a2 = engine.outputs(req_a2)
+        assert out_a2.token_ids == hf_tokens["prefix_a"][:8]  # type: ignore[union-attr]
+        assert engine.executor.core.leaked_pages() == 0
+    finally:
+        engine.close()
+        del engine
+        _clear_cuda()
+
+
 def test_qwen3_radix_prefix_reuse_continuous_batch_and_cancel(
     hf_reference: dict[str, object],
 ) -> None:
@@ -367,6 +414,53 @@ def test_qwen3_torchref_backend_swap_parity(
         assert engine.live_requests() == 0
         assert engine.active_pages() == 0
         assert engine.free_pages() == engine.total_pages()
+    finally:
+        engine.close()
+        del engine
+        _clear_cuda()
+
+
+def test_qwen3_overlap_decode_exact_hf_parity(
+    hf_reference: dict[str, object],
+) -> None:
+    prompts: dict[str, list[int]] = hf_reference["prompts"]  # type: ignore[assignment]
+    hf_tokens: dict[str, list[int]] = hf_reference["tokens"]  # type: ignore[assignment]
+
+    engine = EngineBuilder(
+        model=Qwen3(_MODEL_DIR, device="cuda"),
+        parallel=SingleGPU(),
+        attention=FlashInferAttention(),
+        max_batch=4,
+        max_seq_len=512,
+        max_prefill_tokens=128,
+        page_size=_PAGE_SIZE,
+        vram_budget_gb=4.5,
+        enable_cuda_graph=True,
+        enable_overlap=True,
+    ).build()
+    try:
+        req_a, _, _ = engine.submit(prompts["prefix_a"], max_new_tokens=_MAX_NEW_TOKENS)
+        req_b, _, _ = engine.submit(prompts["prefix_b"], max_new_tokens=_MAX_NEW_TOKENS)
+        engine.run_until_done(overlap=True)
+
+        out_a = engine.outputs(req_a)
+        out_b = engine.outputs(req_b)
+        assert out_a.finished is True  # type: ignore[union-attr]
+        assert out_b.finished is True  # type: ignore[union-attr]
+        assert out_a.token_ids == hf_tokens["prefix_a"]  # type: ignore[union-attr]
+        assert out_b.token_ids == hf_tokens["prefix_b"]  # type: ignore[union-attr]
+        assert engine.live_requests() == 0
+        assert engine.active_pages() == 0
+        assert engine.free_pages() == engine.total_pages()
+        assert engine.evictable_pages() > 0
+        assert engine.executor.core.leaked_pages() == 0
+
+        # Re-submit same prompt to confirm RadixCache committed real (non-placeholder) tokens.
+        req_a2, _, _ = engine.submit(prompts["prefix_a"], max_new_tokens=8)
+        engine.run_until_done(overlap=True)
+        out_a2 = engine.outputs(req_a2)
+        assert out_a2.token_ids == hf_tokens["prefix_a"][:8]  # type: ignore[union-attr]
+        assert engine.executor.core.leaked_pages() == 0
     finally:
         engine.close()
         del engine
