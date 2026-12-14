@@ -439,10 +439,13 @@ def test_fp8_paged_decode_attention_gqa4_parity(batch_size: int, seq_len: int) -
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("batch_size,q_len,kv_len", [(1, 256, 512), (1, 512, 2048)])
-def test_fp8_paged_prefill_attention_gqa4_parity(batch_size: int, q_len: int, kv_len: int) -> None:
+@pytest.mark.parametrize(
+    "batch_size,q_len,kv_len,page_size",
+    [(1, 256, 512, 16), (1, 512, 2048, 16), (2, 77, 151, 16), (1, 65, 129, 8)],
+)
+def test_fp8_paged_prefill_attention_gqa4_parity(batch_size: int, q_len: int, kv_len: int, page_size: int) -> None:
     torch.manual_seed(666 + batch_size + q_len + kv_len)
-    num_qo_heads, num_kv_heads, head_dim, page_size = 32, 8, 128, 16
+    num_qo_heads, num_kv_heads, head_dim = 32, 8, 128
     pages_per_req = (kv_len + page_size - 1) // page_size
     total_pages = batch_size * pages_per_req
     kv_cache_fp8 = torch.zeros(
@@ -463,14 +466,29 @@ def test_fp8_paged_prefill_attention_gqa4_parity(batch_size: int, q_len: int, kv
         pids = perm_pages[b * pages_per_req : (b + 1) * pages_per_req].to(torch.int64)
         k_q = (k_bf16[b].float() / k_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
         v_q = (v_bf16[b].float() / v_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        kv_cache_fp8[pids, 0] = k_q.view(pages_per_req, page_size, num_kv_heads, head_dim)
-        kv_cache_fp8[pids, 1] = v_q.view(pages_per_req, page_size, num_kv_heads, head_dim)
+        tokens = torch.arange(kv_len, device="cuda")
+        pages = pids[tokens // page_size]
+        kv_cache_fp8[pages, 0, tokens % page_size] = k_q
+        kv_cache_fp8[pages, 1, tokens % page_size] = v_q
 
     q = torch.randn((batch_size * q_len, num_qo_heads, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
-    out = fp8_paged_prefill_attention(
-        q, kv_cache_fp8, qo_indptr, kv_indptr, perm_pages, kv_last_page_len, k_scale=k_scale, v_scale=v_scale, max_q_len=q_len
-    )
+    out = torch.empty_like(q)
+
+    def run():
+        return fp8_paged_prefill_attention(
+            q, kv_cache_fp8, qo_indptr, kv_indptr, perm_pages, kv_last_page_len,
+            k_scale=k_scale, v_scale=v_scale, max_q_len=q_len, out=out,
+        )
+
+    assert run() is out
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    out.fill_(float("nan"))
+    allocations = torch.cuda.memory_stats()["allocation.all.allocated"]
+    graph.replay()
     torch.cuda.synchronize()
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocations
     sm_scale = 1.0 / math.sqrt(head_dim)
     causal_offset = kv_len - q_len
     causal_mask = torch.arange(kv_len, device="cuda")[None, :] <= (causal_offset + torch.arange(q_len, device="cuda")[:, None])

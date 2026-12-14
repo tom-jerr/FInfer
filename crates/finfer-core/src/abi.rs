@@ -83,6 +83,15 @@ impl FieldLayout {
 
 /// 100% generic core fields emitted by the scheduler into `PlanRing`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/**
+   req_slots：本批请求的 scheduler slot 编号。
+   req_generations：对应请求 slot 的 generation，用于区分同一个 slot 的不同请求生命周期。
+   q_lens：本步每个请求的 query 长度。
+   seq_lens：本步计划中的每个请求序列长度。
+   token_ids：所有请求的 token ID 扁平数组。
+   page_delta_req_slots、page_delta_logical_pages、page_delta_physical_pages：逐项描述 page 映射更新。
+   state_op_codes、state_op_slots、state_op_args：逐项描述 fixed-slot state 操作。
+*/
 pub struct CoreOffsets {
     pub req_slots: FieldLayout,
     pub req_generations: FieldLayout,

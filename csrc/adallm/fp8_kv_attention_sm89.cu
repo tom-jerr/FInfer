@@ -290,7 +290,6 @@ constexpr int kPreBc = 64;
 constexpr int kPreWarps = 4;
 constexpr int kPreSqStride = kHeadDim + 16;   // 144 bytes (16B aligned)
 constexpr int kPreSpStride = kPreBc + 16;     // 80 bytes  (16B aligned)
-constexpr int kPreSvtStride = kPreBc + 16;    // 80 bytes  (16B aligned)
 
 __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     const __nv_bfloat16* __restrict__ Q,          // [total_q, num_qo_heads, 128]
@@ -308,7 +307,8 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     int gqa_group,
     int page_size) {
     const int qo_h = blockIdx.x;
-    const int q_blk = blockIdx.y;
+    // Schedule the longest causal tiles first to reduce the last wave.
+    const int q_blk = gridDim.y - 1 - blockIdx.y;
     const int b = blockIdx.z;
 
     const int q_begin = qo_indptr[b];
@@ -348,12 +348,48 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     __shared__ __align__(16) uint8_t sQ[kPreBr * kPreSqStride];   // 9,216 B
     __shared__ __align__(16) uint8_t sK[kPreBc * kPreSqStride];   // 9,216 B
     __shared__ __align__(16) uint8_t sP[kPreBr * kPreSpStride];   // 5,120 B
-    __shared__ __align__(16) uint8_t sVt[kHeadDim * kPreSvtStride]; // 10,240 B
+    __shared__ __align__(16) uint8_t sV[kPreBc * kPreSqStride];   // 9,216 B
     __shared__ float sQMax[kPreWarps];
-    __shared__ int sTilePages[16];
+
+    const size_t kv_page_stride = static_cast<size_t>(2) * page_size * num_kv_heads * kHeadDim;
+    const size_t kv_half_stride = static_cast<size_t>(page_size) * num_kv_heads * kHeadDim;
+    const size_t kv_tok_stride = static_cast<size_t>(num_kv_heads) * kHeadDim;
+
+    const int kv_end_limit = min(kv_len, max_q_pos + 1);
+    const int num_kv_tiles = (kv_end_limit + kPreBc - 1) / kPreBc;
+    const int warp_q_row = warp_id * 16;
+    const int qr0 = warp_q_row + group;
+    const int qr1 = qr0 + 8;
+
+    // Each thread copies four aligned 16-byte segments. Zero-fill the tail
+    // without reading a page index beyond this request. K establishes the
+    // four addresses and V reuses them before the next K overwrites them.
+    const uint8_t* segments[4];
+    auto stage = [&](uint8_t* dst, int start, bool key) {
+#pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            const int t = (tid >> 3) + step * 16;
+            const int d = (tid & 7) * 16;
+            const int pos = start + t;
+            if (key) {
+                const int slot = page_size == 16 ? pos >> 4 : pos / page_size;
+                const int off = page_size == 16 ? pos & 15 : pos % page_size;
+                const int page = pos < kv_end_limit ? __ldg(kv_indices + p_begin + slot) : 0;
+                segments[step] = KV_cache + page * kv_page_stride + off * kv_tok_stride + kv_h * kHeadDim + d;
+            }
+            const uint8_t* src = segments[step] + (key ? 0 : kv_half_stride);
+            const unsigned addr = __cvta_generic_to_shared(dst + t * kPreSqStride + d);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :: "r"(addr), "l"(src), "r"(pos < kv_end_limit ? 16 : 0) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    // Hide the first K fetch behind Q quantization.
+    stage(sK, 0, true);
 
     // Step 1: Load Q_bf16[Br=64, 128] into registers, compute block-wide absmax, quantize -> sQ
-    // 64 * 128 BF16 elements = 512 chunks of 16 elements? Use 4 chunks of 16 BF16 per thread (64*8=512 uint4*2=1024 uint4 -> 8 uint4 per thread).
+    // Four chunks of 16 BF16 elements per thread.
     uint4 q_raw0[4], q_raw1[4];
     float local_max = 0.0f;
 #pragma unroll
@@ -437,53 +473,11 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     float d0 = 0.0f, d1 = 0.0f;
 
     const float qk_log2_scale = q_scale * k_scale * sm_scale * kLog2e;
-    const size_t kv_page_stride = static_cast<size_t>(2) * page_size * num_kv_heads * kHeadDim;
-    const size_t kv_half_stride = static_cast<size_t>(page_size) * num_kv_heads * kHeadDim;
-    const size_t kv_tok_stride = static_cast<size_t>(num_kv_heads) * kHeadDim;
-
-    const int kv_end_limit = min(kv_len, max_q_pos + 1);
-    const int num_kv_tiles = (kv_end_limit + kPreBc - 1) / kPreBc;
-    const int warp_q_row = warp_id * 16;
-    const int qr0 = warp_q_row + group;
-    const int qr1 = qr0 + 8;
-
     for (int kt = 0; kt < num_kv_tiles; ++kt) {
         const int kv_tile_start = kt * kPreBc;
-        const int first_page = kv_tile_start / page_size;
-        if (tid < 16) {
-            const int p_idx = first_page + tid;
-            sTilePages[tid] = (p_idx < num_pages) ? __ldg(kv_indices + p_begin + p_idx) : 0;
-        }
-        __syncthreads();
-
-        // Step 2: Load K[Bc=64, 128] into sK and V[Bc=64, 128] transposed into sVt
-#pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const int idx = tid + step * 128; // 0..511
-            const int t = idx >> 3;           // 0..63
-            const int d_base = (idx & 7) << 4;
-            const int kv_pos = kv_tile_start + t;
-            uint4 k_u4 = make_uint4(0, 0, 0, 0);
-            uint4 v_u4 = make_uint4(0, 0, 0, 0);
-            if (kv_pos < kv_end_limit) {
-                const int page_slot = (page_size == 16) ? (kv_pos >> 4) : (kv_pos / page_size);
-                const int page_off = (page_size == 16) ? (kv_pos & 15) : (kv_pos % page_size);
-                const int rel_slot = page_slot - first_page;
-                const int phys_page =
-                    (rel_slot >= 0 && rel_slot < 16) ? sTilePages[rel_slot] : __ldg(kv_indices + p_begin + page_slot);
-                const uint8_t* page_ptr = KV_cache + static_cast<size_t>(phys_page) * kv_page_stride;
-                const size_t off =
-                    static_cast<size_t>(page_off) * kv_tok_stride + static_cast<size_t>(kv_h) * kHeadDim + d_base;
-                k_u4 = __ldg(reinterpret_cast<const uint4*>(page_ptr + off));
-                v_u4 = __ldg(reinterpret_cast<const uint4*>(page_ptr + kv_half_stride + off));
-            }
-            *reinterpret_cast<uint4*>(sK + t * kPreSqStride + d_base) = k_u4;
-            const uint8_t* vb = reinterpret_cast<const uint8_t*>(&v_u4);
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                sVt[(d_base + i) * kPreSvtStride + t] = vb[i];
-            }
-        }
+        // Step 2: Wait for K only. V can arrive during QK and softmax.
+        stage(sV, kv_tile_start, false);
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
         __syncthreads();
 
         // Step 3: S[64, 64] = Q_fp8[64, 128] @ K_fp8[64, 128]^T
@@ -516,22 +510,30 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
             }
         }
 
+        // All warps have consumed K. Overlap the next K with softmax and PV.
+        __syncthreads();
+        if (kt + 1 < num_kv_tiles) {
+            stage(sK, kv_tile_start + kPreBc, true);
+        } else {
+            // Keep wait_group 1 below waiting for V even on the last tile.
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+
         // Step 4: Causal mask + online softmax (rows qr0, qr1) + store P_fp8 to sP
         const int q_abs0 = causal_offset + q_start + qr0;
         const int q_abs1 = causal_offset + q_start + qr1;
-        const bool q_valid0 = (q_start + qr0 < q_len);
-        const bool q_valid1 = (q_start + qr1 < q_len);
-
+        // Invalid query rows are discarded in the epilogue. For valid rows
+        // q_abs never exceeds kv_end_limit - 1.
         float row_max0 = -INFINITY;
         float row_max1 = -INFINITY;
 #pragma unroll
         for (int ni = 0; ni < 8; ++ni) {
             const int c0 = kv_tile_start + ni * 8 + tid_g * 2;
             const int c1 = c0 + 1;
-            const float s00 = (q_valid0 && c0 < kv_end_limit && c0 <= q_abs0) ? (s_acc[ni][0] * qk_log2_scale) : -INFINITY;
-            const float s01 = (q_valid0 && c1 < kv_end_limit && c1 <= q_abs0) ? (s_acc[ni][1] * qk_log2_scale) : -INFINITY;
-            const float s10 = (q_valid1 && c0 < kv_end_limit && c0 <= q_abs1) ? (s_acc[ni][2] * qk_log2_scale) : -INFINITY;
-            const float s11 = (q_valid1 && c1 < kv_end_limit && c1 <= q_abs1) ? (s_acc[ni][3] * qk_log2_scale) : -INFINITY;
+            const float s00 = (c0 <= q_abs0) ? (s_acc[ni][0] * qk_log2_scale) : -INFINITY;
+            const float s01 = (c1 <= q_abs0) ? (s_acc[ni][1] * qk_log2_scale) : -INFINITY;
+            const float s10 = (c0 <= q_abs1) ? (s_acc[ni][2] * qk_log2_scale) : -INFINITY;
+            const float s11 = (c1 <= q_abs1) ? (s_acc[ni][3] * qk_log2_scale) : -INFINITY;
             s_acc[ni][0] = s00;
             s_acc[ni][1] = s01;
             s_acc[ni][2] = s10;
@@ -559,14 +561,18 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
             o_acc[di][3] *= alpha1;
         }
 
+        // Fully masked rows have m_new = -inf. Subtracting zero in that
+        // case keeps exp2(-inf) at zero and avoids -inf - (-inf).
+        const float shift0 = isfinite(m_new0) ? m_new0 : 0.0f;
+        const float shift1 = isfinite(m_new1) ? m_new1 : 0.0f;
         float row_sum0 = 0.0f;
         float row_sum1 = 0.0f;
 #pragma unroll
         for (int ni = 0; ni < 8; ++ni) {
-            const float e00 = (isfinite(s_acc[ni][0]) && isfinite(m_new0)) ? exp2f(s_acc[ni][0] - m_new0) : 0.0f;
-            const float e01 = (isfinite(s_acc[ni][1]) && isfinite(m_new0)) ? exp2f(s_acc[ni][1] - m_new0) : 0.0f;
-            const float e10 = (isfinite(s_acc[ni][2]) && isfinite(m_new1)) ? exp2f(s_acc[ni][2] - m_new1) : 0.0f;
-            const float e11 = (isfinite(s_acc[ni][3]) && isfinite(m_new1)) ? exp2f(s_acc[ni][3] - m_new1) : 0.0f;
+            const float e00 = exp2f(s_acc[ni][0] - shift0);
+            const float e01 = exp2f(s_acc[ni][1] - shift0);
+            const float e10 = exp2f(s_acc[ni][2] - shift1);
+            const float e11 = exp2f(s_acc[ni][3] - shift1);
             row_sum0 += e00 + e01;
             row_sum1 += e10 + e11;
 
@@ -590,6 +596,7 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
         d1 = d1 * alpha1 + row_sum1;
         m0 = m_new0;
         m1 = m_new1;
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
         __syncthreads();
 
         // Step 5: O_acc[64, 128] += P_fp8[64, 64] @ V_fp8[64, 128]
@@ -603,15 +610,28 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
             a_frag[3] = *reinterpret_cast<const uint32_t*>(sP + qr1 * kPreSpStride + t_off + 16 + tid_g * 4);
 
 #pragma unroll
-            for (int di = 0; di < 16; ++di) {
-                const int d_row = di * 8 + group;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(sVt + d_row * kPreSvtStride + t_off + tid_g * 4);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(sVt + d_row * kPreSvtStride + t_off + 16 + tid_g * 4);
-                asm volatile(
-                    "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                    : "+f"(o_acc[di][0]), "+f"(o_acc[di][1]), "+f"(o_acc[di][2]), "+f"(o_acc[di][3])
-                    : "r"(a_frag[0]), "r"(a_frag[1]), "r"(a_frag[2]), "r"(a_frag[3]), "r"(b0), "r"(b1));
+            for (int di = 0; di < 16; di += 2) {
+                // Transpose pairs of FP8 channels. Each lane needs four
+                // consecutive tokens, split across two 8-row matrices.
+                const int t = t_off + (lane & 16) + (lane & 6) * 2 + ((lane & 8) >> 2) + (lane & 1);
+                const unsigned addr = __cvta_generic_to_shared(sV + t * kPreSqStride + di * 8);
+                uint32_t v0, v1, v2, v3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(v0), "=r"(v1), "=r"(v2), "=r"(v3) : "r"(addr));
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    // Matrix columns are adjacent channel pairs. Split even
+                    // and odd channels, then place them at their output offsets.
+                    const int sel = half ? 0x7531 : 0x6420;
+                    const uint32_t b0 = __byte_perm(v0, v1, sel);
+                    const uint32_t b1 = __byte_perm(v2, v3, sel);
+                    const int col = di + half;
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(o_acc[col][0]), "+f"(o_acc[col][1]), "+f"(o_acc[col][2]), "+f"(o_acc[col][3])
+                        : "r"(a_frag[0]), "r"(a_frag[1]), "r"(a_frag[2]), "r"(a_frag[3]), "r"(b0), "r"(b1));
+                }
             }
         }
         __syncthreads();
@@ -622,22 +642,22 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     const float out_sc1 = (d1 > 0.0f) ? (v_scale / (448.0f * d1)) : 0.0f;
     const int r0 = q_start + qr0;
     const int r1 = q_start + qr1;
-    if (r0 < q_len) {
-        __nv_bfloat16* out0 = Out + (static_cast<size_t>(q_begin + r0) * num_qo_heads + qo_h) * kHeadDim;
+    // Interleave the even/odd MMA results into contiguous groups of four BF16s.
 #pragma unroll
-        for (int di = 0; di < 16; ++di) {
-            const int c0 = di * 8 + tid_g * 2;
-            const __nv_bfloat162 b2 = __floats2bfloat162_rn(o_acc[di][0] * out_sc0, o_acc[di][1] * out_sc0);
-            *reinterpret_cast<__nv_bfloat162*>(out0 + c0) = b2;
-        }
-    }
-    if (r1 < q_len) {
-        __nv_bfloat16* out1 = Out + (static_cast<size_t>(q_begin + r1) * num_qo_heads + qo_h) * kHeadDim;
+    for (int row = 0; row < 2; ++row) {
+        const int r = row ? r1 : r0;
+        if (r >= q_len) continue;
+        const float scale = row ? out_sc1 : out_sc0;
+        auto* out = Out + (static_cast<size_t>(q_begin + r) * num_qo_heads + qo_h) * kHeadDim;
 #pragma unroll
-        for (int di = 0; di < 16; ++di) {
-            const int c0 = di * 8 + tid_g * 2;
-            const __nv_bfloat162 b2 = __floats2bfloat162_rn(o_acc[di][2] * out_sc1, o_acc[di][3] * out_sc1);
-            *reinterpret_cast<__nv_bfloat162*>(out1 + c0) = b2;
+        for (int di = 0; di < 16; di += 2) {
+            const int c = di * 8 + tid_g * 4;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int idx = row * 2 + j;
+                *reinterpret_cast<__nv_bfloat162*>(out + c + j * 2) =
+                    __floats2bfloat162_rn(o_acc[di][idx] * scale, o_acc[di + 1][idx] * scale);
+            }
         }
     }
 }

@@ -141,6 +141,7 @@ struct CkptSlotMeta {
 }
 
 #[derive(Debug)]
+/// conv state & gdn state
 struct FixedSlotPool {
     spec: StateSpec,
     num_slots: u32,

@@ -676,6 +676,7 @@ struct DeferredDecodeEntry {
 }
 
 /// Model- and backend-agnostic continuous batching scheduler.
+/// Always only prefill or only decode
 pub struct Scheduler<C: CachePort> {
     config: RuntimeConfig,
     cache: C,
