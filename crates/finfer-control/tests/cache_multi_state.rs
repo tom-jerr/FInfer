@@ -862,3 +862,365 @@ fn scheduler_full_prompt_hit_aligns_down_and_inflight_cancel_skips_radix() {
     assert_eq!(o2.finished, vec![(ReqId(3), h_dup)]);
     assert_eq!(sched.cache().leaked_pages(), 0);
 }
+
+#[test]
+fn cost_gated_recompute_over_cached_prefix_does_not_trap_unpinned_pages_or_panic() {
+    // Sub-case A: h1 caches [0..16), finishes; h2 (cost-gated resume=0) commits [0..32);
+    // h3 reserves 1 page -> must reclaim P0 without panicking!
+    let mut cache = CacheManager::new(vec![make_kv_spec(16, 3)], true);
+    let tok16: Vec<u32> = (0..16).collect();
+    let tok32: Vec<u32> = (0..32).collect();
+    let tok16_other: Vec<u32> = (500..516).collect();
+
+    let h1 = SlotHandle::new(SlotId(0), Generation(1));
+    cache.bind_prefix(h1, &tok16, 0).unwrap();
+    let r1 = cache
+        .try_reserve_all(
+            h1,
+            &[StateDemand {
+                state_id: KV_STATE,
+                additional_pages: 1,
+                needs_slot: false,
+            }],
+        )
+        .unwrap();
+    cache.commit_reservation(r1);
+    cache.release_request(h1);
+    assert_eq!(cache.free_pages(KV_STATE), Some(2));
+    assert_eq!(cache.evictable_pages(KV_STATE), Some(1));
+
+    let h2 = SlotHandle::new(SlotId(1), Generation(1));
+    let plan2 = cache.match_prefix(&tok32, 0);
+    assert_eq!(plan2.resume_position, 0);
+    cache.bind_prefix(h2, &tok32, 0).unwrap();
+    cache
+        .reserve_step(
+            &[StepReserveItem {
+                handle: h2,
+                prev_seq_len: 0,
+                new_seq_len: 32,
+                is_new_admission: true,
+            }],
+            0,
+        )
+        .unwrap();
+    cache.commit_step(h2, 32, &tok32);
+    assert_eq!(cache.available_pages(KV_STATE), Some(1));
+
+    let h3 = SlotHandle::new(SlotId(2), Generation(1));
+    cache.bind_prefix(h3, &tok16_other, 0).unwrap();
+    cache
+        .reserve_step(
+            &[StepReserveItem {
+                handle: h3,
+                prev_seq_len: 0,
+                new_seq_len: 16,
+                is_new_admission: true,
+            }],
+            0,
+        )
+        .unwrap();
+    cache.release_request(h2);
+    cache.release_request(h3);
+    assert_eq!(cache.leaked_pages(), 0);
+
+    // Sub-case B: P0 was pinned by h_pin while h_bypass bypassed it via cost gate and pinned [16..32),
+    // then h_pin released P0 before h_bypass finished -> P0 (ref=0) sits above pinned [16..32) (ref=1).
+    let mut cache2 = CacheManager::new(vec![make_kv_spec(16, 4)], true);
+    let ha = SlotHandle::new(SlotId(0), Generation(1));
+    cache2.bind_prefix(ha, &tok16, 0).unwrap();
+    let ra = cache2
+        .try_reserve_all(
+            ha,
+            &[StateDemand {
+                state_id: KV_STATE,
+                additional_pages: 1,
+                needs_slot: false,
+            }],
+        )
+        .unwrap();
+    cache2.commit_reservation(ra);
+    cache2.release_request(ha);
+
+    // h_pin binds [0..16) (refcounts[P0] = 1).
+    let h_pin = SlotHandle::new(SlotId(1), Generation(1));
+    cache2.bind_prefix(h_pin, &tok16, 16).unwrap();
+
+    // h_bypass runs from resume=0 (cost gate) over [0..32) and commits [0..32) -> [16..32) pinned under P0.
+    let h_bypass = SlotHandle::new(SlotId(2), Generation(1));
+    cache2.bind_prefix(h_bypass, &tok32, 0).unwrap();
+    cache2
+        .reserve_step(
+            &[StepReserveItem {
+                handle: h_bypass,
+                prev_seq_len: 0,
+                new_seq_len: 32,
+                is_new_admission: true,
+            }],
+            0,
+        )
+        .unwrap();
+    cache2.commit_step(h_bypass, 32, &tok32);
+
+    // Now h_pin finishes! P0 has refcount == 0 while [16..32) in RadixTree has refcount == 1.
+    cache2.release_request(h_pin);
+    assert_eq!(cache2.available_pages(KV_STATE), Some(2));
+
+    // h_alloc demands 2 pages (must use free page + evict P0 without panicking!).
+    let h_alloc = SlotHandle::new(SlotId(3), Generation(1));
+    let r_alloc = cache2
+        .try_reserve_all(
+            h_alloc,
+            &[StateDemand {
+                state_id: KV_STATE,
+                additional_pages: 2,
+                needs_slot: false,
+            }],
+        )
+        .unwrap();
+    cache2.commit_reservation(r_alloc);
+    assert_eq!(cache2.active_pages(KV_STATE), Some(4));
+
+    cache2.release_request(h_bypass);
+    cache2.release_request(h_alloc);
+    assert_eq!(cache2.leaked_pages(), 0);
+    cache2.evict_unused();
+    assert_eq!(cache2.free_pages(KV_STATE), Some(4));
+}
+
+#[test]
+fn maybe_save_checkpoint_evicts_unpinned_ckpt_on_same_node_without_panic() {
+    // FixedSlot-only pool with ckpt_slots = 1: node has 0 paged_blocks, so evicting its old ckpt prunes node_id.
+    let mut cache = CacheManager::new(vec![make_gdn_spec(4, 1, Some(16))], true);
+    let tok16: Vec<u32> = (0..16).collect();
+    let tok32: Vec<u32> = (0..32).collect();
+
+    let h1 = SlotHandle::new(SlotId(0), Generation(1));
+    cache.bind_prefix(h1, &tok16, 0).unwrap();
+    let r1 = cache
+        .try_reserve_all(
+            h1,
+            &[StateDemand {
+                state_id: GDN_STATE,
+                additional_pages: 0,
+                needs_slot: true,
+            }],
+        )
+        .unwrap();
+    cache.commit_reservation(r1);
+    assert!(cache.maybe_save_checkpoint(h1, 16));
+    cache.release_request(h1);
+
+    // h2 extends [0..16) -> [0..32) and calls maybe_save_checkpoint(h2, 32), which evicts h1's ckpt on the same node
+    // inside maybe_save_checkpoint without panicking on a pruned target_node_id.
+    let h2 = SlotHandle::new(SlotId(1), Generation(1));
+    cache.bind_prefix(h2, &tok32, 0).unwrap();
+    let r2 = cache
+        .try_reserve_all(
+            h2,
+            &[StateDemand {
+                state_id: GDN_STATE,
+                additional_pages: 0,
+                needs_slot: true,
+            }],
+        )
+        .unwrap();
+    cache.commit_reservation(r2);
+    assert!(cache.maybe_save_checkpoint(h2, 32));
+    cache.release_request(h2);
+    assert_eq!(cache.match_prefix(&tok32, 100).resume_position, 32);
+}
+
+#[test]
+fn restore_ckpt_emits_bind_slot_before_restore_and_evict_ckpt_trims_leaf_depth() {
+    // Part A: STATE_OP_RESTORE_CKPT preceded by STATE_OP_BIND_SLOT carrying physical fixed_slot != handle.slot.
+    let specs = hybrid_3state_specs(64, 4, 4, Some(16));
+    let mut cache = CacheManager::new(specs, true);
+    let tok32: Vec<u32> = (0..32).collect();
+
+    // Occupy fixed_slots 0 and 1 with background requests at SlotId(0) and SlotId(1) (seq_len=8 so no ckpt_stride=16 save).
+    let bg0 = SlotHandle::new(SlotId(0), Generation(1));
+    let bg1 = SlotHandle::new(SlotId(1), Generation(1));
+    for bg in [bg0, bg1] {
+        cache
+            .reserve_step(
+                &[StepReserveItem {
+                    handle: bg,
+                    prev_seq_len: 0,
+                    new_seq_len: 8,
+                    is_new_admission: true,
+                }],
+                0,
+            )
+            .unwrap();
+    }
+
+    // Seed prefix [0..16) + ckpt@16 using SlotId(2) -> fixed_slot = 2, ckpt_slot = 0; then release SlotId(2).
+    let h_seed = SlotHandle::new(SlotId(2), Generation(1));
+    cache.bind_prefix(h_seed, &tok32, 0).unwrap();
+    cache
+        .reserve_step(
+            &[StepReserveItem {
+                handle: h_seed,
+                prev_seq_len: 0,
+                new_seq_len: 16,
+                is_new_admission: true,
+            }],
+            0,
+        )
+        .unwrap();
+    cache.commit_step(h_seed, 16, &tok32[..16]);
+    assert!(cache.maybe_save_checkpoint(h_seed, 16));
+    cache.release_request(h_seed);
+
+    // Admit h_new on SlotId(3) -> pops fixed_slot = 2 (!= SlotId(3)) and restores ckpt_slot = 0.
+    let h_new = SlotHandle::new(SlotId(3), Generation(1));
+    let plan = cache.match_prefix(&tok32, 100);
+    assert_eq!(plan.resume_position, 16);
+    cache.bind_prefix(h_new, &tok32, 16).unwrap();
+
+    let items = [StepReserveItem {
+        handle: h_new,
+        prev_seq_len: 16,
+        new_seq_len: 32,
+        is_new_admission: true,
+    }];
+    let step_plan = cache.reserve_step(&items, 0).unwrap();
+
+    // Must emit BIND_SLOT(state_id, fixed_slot=2) before RESTORE_CKPT(state_id, ckpt_slot=0) for GDN and CONV.
+    for state_id in [GDN_STATE, CONV_STATE] {
+        let bind_idx = step_plan
+            .state_ops
+            .iter()
+            .position(|op| {
+                op.code == STATE_OP_BIND_SLOT
+                    && op.slot == SlotId(3)
+                    && unpack_state_op_arg(op.arg) == (state_id, 2)
+            })
+            .expect("missing STATE_OP_BIND_SLOT with fixed_slot=2");
+        let restore_idx = step_plan
+            .state_ops
+            .iter()
+            .position(|op| {
+                op.code == STATE_OP_RESTORE_CKPT
+                    && op.slot == SlotId(3)
+                    && unpack_state_op_arg(op.arg) == (state_id, 0)
+            })
+            .expect("missing STATE_OP_RESTORE_CKPT with ckpt_slot=0");
+        assert!(bind_idx < restore_idx);
+    }
+
+    // Rollback + release cleanly restores free_slots and unpins ckpt_slot.
+    cache.rollback_step(&items, &step_plan);
+    cache.release_request(h_new);
+    assert_eq!(cache.free_slots(GDN_STATE), Some(2));
+    assert_eq!(cache.pinned_ckpt_slots(GDN_STATE), Some(0));
+    cache.release_request(bg0);
+    cache.release_request(bg1);
+    assert_eq!(cache.leaked_pages(), 0);
+
+    // Part B: evict_one_ckpt trims leaf depth when shorter paged_blocks remain.
+    // Use page_size=32 and ckpt_stride=16 with 48 tokens: full KV block ends at 32 while ckpt sits at 48.
+    let mut cache_trim = CacheManager::new(
+        vec![make_kv_spec(32, 16), make_gdn_spec(4, 1, Some(16))],
+        true,
+    );
+    let tok48: Vec<u32> = (0..48).collect();
+    let h_long = SlotHandle::new(SlotId(0), Generation(1));
+    cache_trim.bind_prefix(h_long, &tok48, 0).unwrap();
+    cache_trim
+        .reserve_step(
+            &[StepReserveItem {
+                handle: h_long,
+                prev_seq_len: 0,
+                new_seq_len: 48,
+                is_new_admission: true,
+            }],
+            0,
+        )
+        .unwrap();
+    cache_trim.commit_step(h_long, 48, &tok48);
+    cache_trim.release_request(h_long);
+    assert_eq!(cache_trim.match_prefix(&tok48, 100).matched_tokens, 48);
+
+    // Save a second prompt's checkpoint to evict the checkpoint at 48 while [0..32) KV block remains.
+    let tok_other: Vec<u32> = (700..716).collect();
+    let h_other = SlotHandle::new(SlotId(1), Generation(1));
+    cache_trim.bind_prefix(h_other, &tok_other, 0).unwrap();
+    cache_trim
+        .reserve_step(
+            &[StepReserveItem {
+                handle: h_other,
+                prev_seq_len: 0,
+                new_seq_len: 16,
+                is_new_admission: true,
+            }],
+            0,
+        )
+        .unwrap();
+    cache_trim.commit_step(h_other, 16, &tok_other);
+    cache_trim.release_request(h_other);
+
+    // Leaf depth for tok48 must be trimmed to 32 (NOT stale 48).
+    assert_eq!(cache_trim.match_prefix(&tok48, 100).matched_tokens, 32);
+}
+
+#[test]
+fn try_new_rejects_incompatible_sliding_window_and_storage_prefix_combinations() {
+    let bad_sw_paged = StateSpec {
+        id: StateId(0),
+        name: "sw_paged".to_string(),
+        kind: StateKind::SlidingWindow,
+        storage: StorageSpec::Paged {
+            page_size: 16,
+            num_pages: 8,
+            bytes_per_page: 1024,
+        },
+        rollback: RollbackPolicy::Truncate,
+        prefix: PrefixReusePolicy::PageAligned,
+        window_size: Some(4),
+        ckpt_stride: None,
+    };
+    assert!(matches!(
+        CacheManager::try_new(vec![bad_sw_paged], true),
+        Err(CacheError::InvalidState(_))
+    ));
+
+    let bad_paged_ckpt = StateSpec {
+        id: StateId(0),
+        name: "paged_ckpt".to_string(),
+        kind: StateKind::AppendOnly,
+        storage: StorageSpec::Paged {
+            page_size: 16,
+            num_pages: 8,
+            bytes_per_page: 1024,
+        },
+        rollback: RollbackPolicy::CheckpointOrRecompute,
+        prefix: PrefixReusePolicy::CheckpointBoundary,
+        window_size: None,
+        ckpt_stride: Some(16),
+    };
+    assert!(matches!(
+        CacheManager::try_new(vec![bad_paged_ckpt], true),
+        Err(CacheError::InvalidState(_))
+    ));
+
+    let bad_fixed_page_aligned = StateSpec {
+        id: StateId(0),
+        name: "fixed_page".to_string(),
+        kind: StateKind::Recurrent,
+        storage: StorageSpec::FixedSlot {
+            num_slots: 4,
+            bytes_per_slot: 512,
+            ckpt_slots: 4,
+        },
+        rollback: RollbackPolicy::CheckpointOrRecompute,
+        prefix: PrefixReusePolicy::PageAligned,
+        window_size: None,
+        ckpt_stride: None,
+    };
+    assert!(matches!(
+        CacheManager::try_new(vec![bad_fixed_page_aligned], true),
+        Err(CacheError::InvalidState(_))
+    ));
+}

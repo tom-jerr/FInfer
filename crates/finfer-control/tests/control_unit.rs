@@ -168,6 +168,21 @@ impl CachePort for MockCache {
         }
     }
 
+    fn match_prefix_bounded(
+        &mut self,
+        tokens: &[u32],
+        recompute_cost_per_token: u64,
+        max_resume_pos: u32,
+    ) -> RestorePlan {
+        let mut plan = self.match_prefix(tokens, recompute_cost_per_token);
+        if plan.resume_position > max_resume_pos {
+            let aligned = (max_resume_pos / self.page_size) * self.page_size;
+            plan.resume_position = aligned;
+            plan.recompute_from = aligned;
+        }
+        plan
+    }
+
     fn bind_prefix(
         &mut self,
         handle: SlotHandle,

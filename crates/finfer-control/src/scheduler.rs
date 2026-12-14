@@ -76,6 +76,11 @@ pub trait CachePort {
     fn match_prefix(&mut self, tokens: &[u32], recompute_cost_per_token: u64) -> RestorePlan;
 
     /// Probes prefix reuse bounded to at most `max_resume_pos`.
+    ///
+    /// Implementors with alignment or checkpoint-boundary constraints should override this
+    /// method to align `resume_position` down to a valid boundary `<= max_resume_pos`.
+    /// The conservative default clears reuse if `match_prefix` exceeds `max_resume_pos`
+    /// so an unaligned resume position is never emitted.
     fn match_prefix_bounded(
         &mut self,
         tokens: &[u32],
@@ -84,8 +89,11 @@ pub trait CachePort {
     ) -> RestorePlan {
         let mut plan = self.match_prefix(tokens, recompute_cost_per_token);
         if plan.resume_position > max_resume_pos {
-            plan.resume_position = max_resume_pos;
-            plan.recompute_from = max_resume_pos;
+            plan.resume_position = 0;
+            plan.restore_ops = 0;
+            plan.recompute_from = 0;
+            plan.estimated_reuse_cost = 0;
+            plan.estimated_recompute_cost = 0;
         }
         plan
     }

@@ -15,6 +15,8 @@ pub const STATE_OP_RESET: u32 = 1;
 pub const STATE_OP_RESTORE_CKPT: u32 = 2;
 /// State operation code: snapshot a fixed-slot state into a checkpoint slot.
 pub const STATE_OP_SAVE_CKPT: u32 = 3;
+/// State operation code: bind a physical fixed-slot index to a request slot before restoring a checkpoint.
+pub const STATE_OP_BIND_SLOT: u32 = 4;
 
 /// Base metadata cost unit per restored checkpoint operation in reuse-cost estimation.
 const CKPT_RESTORE_COST_UNITS: u64 = 32;
@@ -686,14 +688,14 @@ impl RadixTree {
             }
             reclaimed = Some(target_block.physical_page);
 
-            // Also evict any sibling-state blocks/checkpoints that sat strictly beyond new leaf depth.
+            // Also evict any sibling-state blocks/checkpoints at >= target_end so depth stays < target_end.
             for (s_idx, pool) in pools.iter_mut().enumerate().take(self.num_pools) {
                 if s_idx == target_state_idx {
                     continue;
                 }
                 while self.node(leaf_id).paged_blocks[s_idx]
                     .last()
-                    .is_some_and(|b| b.end_pos > target_end)
+                    .is_some_and(|b| b.end_pos >= target_end)
                 {
                     let b = self.node_mut(leaf_id).paged_blocks[s_idx]
                         .pop()
@@ -739,7 +741,162 @@ impl RadixTree {
         for entry in skipped {
             self.lru_leaves.insert(entry);
         }
-        reclaimed
+        if reclaimed.is_some() {
+            return reclaimed;
+        }
+
+        self.evict_unpinned_non_tail_page(target_state_idx, pools)
+    }
+
+    fn subtree_has_pinned_ckpt(&self, root_id: usize, min_pos: u32, pools: &[PoolState]) -> bool {
+        let mut stack = vec![(root_id, true)];
+        while let Some((nid, is_root)) = stack.pop() {
+            let n = self.node(nid);
+            for (s_idx, pool) in pools.iter().enumerate().take(self.num_pools) {
+                let Some(fixed) = pool.as_fixed() else {
+                    continue;
+                };
+                for ckpt in &n.checkpoints[s_idx] {
+                    if (!is_root || ckpt.pos >= min_pos)
+                        && fixed.ckpt_meta[ckpt.ckpt_slot as usize].is_some_and(|m| m.pin_count > 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            for &child_id in n.children.values() {
+                stack.push((child_id, false));
+            }
+        }
+        false
+    }
+
+    fn evict_unpinned_non_tail_page(
+        &mut self,
+        target_state_idx: usize,
+        pools: &mut [PoolState],
+    ) -> Option<u32> {
+        let paged = pools[target_state_idx].as_paged()?;
+        let mut best: Option<(u64, usize, usize)> = None;
+        for (node_id, node_opt) in self.nodes.iter().enumerate() {
+            if node_id == ROOT_NODE_ID {
+                continue;
+            }
+            let Some(node) = node_opt.as_ref() else {
+                continue;
+            };
+            if let Some((b_idx, block)) = node.paged_blocks[target_state_idx]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, b)| paged.refcounts[b.physical_page as usize] == 0)
+            {
+                if !self.subtree_has_pinned_ckpt(node_id, block.end_pos, pools)
+                    && best.is_none_or(|(best_tick, _, _)| node.last_used_tick < best_tick)
+                {
+                    best = Some((node.last_used_tick, node_id, b_idx));
+                }
+            }
+        }
+
+        let (_, node_id, b_idx) = best?;
+        let target_block = self.node_mut(node_id).paged_blocks[target_state_idx].remove(b_idx);
+        let target_end = target_block.end_pos;
+        if let Some(paged) = pools[target_state_idx].as_paged_mut() {
+            paged.set_in_radix(target_block.physical_page, false);
+        }
+
+        let num_pools = self.num_pools;
+        let drained_target: Vec<RadixPagedBlock> = self.node_mut(node_id).paged_blocks
+            [target_state_idx]
+            .drain(b_idx..)
+            .collect();
+        if let Some(paged) = pools[target_state_idx].as_paged_mut() {
+            for b in drained_target {
+                paged.set_in_radix(b.physical_page, false);
+                if paged.refcounts[b.physical_page as usize] == 0 {
+                    paged.free_pages.push(b.physical_page);
+                }
+            }
+        }
+
+        for (s_idx, pool) in pools.iter_mut().enumerate().take(num_pools) {
+            if s_idx == target_state_idx {
+                continue;
+            }
+            let split_idx =
+                self.node(node_id).paged_blocks[s_idx].partition_point(|b| b.end_pos < target_end);
+            let drained: Vec<RadixPagedBlock> = self.node_mut(node_id).paged_blocks[s_idx]
+                .drain(split_idx..)
+                .collect();
+            if let Some(paged) = pool.as_paged_mut() {
+                for b in drained {
+                    paged.set_in_radix(b.physical_page, false);
+                    if paged.refcounts[b.physical_page as usize] == 0 {
+                        paged.free_pages.push(b.physical_page);
+                    }
+                }
+            }
+        }
+
+        for (s_idx, pool) in pools.iter_mut().enumerate().take(num_pools) {
+            let split_idx =
+                self.node(node_id).checkpoints[s_idx].partition_point(|c| c.pos < target_end);
+            let drained: Vec<RadixCkpt> = self.node_mut(node_id).checkpoints[s_idx]
+                .drain(split_idx..)
+                .collect();
+            if let Some(fixed) = pool.as_fixed_mut() {
+                for c in drained {
+                    if let Some(meta) = fixed.ckpt_meta[c.ckpt_slot as usize].take() {
+                        fixed
+                            .unpinned_ckpts
+                            .remove(&(meta.last_used_tick, c.ckpt_slot));
+                        fixed.free_ckpt_slots.push(c.ckpt_slot);
+                    }
+                }
+            }
+        }
+
+        let mut children_stack: Vec<usize> = self
+            .node_mut(node_id)
+            .children
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        while let Some(desc_id) = children_stack.pop() {
+            let desc = self.nodes[desc_id].take().expect("valid descendant");
+            if desc.children.is_empty() {
+                self.lru_leaves.remove(&(desc.last_used_tick, desc_id));
+            } else {
+                children_stack.extend(desc.children.into_values());
+            }
+            for (s_idx, blocks) in desc.paged_blocks.into_iter().enumerate() {
+                if let Some(paged) = pools[s_idx].as_paged_mut() {
+                    for b in blocks {
+                        paged.set_in_radix(b.physical_page, false);
+                        if paged.refcounts[b.physical_page as usize] == 0 {
+                            paged.free_pages.push(b.physical_page);
+                        }
+                    }
+                }
+            }
+            for (s_idx, ckpts) in desc.checkpoints.into_iter().enumerate() {
+                if let Some(fixed) = pools[s_idx].as_fixed_mut() {
+                    for c in ckpts {
+                        if let Some(meta) = fixed.ckpt_meta[c.ckpt_slot as usize].take() {
+                            fixed
+                                .unpinned_ckpts
+                                .remove(&(meta.last_used_tick, c.ckpt_slot));
+                            fixed.free_ckpt_slots.push(c.ckpt_slot);
+                        }
+                    }
+                }
+            }
+            self.free_node_ids.push(desc_id);
+        }
+
+        self.delete_empty_leaf_upward(node_id);
+        Some(target_block.physical_page)
     }
 
     fn evict_one_ckpt(&mut self, state_idx: usize, pools: &mut [PoolState]) -> Option<u32> {
@@ -756,8 +913,8 @@ impl RadixTree {
         {
             node.checkpoints[state_idx].remove(idx);
         }
-        let should_prune = node.children.is_empty() && node.is_storage_empty();
-        if should_prune {
+        let is_leaf = node.children.is_empty();
+        if is_leaf {
             self.delete_empty_leaf_upward(meta.node_id);
         }
         Some(ckpt_slot)
@@ -863,6 +1020,20 @@ impl CacheManager {
                             spec.name
                         )));
                     }
+                    if spec.kind == StateKind::SlidingWindow
+                        && spec.prefix == PrefixReusePolicy::PageAligned
+                    {
+                        return Err(CacheError::InvalidState(format!(
+                            "sliding-window paged state '{}' cannot use PageAligned prefix reuse",
+                            spec.name
+                        )));
+                    }
+                    if spec.prefix == PrefixReusePolicy::CheckpointBoundary {
+                        return Err(CacheError::InvalidState(format!(
+                            "paged state '{}' cannot use CheckpointBoundary prefix reuse",
+                            spec.name
+                        )));
+                    }
                     if primary_paged_idx.is_none() {
                         primary_paged_idx = Some(idx);
                     }
@@ -876,6 +1047,12 @@ impl CacheManager {
                     if num_slots == 0 || bytes_per_slot == 0 {
                         return Err(CacheError::InvalidState(format!(
                             "fixed-slot state '{}' requires non-zero num_slots and bytes_per_slot",
+                            spec.name
+                        )));
+                    }
+                    if spec.prefix == PrefixReusePolicy::PageAligned {
+                        return Err(CacheError::InvalidState(format!(
+                            "fixed-slot state '{}' cannot use PageAligned prefix reuse",
                             spec.name
                         )));
                     }
@@ -1128,6 +1305,10 @@ impl CacheManager {
                     req.committed_len = req.committed_len.max(target);
                     req.reserved_len = req.reserved_len.max(req.committed_len);
                 }
+            } else if !req.tokens.is_empty() && req.fixed_slots.iter().any(Option::is_some) {
+                let target = req.tokens.len() as u32;
+                req.committed_len = req.committed_len.max(target);
+                req.reserved_len = req.reserved_len.max(target);
             }
         }
 
@@ -1490,11 +1671,24 @@ impl CacheManager {
                 }
             })
             .collect();
+        let pending_for_pos: Vec<Option<u32>> = ckpt_states
+            .iter()
+            .map(|&s_idx| {
+                req.pending_ckpts.iter().find_map(|&(ps, ckpt, p)| {
+                    if ps == s_idx && p == pos {
+                        Some(ckpt)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
 
         // Atomic pre-check: every CheckpointBoundary state must either already have a checkpoint
-        // at `pos`, have a free checkpoint slot, or have an unpinned LRU checkpoint to evict.
+        // at `pos`, already have reserved one in `pending_ckpts` for `pos`, have a free checkpoint
+        // slot, or have an unpinned LRU checkpoint to evict.
         for (i, &s_idx) in ckpt_states.iter().enumerate() {
-            if existing_ckpts[i].is_some() {
+            if existing_ckpts[i].is_some() || pending_for_pos[i].is_some() {
                 continue;
             }
             let Some(fixed) = self.pools[s_idx].as_fixed() else {
@@ -1503,6 +1697,39 @@ impl CacheManager {
             if !fixed.can_obtain_ckpt_slot() {
                 return false;
             }
+        }
+
+        // Allocate/evict any required checkpoint slots BEFORE ensure_path so evicting the last
+        // checkpoint on an empty leaf cannot prune target_node_id out from under us.
+        let mut allocated_ckpts: Vec<Option<u32>> = vec![None; ckpt_states.len()];
+        for (i, &s_idx) in ckpt_states.iter().enumerate() {
+            if existing_ckpts[i].is_some() {
+                continue;
+            }
+            if let Some(pending_slot) = pending_for_pos[i] {
+                if let Some(req_mut) = self.requests.get_mut(&handle) {
+                    if let Some(idx) = req_mut
+                        .pending_ckpts
+                        .iter()
+                        .position(|&(ps, ckpt, p)| ps == s_idx && ckpt == pending_slot && p == pos)
+                    {
+                        req_mut.pending_ckpts.remove(idx);
+                    }
+                }
+                allocated_ckpts[i] = Some(pending_slot);
+                continue;
+            }
+            let Some(ckpt_slot) = self.alloc_ckpt_slot(s_idx) else {
+                for (j, slot_opt) in allocated_ckpts.into_iter().enumerate() {
+                    if let Some(slot) = slot_opt {
+                        if let Some(fixed) = self.pools[ckpt_states[j]].as_fixed_mut() {
+                            fixed.free_ckpt_slots.push(slot);
+                        }
+                    }
+                }
+                return false;
+            };
+            allocated_ckpts[i] = Some(ckpt_slot);
         }
 
         // Publish full pages up to `pos` before attaching checkpoints so PageAligned & CheckpointBoundary stay aligned.
@@ -1522,9 +1749,7 @@ impl CacheManager {
                 }
                 continue;
             }
-            let Some(ckpt_slot) = self.alloc_ckpt_slot(s_idx) else {
-                return false;
-            };
+            let ckpt_slot = allocated_ckpts[i].expect("pre-allocated above");
             self.insert_ckpt_into_node(s_idx, target_node_id, pos, ckpt_slot, tick);
         }
 
@@ -1873,9 +2098,20 @@ impl CacheManager {
                     let phys = pages[lp];
                     let blocks = &mut self.radix.node_mut(node_id).paged_blocks[s_idx];
                     let pos_idx = blocks.partition_point(|b| b.end_pos < end_pos);
-                    let already_present =
-                        pos_idx < blocks.len() && blocks[pos_idx].end_pos == end_pos;
-                    if !already_present {
+                    if pos_idx < blocks.len() && blocks[pos_idx].end_pos == end_pos {
+                        let existing = blocks[pos_idx].physical_page;
+                        let is_unpinned = self.pools[s_idx]
+                            .as_paged()
+                            .is_some_and(|p| p.refcounts[existing as usize] == 0);
+                        if is_unpinned && existing != phys {
+                            blocks[pos_idx].physical_page = phys;
+                            if let Some(paged) = self.pools[s_idx].as_paged_mut() {
+                                paged.set_in_radix(existing, false);
+                                paged.free_pages.push(existing);
+                                paged.set_in_radix(phys, true);
+                            }
+                        }
+                    } else {
                         blocks.insert(
                             pos_idx,
                             RadixPagedBlock {
@@ -2055,6 +2291,11 @@ impl CachePort for CacheManager {
                 }
                 if let Some(ckpt_slot) = restore_ckpt {
                     state_ops.push(StateOp {
+                        code: STATE_OP_BIND_SLOT,
+                        slot: item.handle.slot,
+                        arg: pack_state_op_arg(state_id, slot),
+                    });
+                    state_ops.push(StateOp {
                         code: STATE_OP_RESTORE_CKPT,
                         slot: item.handle.slot,
                         arg: pack_state_op_arg(state_id, ckpt_slot),
@@ -2176,7 +2417,7 @@ impl CachePort for CacheManager {
                 continue;
             };
             match op.code {
-                STATE_OP_RESET | STATE_OP_RESTORE_CKPT => {
+                STATE_OP_RESET | STATE_OP_BIND_SLOT => {
                     if let Some(req) = self.requests.get_mut(&item.handle) {
                         if let Some(owned_slot) = req.fixed_slots[s_idx].take() {
                             if let Some(fixed) = self.pools[s_idx].as_fixed_mut() {
@@ -2186,6 +2427,7 @@ impl CachePort for CacheManager {
                         }
                     }
                 }
+                STATE_OP_RESTORE_CKPT => {}
                 STATE_OP_SAVE_CKPT => {
                     if let Some(req) = self.requests.get_mut(&item.handle) {
                         if let Some(pos) = req
