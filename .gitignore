@@ -6,4 +6,6 @@ compile_commands.json
 *.pyc
 __pycache__/
 .DS_Store
-docs/superpowers
+.venv/
+target/
+python/finfer/*.so
