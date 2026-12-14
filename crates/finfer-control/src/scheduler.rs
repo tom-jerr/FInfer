@@ -1,0 +1,1291 @@
+//! Continuous batching scheduler with stack typestates, upfront rejection, and fixed ring slots.
+
+use core::cmp::Reverse;
+use core::fmt;
+use core::marker::PhantomData;
+
+use finfer_core::abi::{PlanFlags, PlanHeader, PlanLayout, ABI_VERSION, PLAN_RING_SLOTS};
+use finfer_core::config::{RuntimeConfig, StepMode};
+use finfer_core::ids::{Generation, ReqId, SlotHandle, SlotId};
+use finfer_core::state::RestorePlan;
+use finfer_core::ContractError;
+
+use crate::fsm::{FsmError, FsmEvent, RequestFSM, RequestState};
+
+/// Maximum requests per scheduled step (bounded by 64-bit `cancel_mask` / `eos_mask`).
+const MAX_STEP_BATCH: usize = 64;
+
+/// Incremental physical page binding emitted for GPU page-table updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageDelta {
+    pub slot: SlotId,
+    pub logical_page: u32,
+    pub physical_page: u32,
+}
+
+/// Generic state-pool operation emitted into `PlanRing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateOp {
+    pub code: u32,
+    pub slot: SlotId,
+    pub arg: u32,
+}
+
+/// Per-request capacity demand passed to [`CachePort::reserve_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepReserveItem {
+    pub handle: SlotHandle,
+    pub prev_seq_len: u32,
+    pub new_seq_len: u32,
+    pub is_new_admission: bool,
+}
+
+/// Physical cache deltas and state operations produced by [`CachePort::reserve_step`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StepCachePlan {
+    pub page_deltas: Vec<PageDelta>,
+    pub state_ops: Vec<StateOp>,
+}
+
+/// Error returned by a [`CachePort`] implementation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheError {
+    OutOfMemory { needed: u32, available: u32 },
+    InvalidState(String),
+}
+
+impl fmt::Display for CacheError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfMemory { needed, available } => {
+                write!(
+                    f,
+                    "cache out of memory: needed {needed}, available {available}"
+                )
+            }
+            Self::InvalidState(detail) => write!(f, "invalid cache state: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for CacheError {}
+
+/// Abstract cache & prefix-matching port consumed by [`Scheduler`].
+pub trait CachePort {
+    /// Probes prefix reuse opportunities without mutating request allocations.
+    fn match_prefix(&mut self, tokens: &[u32], recompute_cost_per_token: u64) -> RestorePlan;
+
+    /// Binds reusable prefix pages/checkpoints up to `resume_pos` for `handle`.
+    fn bind_prefix(
+        &mut self,
+        handle: SlotHandle,
+        tokens: &[u32],
+        resume_pos: u32,
+    ) -> Result<Vec<PageDelta>, CacheError>;
+
+    /// Atomically reserves incremental pages/slots for all entries in the candidate step.
+    fn reserve_step(
+        &mut self,
+        items: &[StepReserveItem],
+        decode_headroom_pages: u32,
+    ) -> Result<StepCachePlan, CacheError>;
+
+    /// Releases all pages and slots owned by `handle` (idempotent if already released).
+    fn release_request(&mut self, handle: SlotHandle);
+}
+
+/// Zero-copy slice payload written into one slot of a `PlanRing` target.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanPayload<'a> {
+    pub header: &'a PlanHeader,
+    pub req_slots: &'a [u32],
+    pub req_generations: &'a [u32],
+    pub q_lens: &'a [u32],
+    pub seq_lens: &'a [u32],
+    pub token_ids: &'a [u32],
+    pub page_delta_req_slots: &'a [u32],
+    pub page_delta_logical_pages: &'a [u32],
+    pub page_delta_physical_pages: &'a [u32],
+    pub state_op_codes: &'a [u32],
+    pub state_op_slots: &'a [u32],
+    pub state_op_args: &'a [u32],
+}
+
+/// Sink receiving validated step plans (e.g., pinned `PlanRing` or test recorder).
+pub trait PlanTarget {
+    fn write_slot(
+        &mut self,
+        ring_slot: usize,
+        payload: &PlanPayload<'_>,
+    ) -> Result<(), ContractError>;
+    fn write_count(&self) -> u64;
+}
+
+/// User request submitted to [`Scheduler::submit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestInput {
+    pub req_id: ReqId,
+    pub prompt_tokens: Vec<u32>,
+    pub max_new_tokens: u32,
+    pub priority: u8,
+}
+
+/// Per-request metadata captured in an [`InFlightSlot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotEntry {
+    pub handle: SlotHandle,
+    pub req_id: ReqId,
+    pub was_prefill: bool,
+    pub q_len: u32,
+    pub prev_seq_len: u32,
+    pub new_seq_len: u32,
+}
+
+/// Fixed two-state ring slot entry preventing per-step heap transaction machines.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InFlightSlot {
+    #[default]
+    Free,
+    InFlight {
+        step_id: u64,
+        entries: Vec<SlotEntry>,
+        cancel_mask: u64,
+    },
+}
+
+/// Metadata returned when a step is successfully scheduled and written to `PlanTarget`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduledStep {
+    pub ring_slot: usize,
+    pub header: PlanHeader,
+}
+
+/// Single emitted token produced by [`Scheduler::complete_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenEmission {
+    pub req_id: ReqId,
+    pub handle: SlotHandle,
+    pub token_id: u32,
+    pub finished: bool,
+}
+
+/// Completion summary returned by [`Scheduler::complete_step`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StepOutcome {
+    pub step_id: u64,
+    pub emitted: Vec<TokenEmission>,
+    pub finished: Vec<(ReqId, SlotHandle)>,
+    pub cancelled: Vec<(ReqId, SlotHandle)>,
+}
+
+/// Errors returned by [`Scheduler`] operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleError {
+    Contract(ContractError),
+    Fsm(FsmError),
+    Cache(CacheError),
+    InvalidRequest(&'static str),
+    BatchFull,
+    InvalidSlotHandle(SlotHandle),
+    RequestInFlight(SlotHandle),
+    UnknownStep(u64),
+    TokenCountMismatch { expected: usize, actual: usize },
+    LayoutCapacityExceeded(&'static str),
+}
+
+impl fmt::Display for ScheduleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Contract(e) => write!(f, "contract error: {e}"),
+            Self::Fsm(e) => write!(f, "FSM error: {e}"),
+            Self::Cache(e) => write!(f, "cache error: {e}"),
+            Self::InvalidRequest(msg) => write!(f, "invalid request: {msg}"),
+            Self::BatchFull => write!(f, "scheduler batch table is full"),
+            Self::InvalidSlotHandle(h) => {
+                write!(
+                    f,
+                    "stale or unknown slot handle (slot={}, gen={})",
+                    h.slot.0, h.gen.0
+                )
+            }
+            Self::RequestInFlight(h) => {
+                write!(
+                    f,
+                    "request (slot={}, gen={}) is currently in-flight",
+                    h.slot.0, h.gen.0
+                )
+            }
+            Self::UnknownStep(step_id) => {
+                write!(f, "unknown or already completed step_id={step_id}")
+            }
+            Self::TokenCountMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "sampled token count mismatch: expected {expected}, got {actual}"
+                )
+            }
+            Self::LayoutCapacityExceeded(field) => {
+                write!(f, "step output exceeded PlanLayout capacity for '{field}'")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ScheduleError {}
+
+impl From<ContractError> for ScheduleError {
+    fn from(err: ContractError) -> Self {
+        Self::Contract(err)
+    }
+}
+
+impl From<FsmError> for ScheduleError {
+    fn from(err: FsmError) -> Self {
+        Self::Fsm(err)
+    }
+}
+
+impl From<CacheError> for ScheduleError {
+    fn from(err: CacheError) -> Self {
+        Self::Cache(err)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveRequest {
+    req_id: ReqId,
+    priority: u8,
+    submit_seq: u64,
+    fsm: RequestFSM,
+    prompt_tokens: Vec<u32>,
+    generated_tokens: Vec<u32>,
+    max_new_tokens: u32,
+    prefill_pos: u32,
+    prefill_target_len: u32,
+    committed_len: u32,
+}
+
+impl ActiveRequest {
+    fn token_at(&self, index: usize) -> u32 {
+        let prompt_len = self.prompt_tokens.len();
+        if index < prompt_len {
+            self.prompt_tokens[index]
+        } else {
+            self.generated_tokens[index - prompt_len]
+        }
+    }
+
+    fn copy_all_tokens_into(&self, out: &mut Vec<u32>) {
+        out.clear();
+        out.reserve(self.prompt_tokens.len() + self.generated_tokens.len());
+        out.extend_from_slice(&self.prompt_tokens);
+        out.extend_from_slice(&self.generated_tokens);
+    }
+
+    fn last_token(&self) -> u32 {
+        self.generated_tokens
+            .last()
+            .copied()
+            .or_else(|| self.prompt_tokens.last().copied())
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SlotRecord {
+    gen: Generation,
+    request: Option<ActiveRequest>,
+}
+
+impl SlotRecord {
+    fn new() -> Self {
+        Self {
+            gen: Generation(1),
+            request: None,
+        }
+    }
+
+    fn matches(&self, handle: SlotHandle) -> bool {
+        self.request.is_some() && self.gen == handle.gen
+    }
+}
+
+// Stack-only zero-sized typestate markers enforcing upfront validation before PlanTarget writes.
+struct DraftPlan;
+struct CheckedPlan;
+struct ReservedPlan;
+
+struct StepPlan<State> {
+    ring_slot: usize,
+    step_id: u64,
+    epoch: u64,
+    mode: StepMode,
+    entries: Vec<SlotEntry>,
+    req_slots: Vec<u32>,
+    req_generations: Vec<u32>,
+    q_lens: Vec<u32>,
+    seq_lens: Vec<u32>,
+    token_ids: Vec<u32>,
+    reserve_items: Vec<StepReserveItem>,
+    newly_bound: Vec<(SlotHandle, Vec<u32>, u32)>,
+    page_deltas: Vec<PageDelta>,
+    state_ops: Vec<StateOp>,
+    _state: PhantomData<State>,
+}
+
+impl StepPlan<DraftPlan> {
+    fn new(ring_slot: usize, step_id: u64, epoch: u64, mode: StepMode) -> Self {
+        Self {
+            ring_slot,
+            step_id,
+            epoch,
+            mode,
+            entries: Vec::new(),
+            req_slots: Vec::new(),
+            req_generations: Vec::new(),
+            q_lens: Vec::new(),
+            seq_lens: Vec::new(),
+            token_ids: Vec::new(),
+            reserve_items: Vec::new(),
+            newly_bound: Vec::new(),
+            page_deltas: Vec::new(),
+            state_ops: Vec::new(),
+            _state: PhantomData,
+        }
+    }
+
+    fn push_entry(
+        &mut self,
+        entry: SlotEntry,
+        tokens: &[u32],
+        is_new_admission: bool,
+        bind_prefix_tokens: Option<(Vec<u32>, u32)>,
+    ) {
+        self.req_slots.push(entry.handle.slot.0);
+        self.req_generations.push(entry.handle.gen.0);
+        self.q_lens.push(entry.q_len);
+        self.seq_lens.push(entry.new_seq_len);
+        self.token_ids.extend_from_slice(tokens);
+        self.reserve_items.push(StepReserveItem {
+            handle: entry.handle,
+            prev_seq_len: entry.prev_seq_len,
+            new_seq_len: entry.new_seq_len,
+            is_new_admission,
+        });
+        if let Some((all_tokens, resume_pos)) = bind_prefix_tokens {
+            self.newly_bound
+                .push((entry.handle, all_tokens, resume_pos));
+        }
+        self.entries.push(entry);
+    }
+
+    fn check(
+        self,
+        config: &RuntimeConfig,
+        slots: &[SlotRecord],
+        in_flight: &[InFlightSlot; PLAN_RING_SLOTS],
+    ) -> Result<StepPlan<CheckedPlan>, ScheduleError> {
+        if !config.sync_rule.schedules.is_empty() {
+            config.sync_rule.validate()?;
+        }
+
+        if self.entries.is_empty() {
+            return Err(ScheduleError::InvalidRequest("empty candidate step"));
+        }
+        if self.entries.len() > (config.layout.max_batch as usize).min(MAX_STEP_BATCH) {
+            return Err(ScheduleError::LayoutCapacityExceeded("max_batch"));
+        }
+        if self.token_ids.len() > config.layout.max_tokens as usize {
+            return Err(ScheduleError::LayoutCapacityExceeded("token_ids"));
+        }
+        if self.mode == StepMode::Prefill
+            && self.token_ids.len() > config.max_prefill_tokens as usize
+        {
+            return Err(ScheduleError::LayoutCapacityExceeded("max_prefill_tokens"));
+        }
+
+        for entry in &self.entries {
+            let slot_rec = slots
+                .get(entry.handle.slot.0 as usize)
+                .ok_or(ScheduleError::InvalidSlotHandle(entry.handle))?;
+            if !slot_rec.matches(entry.handle) {
+                return Err(ScheduleError::InvalidSlotHandle(entry.handle));
+            }
+            let req = slot_rec
+                .request
+                .as_ref()
+                .ok_or(ScheduleError::InvalidSlotHandle(entry.handle))?;
+
+            let in_flight_dup = in_flight.iter().any(|slot| match slot {
+                InFlightSlot::Free => false,
+                InFlightSlot::InFlight { entries, .. } => {
+                    entries.iter().any(|e| e.handle == entry.handle)
+                }
+            });
+            if in_flight_dup {
+                return Err(ScheduleError::RequestInFlight(entry.handle));
+            }
+
+            let state_ok = match self.mode {
+                StepMode::Prefill => {
+                    matches!(
+                        req.fsm.state(),
+                        RequestState::Queued | RequestState::Prefilling
+                    )
+                }
+                StepMode::Decode => req.fsm.state() == RequestState::Decoding,
+                StepMode::Idle => false,
+            };
+            if !state_ok {
+                return Err(ScheduleError::Fsm(FsmError::InvalidTransition {
+                    from: req.fsm.state(),
+                    event: match self.mode {
+                        StepMode::Prefill => FsmEvent::StartPrefill,
+                        StepMode::Decode => FsmEvent::StartDecode,
+                        StepMode::Idle => FsmEvent::Reject,
+                    },
+                }));
+            }
+        }
+
+        Ok(StepPlan {
+            ring_slot: self.ring_slot,
+            step_id: self.step_id,
+            epoch: self.epoch,
+            mode: self.mode,
+            entries: self.entries,
+            req_slots: self.req_slots,
+            req_generations: self.req_generations,
+            q_lens: self.q_lens,
+            seq_lens: self.seq_lens,
+            token_ids: self.token_ids,
+            reserve_items: self.reserve_items,
+            newly_bound: self.newly_bound,
+            page_deltas: self.page_deltas,
+            state_ops: self.state_ops,
+            _state: PhantomData,
+        })
+    }
+}
+
+impl StepPlan<CheckedPlan> {
+    fn reserve<C: CachePort>(
+        mut self,
+        cache: &mut C,
+        config: &RuntimeConfig,
+    ) -> Result<StepPlan<ReservedPlan>, ScheduleError> {
+        let mut bound_handles: Vec<SlotHandle> = Vec::with_capacity(self.newly_bound.len());
+
+        for (handle, tokens, resume_pos) in &self.newly_bound {
+            match cache.bind_prefix(*handle, tokens, *resume_pos) {
+                Ok(deltas) => {
+                    bound_handles.push(*handle);
+                    self.page_deltas.extend(deltas);
+                }
+                Err(err) => {
+                    for h in bound_handles {
+                        cache.release_request(h);
+                    }
+                    return Err(ScheduleError::Cache(err));
+                }
+            }
+        }
+
+        if self.page_deltas.len() > config.layout.max_page_updates as usize {
+            for h in bound_handles {
+                cache.release_request(h);
+            }
+            return Err(ScheduleError::LayoutCapacityExceeded("page_deltas"));
+        }
+
+        let step_plan = match cache.reserve_step(&self.reserve_items, config.decode_headroom_pages)
+        {
+            Ok(plan) => plan,
+            Err(err) => {
+                for h in bound_handles {
+                    cache.release_request(h);
+                }
+                return Err(ScheduleError::Cache(err));
+            }
+        };
+
+        self.page_deltas.extend(step_plan.page_deltas);
+        self.state_ops.extend(step_plan.state_ops);
+
+        if self.page_deltas.len() > config.layout.max_page_updates as usize {
+            for h in bound_handles {
+                cache.release_request(h);
+            }
+            return Err(ScheduleError::LayoutCapacityExceeded("page_deltas"));
+        }
+        if self.state_ops.len() > config.layout.max_state_ops as usize {
+            for h in bound_handles {
+                cache.release_request(h);
+            }
+            return Err(ScheduleError::LayoutCapacityExceeded("state_ops"));
+        }
+
+        Ok(StepPlan {
+            ring_slot: self.ring_slot,
+            step_id: self.step_id,
+            epoch: self.epoch,
+            mode: self.mode,
+            entries: self.entries,
+            req_slots: self.req_slots,
+            req_generations: self.req_generations,
+            q_lens: self.q_lens,
+            seq_lens: self.seq_lens,
+            token_ids: self.token_ids,
+            reserve_items: self.reserve_items,
+            newly_bound: self.newly_bound,
+            page_deltas: self.page_deltas,
+            state_ops: self.state_ops,
+            _state: PhantomData,
+        })
+    }
+}
+
+impl StepPlan<ReservedPlan> {
+    fn emit(
+        self,
+        target: &mut dyn PlanTarget,
+        layout: &PlanLayout,
+        runtime_generation: u64,
+    ) -> Result<(ScheduledStep, Vec<SlotEntry>, Vec<SlotHandle>), ScheduleError> {
+        let flags = match self.mode {
+            StepMode::Prefill => PlanFlags::HAS_PREFILL,
+            StepMode::Decode => PlanFlags::HAS_DECODE,
+            StepMode::Idle => PlanFlags::IS_DUMMY,
+        };
+        let header = PlanHeader {
+            step_id: self.step_id,
+            collective_epoch: self.epoch,
+            runtime_generation,
+            step_mode: self.mode as u32,
+            layout_id: layout.layout_id,
+            num_requests: self.entries.len() as u32,
+            num_tokens: self.token_ids.len() as u32,
+            num_page_updates: self.page_deltas.len() as u32,
+            num_state_ops: self.state_ops.len() as u32,
+            flags: flags.bits(),
+            abi_version: ABI_VERSION,
+            _reserved: [0; 2],
+        };
+
+        let mut pd_slots = Vec::with_capacity(self.page_deltas.len());
+        let mut pd_logical = Vec::with_capacity(self.page_deltas.len());
+        let mut pd_physical = Vec::with_capacity(self.page_deltas.len());
+        for d in &self.page_deltas {
+            pd_slots.push(d.slot.0);
+            pd_logical.push(d.logical_page);
+            pd_physical.push(d.physical_page);
+        }
+
+        let mut so_codes = Vec::with_capacity(self.state_ops.len());
+        let mut so_slots = Vec::with_capacity(self.state_ops.len());
+        let mut so_args = Vec::with_capacity(self.state_ops.len());
+        for op in &self.state_ops {
+            so_codes.push(op.code);
+            so_slots.push(op.slot.0);
+            so_args.push(op.arg);
+        }
+
+        let payload = PlanPayload {
+            header: &header,
+            req_slots: &self.req_slots,
+            req_generations: &self.req_generations,
+            q_lens: &self.q_lens,
+            seq_lens: &self.seq_lens,
+            token_ids: &self.token_ids,
+            page_delta_req_slots: &pd_slots,
+            page_delta_logical_pages: &pd_logical,
+            page_delta_physical_pages: &pd_physical,
+            state_op_codes: &so_codes,
+            state_op_slots: &so_slots,
+            state_op_args: &so_args,
+        };
+
+        target.write_slot(self.ring_slot, &payload)?;
+        let newly_admitted = self
+            .newly_bound
+            .into_iter()
+            .map(|(handle, _, _)| handle)
+            .collect();
+        Ok((
+            ScheduledStep {
+                ring_slot: self.ring_slot,
+                header,
+            },
+            self.entries,
+            newly_admitted,
+        ))
+    }
+}
+
+/// Model- and backend-agnostic continuous batching scheduler.
+pub struct Scheduler<C: CachePort> {
+    config: RuntimeConfig,
+    cache: C,
+    slots: Vec<SlotRecord>,
+    in_flight: [InFlightSlot; PLAN_RING_SLOTS],
+    next_ring_slot: usize,
+    next_step_id: u64,
+    next_submit_seq: u64,
+    last_step_mode: Option<StepMode>,
+}
+
+impl<C: CachePort> Scheduler<C> {
+    /// Creates a scheduler after validating `config`.
+    ///
+    /// # Panics
+    /// Panics if `config.validate()` fails.
+    #[must_use]
+    pub fn new(config: RuntimeConfig, cache: C) -> Self {
+        Self::try_new(config, cache).expect("invalid RuntimeConfig for Scheduler")
+    }
+
+    /// Validated constructor returning [`ScheduleError`] instead of panicking.
+    pub fn try_new(config: RuntimeConfig, cache: C) -> Result<Self, ScheduleError> {
+        config.validate()?;
+        let max_batch = config.layout.max_batch as usize;
+        let slots = (0..max_batch).map(|_| SlotRecord::new()).collect();
+        Ok(Self {
+            config,
+            cache,
+            slots,
+            in_flight: std::array::from_fn(|_| InFlightSlot::Free),
+            next_ring_slot: 0,
+            next_step_id: 1,
+            next_submit_seq: 0,
+            last_step_mode: None,
+        })
+    }
+
+    /// Returns a shared reference to the underlying cache port.
+    #[must_use]
+    pub const fn cache(&self) -> &C {
+        &self.cache
+    }
+
+    /// Returns a mutable reference to the underlying cache port.
+    pub fn cache_mut(&mut self) -> &mut C {
+        &mut self.cache
+    }
+
+    /// Returns the frozen startup configuration.
+    #[must_use]
+    pub const fn config(&self) -> &RuntimeConfig {
+        &self.config
+    }
+
+    /// Returns the fixed-size `[InFlightSlot; PLAN_RING_SLOTS]` ring table.
+    #[must_use]
+    pub const fn in_flight_slots(&self) -> &[InFlightSlot; PLAN_RING_SLOTS] {
+        &self.in_flight
+    }
+
+    /// Returns the lifecycle state of a live `SlotHandle`, or `None` if stale/freed.
+    #[must_use]
+    pub fn request_state(&self, handle: SlotHandle) -> Option<RequestState> {
+        let slot = self.slots.get(handle.slot.0 as usize)?;
+        if !slot.matches(handle) {
+            return None;
+        }
+        slot.request.as_ref().map(|r| r.fsm.state())
+    }
+
+    /// Returns tokens generated so far for a live `SlotHandle`.
+    #[must_use]
+    pub fn generated_tokens(&self, handle: SlotHandle) -> Option<&[u32]> {
+        let slot = self.slots.get(handle.slot.0 as usize)?;
+        if !slot.matches(handle) {
+            return None;
+        }
+        slot.request.as_ref().map(|r| r.generated_tokens.as_slice())
+    }
+
+    /// Submits a new request into a free batch slot, returning its ABA-protected [`SlotHandle`].
+    pub fn submit(&mut self, req: RequestInput) -> Result<SlotHandle, ScheduleError> {
+        if req.prompt_tokens.is_empty() {
+            return Err(ScheduleError::InvalidRequest(
+                "prompt_tokens must not be empty",
+            ));
+        }
+        let Some((slot_idx, slot_rec)) = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| s.request.is_none())
+        else {
+            return Err(ScheduleError::BatchFull);
+        };
+
+        let handle = SlotHandle::new(SlotId(slot_idx as u32), slot_rec.gen);
+        let prefill_target_len = req.prompt_tokens.len() as u32;
+        let submit_seq = self.next_submit_seq;
+        self.next_submit_seq = self.next_submit_seq.wrapping_add(1);
+
+        slot_rec.request = Some(ActiveRequest {
+            req_id: req.req_id,
+            priority: req.priority,
+            submit_seq,
+            fsm: RequestFSM::new(),
+            prompt_tokens: req.prompt_tokens,
+            generated_tokens: Vec::new(),
+            max_new_tokens: req.max_new_tokens,
+            prefill_pos: 0,
+            prefill_target_len,
+            committed_len: 0,
+        });
+        Ok(handle)
+    }
+
+    /// Cancels a live request, marking `cancel_mask` if in-flight and bumping slot generation.
+    pub fn cancel(&mut self, handle: SlotHandle) -> Result<(), ScheduleError> {
+        let idx = handle.slot.0 as usize;
+        let slot_rec = self
+            .slots
+            .get_mut(idx)
+            .ok_or(ScheduleError::InvalidSlotHandle(handle))?;
+        if !slot_rec.matches(handle) {
+            return Err(ScheduleError::InvalidSlotHandle(handle));
+        }
+
+        let mut req = slot_rec
+            .request
+            .take()
+            .ok_or(ScheduleError::InvalidSlotHandle(handle))?;
+        req.fsm.transition(FsmEvent::Cancel)?;
+        slot_rec.gen = slot_rec.gen.next();
+
+        let mut marked_in_flight = false;
+        for ring_slot in &mut self.in_flight {
+            if let InFlightSlot::InFlight {
+                entries,
+                cancel_mask,
+                ..
+            } = ring_slot
+            {
+                for (entry_idx, entry) in entries.iter().enumerate() {
+                    if entry.handle == handle {
+                        *cancel_mask |= 1u64 << entry_idx;
+                        marked_in_flight = true;
+                    }
+                }
+            }
+        }
+
+        if !marked_in_flight {
+            self.cache.release_request(handle);
+        }
+        Ok(())
+    }
+
+    /// Preempts an active non-in-flight request (`Prefilling | Decoding -> Preempted -> Queued`),
+    /// freeing its cache pages/slots while preserving prompt and generated tokens for recompute.
+    pub fn preempt(&mut self, handle: SlotHandle) -> Result<(), ScheduleError> {
+        if self.is_handle_in_flight(handle) {
+            return Err(ScheduleError::RequestInFlight(handle));
+        }
+        let slot_rec = self
+            .slots
+            .get_mut(handle.slot.0 as usize)
+            .ok_or(ScheduleError::InvalidSlotHandle(handle))?;
+        if !slot_rec.matches(handle) {
+            return Err(ScheduleError::InvalidSlotHandle(handle));
+        }
+        let req = slot_rec
+            .request
+            .as_mut()
+            .ok_or(ScheduleError::InvalidSlotHandle(handle))?;
+
+        req.fsm.transition(FsmEvent::Preempt)?;
+        self.cache.release_request(handle);
+        req.prefill_pos = 0;
+        req.committed_len = 0;
+        req.prefill_target_len = (req.prompt_tokens.len() + req.generated_tokens.len()) as u32;
+        req.fsm.transition(FsmEvent::Requeue)?;
+        Ok(())
+    }
+
+    /// Runs upfront FSM/Sync/Cache checks and emits at most one `Prefill` or `Decode` step.
+    pub fn schedule_step(
+        &mut self,
+        epoch: u64,
+        ring_writer: &mut dyn PlanTarget,
+    ) -> Result<Option<ScheduledStep>, ScheduleError> {
+        let in_flight_count = self
+            .in_flight
+            .iter()
+            .filter(|s| matches!(s, InFlightSlot::InFlight { .. }))
+            .count();
+        if in_flight_count >= self.config.max_in_flight {
+            return Ok(None);
+        }
+
+        let Some(ring_slot) = self.next_free_ring_slot() else {
+            return Ok(None);
+        };
+
+        let (prefilling, queued, decoding) = self.collect_candidates();
+        if prefilling.is_empty() && queued.is_empty() && decoding.is_empty() {
+            return Ok(None);
+        }
+
+        let prefer_decode = !decoding.is_empty() && self.last_step_mode == Some(StepMode::Prefill);
+
+        if prefer_decode {
+            if let Some(step) =
+                self.try_schedule_decode(ring_slot, epoch, &decoding, ring_writer)?
+            {
+                return Ok(Some(step));
+            }
+            if let Some(step) =
+                self.try_schedule_prefill(ring_slot, epoch, &prefilling, &queued, ring_writer)?
+            {
+                return Ok(Some(step));
+            }
+            return Ok(None);
+        }
+
+        if !prefilling.is_empty() || !queued.is_empty() {
+            if let Some(step) =
+                self.try_schedule_prefill(ring_slot, epoch, &prefilling, &queued, ring_writer)?
+            {
+                return Ok(Some(step));
+            }
+        }
+
+        if !decoding.is_empty() {
+            return self.try_schedule_decode(ring_slot, epoch, &decoding, ring_writer);
+        }
+
+        Ok(None)
+    }
+
+    /// Completes an in-flight step, dropping cancelled outputs (even on simultaneous EOS)
+    /// and advancing FSMs + committed lengths for active requests.
+    pub fn complete_step(
+        &mut self,
+        step_id: u64,
+        sampled_tokens: &[u32],
+        eos_mask: u64,
+    ) -> Result<StepOutcome, ScheduleError> {
+        let Some(ring_idx) = self.in_flight.iter().position(|slot| match slot {
+            InFlightSlot::Free => false,
+            InFlightSlot::InFlight { step_id: id, .. } => *id == step_id,
+        }) else {
+            return Err(ScheduleError::UnknownStep(step_id));
+        };
+
+        let taken = std::mem::replace(&mut self.in_flight[ring_idx], InFlightSlot::Free);
+        let InFlightSlot::InFlight {
+            entries,
+            cancel_mask,
+            ..
+        } = taken
+        else {
+            unreachable!("matched InFlight variant above");
+        };
+
+        if sampled_tokens.len() != entries.len() {
+            let expected = entries.len();
+            self.in_flight[ring_idx] = InFlightSlot::InFlight {
+                step_id,
+                entries,
+                cancel_mask,
+            };
+            return Err(ScheduleError::TokenCountMismatch {
+                expected,
+                actual: sampled_tokens.len(),
+            });
+        }
+
+        let mut outcome = StepOutcome {
+            step_id,
+            emitted: Vec::new(),
+            finished: Vec::new(),
+            cancelled: Vec::new(),
+        };
+
+        for (idx, entry) in entries.iter().enumerate() {
+            let bit = 1u64 << idx;
+            let is_cancelled = (cancel_mask & bit) != 0;
+            let is_eos = (eos_mask & bit) != 0;
+
+            if is_cancelled {
+                self.cache.release_request(entry.handle);
+                outcome.cancelled.push((entry.req_id, entry.handle));
+                continue;
+            }
+
+            let slot_idx = entry.handle.slot.0 as usize;
+            let Some(slot_rec) = self.slots.get_mut(slot_idx) else {
+                self.cache.release_request(entry.handle);
+                continue;
+            };
+            if !slot_rec.matches(entry.handle) {
+                self.cache.release_request(entry.handle);
+                continue;
+            }
+
+            let finished_now = {
+                let req = slot_rec
+                    .request
+                    .as_mut()
+                    .expect("slot_rec.matches checked is_some");
+
+                if entry.was_prefill {
+                    req.prefill_pos = entry.new_seq_len;
+                    req.committed_len = entry.new_seq_len;
+                    if req.prefill_pos < req.prefill_target_len {
+                        false
+                    } else if req.generated_tokens.len() as u32 >= req.max_new_tokens {
+                        req.fsm.transition(FsmEvent::Finish)?;
+                        true
+                    } else {
+                        let tok = sampled_tokens[idx];
+                        req.generated_tokens.push(tok);
+                        let done =
+                            is_eos || (req.generated_tokens.len() as u32 >= req.max_new_tokens);
+                        if done {
+                            req.fsm.transition(FsmEvent::Finish)?;
+                        } else {
+                            req.fsm.transition(FsmEvent::StartDecode)?;
+                        }
+                        outcome.emitted.push(TokenEmission {
+                            req_id: req.req_id,
+                            handle: entry.handle,
+                            token_id: tok,
+                            finished: done,
+                        });
+                        done
+                    }
+                } else {
+                    let tok = sampled_tokens[idx];
+                    req.generated_tokens.push(tok);
+                    req.committed_len = entry.new_seq_len;
+                    let done = is_eos || (req.generated_tokens.len() as u32 >= req.max_new_tokens);
+                    if done {
+                        req.fsm.transition(FsmEvent::Finish)?;
+                    }
+                    outcome.emitted.push(TokenEmission {
+                        req_id: req.req_id,
+                        handle: entry.handle,
+                        token_id: tok,
+                        finished: done,
+                    });
+                    done
+                }
+            };
+
+            if finished_now {
+                let req = slot_rec.request.take().expect("finished request present");
+                slot_rec.gen = slot_rec.gen.next();
+                self.cache.release_request(entry.handle);
+                outcome.finished.push((req.req_id, entry.handle));
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    fn next_free_ring_slot(&self) -> Option<usize> {
+        (0..PLAN_RING_SLOTS)
+            .map(|offset| (self.next_ring_slot + offset) % PLAN_RING_SLOTS)
+            .find(|&idx| matches!(self.in_flight[idx], InFlightSlot::Free))
+    }
+
+    fn is_handle_in_flight(&self, handle: SlotHandle) -> bool {
+        self.in_flight.iter().any(|slot| match slot {
+            InFlightSlot::Free => false,
+            InFlightSlot::InFlight { entries, .. } => entries.iter().any(|e| e.handle == handle),
+        })
+    }
+
+    fn collect_candidates(&self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let mut prefilling = Vec::new();
+        let mut queued = Vec::new();
+        let mut decoding = Vec::new();
+
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let Some(req) = slot.request.as_ref() else {
+                continue;
+            };
+            let handle = SlotHandle::new(SlotId(idx as u32), slot.gen);
+            if self.is_handle_in_flight(handle) {
+                continue;
+            }
+            match req.fsm.state() {
+                RequestState::Prefilling => prefilling.push((idx, req.priority, req.submit_seq)),
+                RequestState::Queued => queued.push((idx, req.priority, req.submit_seq)),
+                RequestState::Decoding => decoding.push((idx, req.priority, req.submit_seq)),
+                _ => {}
+            }
+        }
+
+        prefilling.sort_by_key(|&(idx, prio, seq)| (Reverse(prio), seq, idx));
+        queued.sort_by_key(|&(idx, prio, seq)| (Reverse(prio), seq, idx));
+        decoding.sort_by_key(|&(idx, prio, seq)| (Reverse(prio), seq, idx));
+
+        (
+            prefilling.into_iter().map(|(i, _, _)| i).collect(),
+            queued.into_iter().map(|(i, _, _)| i).collect(),
+            decoding.into_iter().map(|(i, _, _)| i).collect(),
+        )
+    }
+
+    fn try_schedule_prefill(
+        &mut self,
+        ring_slot: usize,
+        epoch: u64,
+        prefilling: &[usize],
+        queued: &[usize],
+        ring_writer: &mut dyn PlanTarget,
+    ) -> Result<Option<ScheduledStep>, ScheduleError> {
+        let max_reqs = (self.config.layout.max_batch as usize).min(MAX_STEP_BATCH);
+        let token_cap = self
+            .config
+            .max_prefill_tokens
+            .min(self.config.layout.max_tokens);
+
+        let mut candidates: Vec<(usize, bool, u32)> = Vec::new();
+        let mut all_tokens_buf = Vec::new();
+        let mut projected_tokens: u32 = 0;
+
+        for &idx in prefilling {
+            if candidates.len() >= max_reqs || projected_tokens >= token_cap {
+                break;
+            }
+            let req = self.slots[idx]
+                .request
+                .as_ref()
+                .expect("prefilling present");
+            let rem = req.prefill_target_len.saturating_sub(req.prefill_pos);
+            if rem == 0 {
+                continue;
+            }
+            projected_tokens = projected_tokens.saturating_add(rem);
+            candidates.push((idx, false, 0));
+        }
+        for &idx in queued {
+            if candidates.len() >= max_reqs || projected_tokens >= token_cap {
+                break;
+            }
+            let req = self.slots[idx].request.as_ref().expect("queued present");
+            req.copy_all_tokens_into(&mut all_tokens_buf);
+            let restore = self
+                .cache
+                .match_prefix(&all_tokens_buf, self.config.recompute_cost_per_token);
+            let max_resume = req.prefill_target_len.saturating_sub(1);
+            let resume_pos = restore.resume_position.min(max_resume);
+            let rem = req.prefill_target_len.saturating_sub(resume_pos);
+            projected_tokens = projected_tokens.saturating_add(rem);
+            candidates.push((idx, true, resume_pos));
+        }
+
+        while !candidates.is_empty() {
+            let mut draft =
+                StepPlan::<DraftPlan>::new(ring_slot, self.next_step_id, epoch, StepMode::Prefill);
+            let mut remaining_tokens = token_cap;
+
+            for &(idx, is_new, resume_pos) in &candidates {
+                if remaining_tokens == 0 {
+                    break;
+                }
+                let slot_rec = &self.slots[idx];
+                let req = slot_rec.request.as_ref().expect("candidate present");
+                let handle = SlotHandle::new(SlotId(idx as u32), slot_rec.gen);
+                let prev_seq_len = if is_new { resume_pos } else { req.prefill_pos };
+                let remaining_prompt = req.prefill_target_len.saturating_sub(prev_seq_len);
+                let q_len = remaining_prompt.min(remaining_tokens);
+                if q_len == 0 {
+                    continue;
+                }
+                let new_seq_len = prev_seq_len + q_len;
+                let mut chunk_tokens = Vec::with_capacity(q_len as usize);
+                for pos in prev_seq_len..new_seq_len {
+                    chunk_tokens.push(req.token_at(pos as usize));
+                }
+                let bind_arg = if is_new {
+                    req.copy_all_tokens_into(&mut all_tokens_buf);
+                    Some((all_tokens_buf.clone(), resume_pos))
+                } else {
+                    None
+                };
+
+                draft.push_entry(
+                    SlotEntry {
+                        handle,
+                        req_id: req.req_id,
+                        was_prefill: true,
+                        q_len,
+                        prev_seq_len,
+                        new_seq_len,
+                    },
+                    &chunk_tokens,
+                    is_new,
+                    bind_arg,
+                );
+                remaining_tokens -= q_len;
+            }
+
+            if draft.entries.is_empty() {
+                return Ok(None);
+            }
+
+            let checked = draft.check(&self.config, &self.slots, &self.in_flight)?;
+            match checked.reserve(&mut self.cache, &self.config) {
+                Ok(reserved) => {
+                    let (scheduled, entries, newly_admitted) = reserved.emit(
+                        ring_writer,
+                        &self.config.layout,
+                        self.config.runtime_generation,
+                    )?;
+                    for handle in newly_admitted {
+                        let req = self.slots[handle.slot.0 as usize]
+                            .request
+                            .as_mut()
+                            .expect("admitted request exists");
+                        req.fsm.transition(FsmEvent::Admit)?;
+                        req.fsm.transition(FsmEvent::StartPrefill)?;
+                    }
+                    self.commit_in_flight(
+                        ring_slot,
+                        scheduled.header.step_id,
+                        entries,
+                        StepMode::Prefill,
+                    );
+                    return Ok(Some(scheduled));
+                }
+                Err(ScheduleError::Cache(CacheError::OutOfMemory { .. })) => {
+                    // Upfront rejection of the packed tail: shrink candidate set if a newly queued
+                    // request caused OOM, preserving already-prefilling requests or trying fewer.
+                    if candidates.last().is_some_and(|&(_, is_new, _)| is_new) {
+                        candidates.pop();
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn try_schedule_decode(
+        &mut self,
+        ring_slot: usize,
+        epoch: u64,
+        decoding: &[usize],
+        ring_writer: &mut dyn PlanTarget,
+    ) -> Result<Option<ScheduledStep>, ScheduleError> {
+        let max_reqs = (self.config.layout.max_batch as usize)
+            .min(MAX_STEP_BATCH)
+            .min(self.config.layout.max_tokens as usize);
+        if max_reqs == 0 {
+            return Ok(None);
+        }
+
+        let mut active: Vec<usize> = decoding.iter().copied().take(max_reqs).collect();
+
+        while !active.is_empty() {
+            let mut draft =
+                StepPlan::<DraftPlan>::new(ring_slot, self.next_step_id, epoch, StepMode::Decode);
+            for &idx in &active {
+                let slot_rec = &self.slots[idx];
+                let req = slot_rec.request.as_ref().expect("decoding present");
+                let handle = SlotHandle::new(SlotId(idx as u32), slot_rec.gen);
+                let prev_seq_len = req.committed_len;
+                let new_seq_len = prev_seq_len + 1;
+                let last_tok = req.last_token();
+                draft.push_entry(
+                    SlotEntry {
+                        handle,
+                        req_id: req.req_id,
+                        was_prefill: false,
+                        q_len: 1,
+                        prev_seq_len,
+                        new_seq_len,
+                    },
+                    &[last_tok],
+                    false,
+                    None,
+                );
+            }
+
+            let checked = draft.check(&self.config, &self.slots, &self.in_flight)?;
+            match checked.reserve(&mut self.cache, &self.config) {
+                Ok(reserved) => {
+                    let (scheduled, entries, _) = reserved.emit(
+                        ring_writer,
+                        &self.config.layout,
+                        self.config.runtime_generation,
+                    )?;
+                    self.commit_in_flight(
+                        ring_slot,
+                        scheduled.header.step_id,
+                        entries,
+                        StepMode::Decode,
+                    );
+                    return Ok(Some(scheduled));
+                }
+                Err(ScheduleError::Cache(CacheError::OutOfMemory { .. })) => {
+                    // If another paused Prefilling request holds pages, preempt it first;
+                    // otherwise if >1 Decoding requests are contending, preempt the lowest-priority victim.
+                    if let Some(prefill_victim) = self.find_preemptable_prefill_victim() {
+                        self.preempt(prefill_victim)?;
+                        continue;
+                    }
+                    if active.len() > 1 {
+                        let victim_idx = active.pop().expect("len > 1");
+                        let victim_handle =
+                            SlotHandle::new(SlotId(victim_idx as u32), self.slots[victim_idx].gen);
+                        self.preempt(victim_handle)?;
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn find_preemptable_prefill_victim(&self) -> Option<SlotHandle> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let req = slot.request.as_ref()?;
+                let handle = SlotHandle::new(SlotId(idx as u32), slot.gen);
+                if req.fsm.state() == RequestState::Prefilling && !self.is_handle_in_flight(handle)
+                {
+                    Some((req.priority, Reverse(req.submit_seq), handle))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|&(prio, rev_seq, _)| (prio, rev_seq))
+            .map(|(_, _, handle)| handle)
+    }
+
+    fn commit_in_flight(
+        &mut self,
+        ring_slot: usize,
+        step_id: u64,
+        entries: Vec<SlotEntry>,
+        mode: StepMode,
+    ) {
+        self.in_flight[ring_slot] = InFlightSlot::InFlight {
+            step_id,
+            entries,
+            cancel_mask: 0,
+        };
+        self.next_step_id = self.next_step_id.wrapping_add(1);
+        self.next_ring_slot = (ring_slot + 1) % PLAN_RING_SLOTS;
+        self.last_step_mode = Some(mode);
+    }
+}

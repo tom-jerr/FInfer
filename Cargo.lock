@@ -29,6 +29,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "finfer-control"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "finfer-core",
+]
+
+[[package]]
 name = "finfer-core"
 version = "0.1.0"
 dependencies = [

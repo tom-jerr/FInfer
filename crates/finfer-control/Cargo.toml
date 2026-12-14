@@ -1,0 +1,8 @@
+[package]
+name = "finfer-control"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+finfer-core = { path = "../finfer-core" }
+bytemuck = { workspace = true }

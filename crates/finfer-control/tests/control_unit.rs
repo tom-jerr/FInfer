@@ -1,0 +1,885 @@
+use std::collections::HashMap;
+
+use finfer_control::coordinator::{EpochDecision, GroupCoordinator, RankAction, StepIntent};
+use finfer_control::fsm::{FsmError, FsmEvent, RequestFSM, RequestState};
+use finfer_control::scheduler::{
+    CacheError, CachePort, InFlightSlot, PageDelta, PlanPayload, PlanTarget, RequestInput,
+    ScheduleError, Scheduler, StepCachePlan, StepReserveItem,
+};
+use finfer_core::abi::{PlanFlags, PlanHeader, PlanLayout, ABI_VERSION, PLAN_RING_SLOTS};
+use finfer_core::config::{RuntimeConfig, StepMode};
+use finfer_core::ids::{Generation, ReqId, SlotHandle, SlotId};
+use finfer_core::state::RestorePlan;
+use finfer_core::sync::{
+    CollectiveKind, CollectivePhase, CollectiveSchedule, GroupId, IdlePolicy, SyncRule,
+};
+use finfer_core::ContractError;
+
+struct RecordingTarget {
+    writes: u64,
+    last_slot: Option<usize>,
+    last_header: Option<PlanHeader>,
+    last_req_slots: Vec<u32>,
+    last_req_generations: Vec<u32>,
+    last_q_lens: Vec<u32>,
+    last_seq_lens: Vec<u32>,
+    last_token_ids: Vec<u32>,
+    last_page_deltas: Vec<(u32, u32, u32)>,
+}
+
+impl RecordingTarget {
+    fn new() -> Self {
+        Self {
+            writes: 0,
+            last_slot: None,
+            last_header: None,
+            last_req_slots: Vec::new(),
+            last_req_generations: Vec::new(),
+            last_q_lens: Vec::new(),
+            last_seq_lens: Vec::new(),
+            last_token_ids: Vec::new(),
+            last_page_deltas: Vec::new(),
+        }
+    }
+}
+
+impl PlanTarget for RecordingTarget {
+    fn write_slot(
+        &mut self,
+        ring_slot: usize,
+        payload: &PlanPayload<'_>,
+    ) -> Result<(), ContractError> {
+        self.writes += 1;
+        self.last_slot = Some(ring_slot);
+        self.last_header = Some(*payload.header);
+        self.last_req_slots = payload.req_slots.to_vec();
+        self.last_req_generations = payload.req_generations.to_vec();
+        self.last_q_lens = payload.q_lens.to_vec();
+        self.last_seq_lens = payload.seq_lens.to_vec();
+        self.last_token_ids = payload.token_ids.to_vec();
+        self.last_page_deltas = payload
+            .page_delta_req_slots
+            .iter()
+            .zip(payload.page_delta_logical_pages.iter())
+            .zip(payload.page_delta_physical_pages.iter())
+            .map(|((&s, &l), &p)| (s, l, p))
+            .collect();
+        Ok(())
+    }
+
+    fn write_count(&self) -> u64 {
+        self.writes
+    }
+}
+
+struct MockCache {
+    page_size: u32,
+    total_pages: u32,
+    free_pages: Vec<u32>,
+    req_pages: HashMap<SlotHandle, Vec<u32>>,
+    release_counts: HashMap<SlotHandle, u32>,
+    prefix_match_len: u32,
+}
+
+impl MockCache {
+    fn new(page_size: u32, total_pages: u32) -> Self {
+        Self {
+            page_size,
+            total_pages,
+            free_pages: (0..total_pages).rev().collect(),
+            req_pages: HashMap::new(),
+            release_counts: HashMap::new(),
+            prefix_match_len: 0,
+        }
+    }
+
+    fn free_page_count(&self) -> u32 {
+        self.free_pages.len() as u32
+    }
+
+    fn active_page_count(&self) -> u32 {
+        self.req_pages.values().map(|v| v.len() as u32).sum()
+    }
+
+    fn release_count(&self, handle: SlotHandle) -> u32 {
+        *self.release_counts.get(&handle).unwrap_or(&0)
+    }
+
+    fn set_free_limit(&mut self, keep_free: usize) {
+        self.free_pages.truncate(keep_free);
+    }
+
+    fn restore_free_capacity(&mut self) {
+        let mut used = vec![false; self.total_pages as usize];
+        for pages in self.req_pages.values() {
+            for &p in pages {
+                used[p as usize] = true;
+            }
+        }
+        self.free_pages.clear();
+        for p in (0..self.total_pages).rev() {
+            if !used[p as usize] {
+                self.free_pages.push(p);
+            }
+        }
+    }
+}
+
+impl CachePort for MockCache {
+    fn match_prefix(&mut self, tokens: &[u32], recompute_cost_per_token: u64) -> RestorePlan {
+        let matched = self.prefix_match_len.min(tokens.len() as u32);
+        RestorePlan {
+            matched_tokens: matched,
+            resume_position: matched,
+            restore_ops: 0,
+            recompute_from: matched,
+            estimated_reuse_cost: 0,
+            estimated_recompute_cost: (tokens.len() as u64)
+                .saturating_mul(recompute_cost_per_token),
+        }
+    }
+
+    fn bind_prefix(
+        &mut self,
+        handle: SlotHandle,
+        _tokens: &[u32],
+        resume_pos: u32,
+    ) -> Result<Vec<PageDelta>, CacheError> {
+        let needed_pages = if resume_pos == 0 {
+            0
+        } else {
+            resume_pos.div_ceil(self.page_size)
+        };
+        if (self.free_pages.len() as u32) < needed_pages {
+            return Err(CacheError::OutOfMemory {
+                needed: needed_pages,
+                available: self.free_pages.len() as u32,
+            });
+        }
+        let mut deltas = Vec::with_capacity(needed_pages as usize);
+        let entry = self.req_pages.entry(handle).or_default();
+        for logical in 0..needed_pages {
+            let physical = self.free_pages.pop().expect("checked length");
+            entry.push(physical);
+            deltas.push(PageDelta {
+                slot: handle.slot,
+                logical_page: logical,
+                physical_page: physical,
+            });
+        }
+        Ok(deltas)
+    }
+
+    fn reserve_step(
+        &mut self,
+        items: &[StepReserveItem],
+        decode_headroom_pages: u32,
+    ) -> Result<StepCachePlan, CacheError> {
+        let mut per_item_needed = Vec::with_capacity(items.len());
+        let mut total_needed: u32 = 0;
+        let mut has_new_admission = false;
+
+        for item in items {
+            if item.is_new_admission {
+                has_new_admission = true;
+            }
+            let old_pages = if item.prev_seq_len == 0 {
+                0
+            } else {
+                item.prev_seq_len.div_ceil(self.page_size)
+            };
+            let new_pages = if item.new_seq_len == 0 {
+                0
+            } else {
+                item.new_seq_len.div_ceil(self.page_size)
+            };
+            let add = new_pages.saturating_sub(old_pages);
+            total_needed = total_needed.saturating_add(add);
+            per_item_needed.push((item.handle, old_pages, add));
+        }
+
+        let required_available = if has_new_admission {
+            total_needed.saturating_add(decode_headroom_pages)
+        } else {
+            total_needed
+        };
+
+        let available = self.free_pages.len() as u32;
+        if available < required_available {
+            return Err(CacheError::OutOfMemory {
+                needed: required_available,
+                available,
+            });
+        }
+
+        let mut page_deltas = Vec::with_capacity(total_needed as usize);
+        for (handle, old_pages, add) in per_item_needed {
+            let pages = self.req_pages.entry(handle).or_default();
+            for offset in 0..add {
+                let physical = self.free_pages.pop().expect("checked available");
+                pages.push(physical);
+                page_deltas.push(PageDelta {
+                    slot: handle.slot,
+                    logical_page: old_pages + offset,
+                    physical_page: physical,
+                });
+            }
+        }
+
+        Ok(StepCachePlan {
+            page_deltas,
+            state_ops: Vec::new(),
+        })
+    }
+
+    fn release_request(&mut self, handle: SlotHandle) {
+        *self.release_counts.entry(handle).or_insert(0) += 1;
+        if let Some(pages) = self.req_pages.remove(&handle) {
+            self.free_pages.extend(pages);
+        }
+    }
+}
+
+fn test_config(max_batch: u32, max_prefill_tokens: u32, max_in_flight: usize) -> RuntimeConfig {
+    RuntimeConfig {
+        layout: PlanLayout::new_core(0, max_batch, 512, 64, 16),
+        max_prefill_tokens,
+        max_in_flight,
+        decode_headroom_pages: 0,
+        recompute_cost_per_token: 10,
+        cost_gate_enabled: true,
+        states: Vec::new(),
+        sync_rule: SyncRule::default(),
+        runtime_generation: 7,
+    }
+}
+
+#[test]
+fn fsm_transitions_legal_and_illegal() {
+    // 1. Standard completion lifecycle
+    let mut fsm = RequestFSM::new();
+    assert_eq!(fsm.state(), RequestState::Queued);
+    assert_eq!(fsm.transition(FsmEvent::Admit), Ok(RequestState::Admitted));
+    assert_eq!(
+        fsm.transition(FsmEvent::StartPrefill),
+        Ok(RequestState::Prefilling)
+    );
+    assert_eq!(
+        fsm.transition(FsmEvent::StartDecode),
+        Ok(RequestState::Decoding)
+    );
+    assert_eq!(fsm.transition(FsmEvent::Finish), Ok(RequestState::Finished));
+    assert!(fsm.is_terminal());
+
+    // 2. Preemption lifecycle: Decoding -> Preempted -> Queued -> Admitted
+    let mut preempted = RequestFSM::new();
+    assert_eq!(
+        preempted.transition(FsmEvent::Admit),
+        Ok(RequestState::Admitted)
+    );
+    assert_eq!(
+        preempted.transition(FsmEvent::StartPrefill),
+        Ok(RequestState::Prefilling)
+    );
+    assert_eq!(
+        preempted.transition(FsmEvent::StartDecode),
+        Ok(RequestState::Decoding)
+    );
+    assert_eq!(
+        preempted.transition(FsmEvent::Preempt),
+        Ok(RequestState::Preempted)
+    );
+    assert_eq!(
+        preempted.transition(FsmEvent::Requeue),
+        Ok(RequestState::Queued)
+    );
+    assert_eq!(
+        preempted.transition(FsmEvent::Admit),
+        Ok(RequestState::Admitted)
+    );
+    assert_eq!(
+        preempted.transition(FsmEvent::StartPrefill),
+        Ok(RequestState::Prefilling)
+    );
+    assert_eq!(
+        preempted.transition(FsmEvent::Finish),
+        Ok(RequestState::Finished)
+    );
+
+    // 3. Prefill preemption & cancellations
+    let mut prefill_preempt = RequestFSM::new();
+    prefill_preempt.transition(FsmEvent::Admit).unwrap();
+    prefill_preempt.transition(FsmEvent::StartPrefill).unwrap();
+    assert_eq!(
+        prefill_preempt.transition(FsmEvent::Preempt),
+        Ok(RequestState::Preempted)
+    );
+    assert_eq!(
+        prefill_preempt.transition(FsmEvent::Cancel),
+        Ok(RequestState::Cancelled)
+    );
+    assert!(prefill_preempt.is_terminal());
+
+    // 4. Reject from Queued
+    let mut rejected = RequestFSM::new();
+    assert_eq!(
+        rejected.transition(FsmEvent::Reject),
+        Ok(RequestState::Rejected)
+    );
+    assert!(rejected.is_terminal());
+
+    // 5. Illegal transitions leave state untouched
+    let mut illegal = RequestFSM::new();
+    assert_eq!(
+        illegal.transition(FsmEvent::StartDecode),
+        Err(FsmError::InvalidTransition {
+            from: RequestState::Queued,
+            event: FsmEvent::StartDecode,
+        })
+    );
+    assert_eq!(illegal.state(), RequestState::Queued);
+    assert!(illegal.transition(FsmEvent::Finish).is_err());
+    assert!(illegal.transition(FsmEvent::Preempt).is_err());
+    assert!(illegal.transition(FsmEvent::Requeue).is_err());
+
+    illegal.transition(FsmEvent::Admit).unwrap();
+    assert!(illegal.transition(FsmEvent::StartDecode).is_err());
+    assert!(illegal.transition(FsmEvent::Finish).is_err());
+    assert_eq!(illegal.state(), RequestState::Admitted);
+
+    // Terminal states accept no events
+    for terminal_event in [
+        FsmEvent::Admit,
+        FsmEvent::Reject,
+        FsmEvent::StartPrefill,
+        FsmEvent::StartDecode,
+        FsmEvent::Preempt,
+        FsmEvent::Requeue,
+        FsmEvent::Finish,
+        FsmEvent::Cancel,
+    ] {
+        assert!(fsm.transition(terminal_event).is_err());
+        assert!(rejected.transition(terminal_event).is_err());
+        assert!(prefill_preempt.transition(terminal_event).is_err());
+    }
+}
+
+#[test]
+fn upfront_rejection_writes_zero_plan_bytes_and_leaves_ring_free() {
+    let mut cfg = test_config(4, 64, 1);
+    cfg.decode_headroom_pages = 2;
+    // Total pages = 3, but request needs 2 pages + 2 headroom = 4 pages.
+    let cache = MockCache::new(16, 3);
+    let mut sched = Scheduler::new(cfg, cache);
+    let mut target = RecordingTarget::new();
+
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: (1..=20).collect(),
+            max_new_tokens: 4,
+            priority: 1,
+        })
+        .unwrap();
+
+    let step = sched.schedule_step(0, &mut target).unwrap();
+    assert!(step.is_none());
+    assert_eq!(target.write_count(), 0);
+    assert!(sched
+        .in_flight_slots()
+        .iter()
+        .all(|s| matches!(s, InFlightSlot::Free)));
+    assert_eq!(sched.request_state(h), Some(RequestState::Queued));
+    assert_eq!(sched.cache().free_page_count(), 3);
+    assert_eq!(sched.cache().active_page_count(), 0);
+
+    // Also test decode-batch OOM: 2 active decoding requests crossing a page boundary with 1 free page
+    let cfg_decode = test_config(4, 64, 1);
+    let cache_decode = MockCache::new(4, 4); // 4 pages of 4 tokens
+    let mut sched2 = Scheduler::new(cfg_decode, cache_decode);
+    let h1 = sched2
+        .submit(RequestInput {
+            req_id: ReqId(10),
+            prompt_tokens: vec![1, 2, 3, 4],
+            max_new_tokens: 4,
+            priority: 2,
+        })
+        .unwrap();
+    let h2 = sched2
+        .submit(RequestInput {
+            req_id: ReqId(11),
+            prompt_tokens: vec![5, 6, 7, 8],
+            max_new_tokens: 4,
+            priority: 1,
+        })
+        .unwrap();
+
+    let mut t2 = RecordingTarget::new();
+    let s1 = sched2.schedule_step(0, &mut t2).unwrap().unwrap();
+    assert_eq!(s1.header.step_mode, StepMode::Prefill as u32);
+    assert_eq!(s1.header.num_requests, 2);
+    sched2
+        .complete_step(s1.header.step_id, &[101, 102], 0)
+        .unwrap();
+
+    // Now restrict free pages to 1 (both h1 and h2 need +1 page on decode 4 -> 5).
+    sched2.cache_mut().set_free_limit(1);
+    let writes_before = t2.write_count();
+    let s2 = sched2.schedule_step(1, &mut t2).unwrap().unwrap();
+    // Low-priority h2 is preempted cleanly to Queued, survivor h1 decodes with the 1 free page.
+    assert_eq!(s2.header.step_mode, StepMode::Decode as u32);
+    assert_eq!(s2.header.num_requests, 1);
+    assert_eq!(t2.write_count(), writes_before + 1);
+    assert_eq!(sched2.request_state(h1), Some(RequestState::Decoding));
+    assert_eq!(sched2.request_state(h2), Some(RequestState::Queued));
+    sched2.complete_step(s2.header.step_id, &[103], 0).unwrap();
+
+    // Single decoding request hitting 0 free pages on page boundary -> upfront rejection, 0 writes.
+    sched2.cache_mut().set_free_limit(0);
+    // Advance h1 until it hits page boundary (seq_len=8 -> 9 needs page 2)
+    for epoch in 2..=4 {
+        let step = sched2.schedule_step(epoch, &mut t2).unwrap().unwrap();
+        sched2
+            .complete_step(step.header.step_id, &[104], 0)
+            .unwrap();
+    }
+    // Wait: h1 had max_new_tokens=4 (generated 101, 103, 104, 104, 104 -> finished).
+    // Let's submit a single request that reaches a page boundary with 0 free pages:
+    sched2.cache_mut().restore_free_capacity();
+    let mut t3 = RecordingTarget::new();
+    let h3 = sched2
+        .submit(RequestInput {
+            req_id: ReqId(12),
+            prompt_tokens: vec![1, 2, 3, 4],
+            max_new_tokens: 4,
+            priority: 1,
+        })
+        .unwrap();
+    // Cancel h2 so only h3 exists
+    sched2.cancel(h2).unwrap();
+    let p3 = sched2.schedule_step(5, &mut t3).unwrap().unwrap();
+    sched2.complete_step(p3.header.step_id, &[201], 0).unwrap();
+    assert_eq!(sched2.request_state(h3), Some(RequestState::Decoding));
+    sched2.cache_mut().set_free_limit(0);
+    let writes_pre_oom = t3.write_count();
+    let oom_step = sched2.schedule_step(6, &mut t3).unwrap();
+    assert!(oom_step.is_none());
+    assert_eq!(t3.write_count(), writes_pre_oom);
+    assert!(sched2
+        .in_flight_slots()
+        .iter()
+        .all(|s| matches!(s, InFlightSlot::Free)));
+}
+
+#[test]
+fn slot_aba_and_stale_completion_rejection() {
+    let cfg = test_config(2, 32, 2);
+    let cache = MockCache::new(16, 8);
+    let mut sched = Scheduler::new(cfg, cache);
+    let mut target = RecordingTarget::new();
+
+    // 1. Submit A -> (slot=0, gen=1)
+    let a = sched
+        .submit(RequestInput {
+            req_id: ReqId(100),
+            prompt_tokens: vec![10, 11, 12, 13],
+            max_new_tokens: 4,
+            priority: 1,
+        })
+        .unwrap();
+    assert_eq!(a, SlotHandle::new(SlotId(0), Generation(1)));
+
+    // 2. schedule_step puts A InFlight
+    let step_a = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let step_a_id = step_a.header.step_id;
+    assert!(matches!(
+        sched.in_flight_slots()[0],
+        InFlightSlot::InFlight {
+            step_id,
+            cancel_mask: 0,
+            ..
+        } if step_id == step_a_id
+    ));
+
+    // 3. cancel(A) marks cancel_mask and frees/bumps slot 0 to gen=2
+    sched.cancel(a).unwrap();
+    assert!(matches!(
+        sched.in_flight_slots()[0],
+        InFlightSlot::InFlight {
+            step_id,
+            cancel_mask: 1,
+            ..
+        } if step_id == step_a_id
+    ));
+    // Re-cancelling stale handle A must fail
+    assert!(sched.cancel(a).is_err());
+
+    // 4. Submit B -> reuses slot 0 with gen=2 while A's step is still in-flight
+    let b = sched
+        .submit(RequestInput {
+            req_id: ReqId(200),
+            prompt_tokens: vec![20, 21, 22, 23],
+            max_new_tokens: 4,
+            priority: 1,
+        })
+        .unwrap();
+    assert_eq!(b, SlotHandle::new(SlotId(0), Generation(2)));
+    assert_eq!(sched.request_state(b), Some(RequestState::Queued));
+
+    // Also schedule B into ring_slot=1 before A's stale completion arrives!
+    let step_b = sched.schedule_step(1, &mut target).unwrap().unwrap();
+    assert_eq!(step_b.ring_slot, 1);
+    assert_eq!(sched.request_state(b), Some(RequestState::Prefilling));
+
+    // 5. Late completion for A arrives -> drops A's output, releases A once, leaves B untouched
+    let outcome_a = sched.complete_step(step_a_id, &[999], 0).unwrap();
+    assert!(outcome_a.emitted.is_empty());
+    assert!(outcome_a.finished.is_empty());
+    assert_eq!(outcome_a.cancelled, vec![(ReqId(100), a)]);
+    assert_eq!(sched.cache().release_count(a), 1);
+    assert_eq!(sched.cache().release_count(b), 0);
+    assert_eq!(sched.request_state(b), Some(RequestState::Prefilling));
+
+    // 6. Duplicate/stale completion for A's step_id is rejected without double-freeing or touching B
+    assert!(matches!(
+        sched.complete_step(step_a_id, &[999], 0),
+        Err(ScheduleError::UnknownStep(id)) if id == step_a_id
+    ));
+    assert_eq!(sched.cache().release_count(a), 1);
+    assert_eq!(sched.request_state(b), Some(RequestState::Prefilling));
+
+    // 7. Complete B normally
+    let outcome_b = sched
+        .complete_step(step_b.header.step_id, &[555], 0)
+        .unwrap();
+    assert_eq!(outcome_b.emitted.len(), 1);
+    assert_eq!(outcome_b.emitted[0].req_id, ReqId(200));
+    assert_eq!(outcome_b.emitted[0].handle, b);
+    assert_eq!(outcome_b.emitted[0].token_id, 555);
+    assert_eq!(sched.request_state(b), Some(RequestState::Decoding));
+}
+
+#[test]
+fn simultaneous_eos_and_cancel_ends_as_cancelled_with_single_release() {
+    let cfg = test_config(2, 32, 1);
+    let cache = MockCache::new(16, 4);
+    let mut sched = Scheduler::new(cfg, cache);
+    let mut target = RecordingTarget::new();
+
+    let a = sched
+        .submit(RequestInput {
+            req_id: ReqId(77),
+            prompt_tokens: vec![1, 2, 3, 4],
+            max_new_tokens: 8,
+            priority: 1,
+        })
+        .unwrap();
+
+    let step = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.cancel(a).unwrap();
+
+    // Simultaneous eos_mask = 1 and cancel_mask bit 0 = 1
+    let outcome = sched.complete_step(step.header.step_id, &[888], 1).unwrap();
+    assert!(outcome.emitted.is_empty());
+    assert!(outcome.finished.is_empty());
+    assert_eq!(outcome.cancelled, vec![(ReqId(77), a)]);
+    assert_eq!(sched.cache().release_count(a), 1);
+    assert_eq!(sched.cache().active_page_count(), 0);
+    assert_eq!(sched.cache().free_page_count(), 4);
+    assert!(sched
+        .in_flight_slots()
+        .iter()
+        .all(|s| matches!(s, InFlightSlot::Free)));
+    assert_eq!(sched.request_state(a), None);
+}
+
+#[test]
+fn group_coordinator_epoch_and_idle_policies() {
+    let mut coord = GroupCoordinator::new();
+
+    let make_schedule = |policy: IdlePolicy| CollectiveSchedule {
+        schedule_id: 42,
+        idle_policy: policy,
+        phases: vec![CollectivePhase {
+            group_id: GroupId(0),
+            op: CollectiveKind::AllReduce,
+            order: 0,
+        }],
+    };
+
+    let mixed_intents = vec![
+        StepIntent {
+            rank: 0,
+            mode: StepMode::Decode,
+            active_requests: 3,
+        },
+        StepIntent {
+            rank: 1,
+            mode: StepMode::Idle,
+            active_requests: 0,
+        },
+    ];
+
+    // DummyBatch policy turns idle rank into Dummy
+    let d0: EpochDecision = coord
+        .agree_epoch(
+            &make_schedule(IdlePolicy::ParticipateWithDummyBatch),
+            &mixed_intents,
+        )
+        .unwrap();
+    assert_eq!(d0.collective_epoch, 0);
+    assert_eq!(
+        d0.actions,
+        vec![
+            RankAction::Active {
+                rank: 0,
+                mode: StepMode::Decode
+            },
+            RankAction::Dummy { rank: 1 },
+        ]
+    );
+
+    // ZeroCount policy turns idle rank into ZeroCount
+    let d1 = coord
+        .agree_epoch(
+            &make_schedule(IdlePolicy::ParticipateWithZeroCount),
+            &mixed_intents,
+        )
+        .unwrap();
+    assert_eq!(d1.collective_epoch, 1);
+    assert_eq!(
+        d1.actions,
+        vec![
+            RankAction::Active {
+                rank: 0,
+                mode: StepMode::Decode
+            },
+            RankAction::ZeroCount { rank: 1 },
+        ]
+    );
+
+    // SkipWhenGroupIdle rejects partial idle (must NOT advance epoch)
+    let skip_sched = make_schedule(IdlePolicy::SkipWhenGroupIdle);
+    assert!(matches!(
+        coord.agree_epoch(&skip_sched, &mixed_intents),
+        Err(ContractError::PartialGroupIdleSkip { schedule_id: 42 })
+    ));
+
+    // SkipWhenGroupIdle allows all-idle -> Skip
+    let all_idle = vec![
+        StepIntent {
+            rank: 0,
+            mode: StepMode::Idle,
+            active_requests: 0,
+        },
+        StepIntent {
+            rank: 1,
+            mode: StepMode::Idle,
+            active_requests: 0,
+        },
+    ];
+    let d2 = coord.agree_epoch(&skip_sched, &all_idle).unwrap();
+    assert_eq!(d2.collective_epoch, 2);
+    assert_eq!(
+        d2.actions,
+        vec![RankAction::Skip { rank: 0 }, RankAction::Skip { rank: 1 }]
+    );
+
+    // SkipWhenGroupIdle allows all-active -> Active
+    let all_active = vec![
+        StepIntent {
+            rank: 0,
+            mode: StepMode::Prefill,
+            active_requests: 1,
+        },
+        StepIntent {
+            rank: 1,
+            mode: StepMode::Decode,
+            active_requests: 2,
+        },
+    ];
+    let d3 = coord.agree_epoch(&skip_sched, &all_active).unwrap();
+    assert_eq!(d3.collective_epoch, 3);
+    assert_eq!(
+        d3.actions,
+        vec![
+            RankAction::Active {
+                rank: 0,
+                mode: StepMode::Prefill
+            },
+            RankAction::Active {
+                rank: 1,
+                mode: StepMode::Decode
+            },
+        ]
+    );
+}
+
+#[test]
+fn chunked_prefill_decode_separation_and_ring_wraparound() {
+    let cfg = test_config(4, 4, 1); // max_prefill_tokens = 4, max_in_flight = 1
+    let cache = MockCache::new(4, 16);
+    let mut sched = Scheduler::new(cfg, cache);
+    let mut target = RecordingTarget::new();
+
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(5),
+            prompt_tokens: (10..20).collect(), // 10 tokens => chunks 4, 4, 2
+            max_new_tokens: 3,
+            priority: 1,
+        })
+        .unwrap();
+
+    // Chunk 1: [10, 11, 12, 13]
+    let s0 = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    assert_eq!(s0.ring_slot, 0);
+    assert_eq!(s0.header.abi_version, ABI_VERSION);
+    assert_eq!(s0.header.step_mode, StepMode::Prefill as u32);
+    assert_eq!(s0.header.plan_flags(), PlanFlags::HAS_PREFILL);
+    assert_eq!(target.last_q_lens, vec![4]);
+    assert_eq!(target.last_seq_lens, vec![4]);
+    assert_eq!(target.last_token_ids, vec![10, 11, 12, 13]);
+    let o0 = sched.complete_step(s0.header.step_id, &[0], 0).unwrap();
+    assert!(o0.emitted.is_empty());
+    assert_eq!(sched.request_state(h), Some(RequestState::Prefilling));
+
+    // Chunk 2: [14, 15, 16, 17]
+    let s1 = sched.schedule_step(1, &mut target).unwrap().unwrap();
+    assert_eq!(s1.ring_slot, 1);
+    assert_eq!(s1.header.step_mode, StepMode::Prefill as u32);
+    assert_eq!(target.last_q_lens, vec![4]);
+    assert_eq!(target.last_seq_lens, vec![8]);
+    assert_eq!(target.last_token_ids, vec![14, 15, 16, 17]);
+    let o1 = sched.complete_step(s1.header.step_id, &[0], 0).unwrap();
+    assert!(o1.emitted.is_empty());
+
+    // Chunk 3 (final prefill): [18, 19] -> emits first token 100 and moves to Decoding
+    let s2 = sched.schedule_step(2, &mut target).unwrap().unwrap();
+    assert_eq!(s2.ring_slot, 2);
+    assert_eq!(s2.header.step_mode, StepMode::Prefill as u32);
+    assert_eq!(target.last_q_lens, vec![2]);
+    assert_eq!(target.last_seq_lens, vec![10]);
+    assert_eq!(target.last_token_ids, vec![18, 19]);
+    let o2 = sched.complete_step(s2.header.step_id, &[100], 0).unwrap();
+    assert_eq!(o2.emitted.len(), 1);
+    assert_eq!(o2.emitted[0].token_id, 100);
+    assert!(!o2.emitted[0].finished);
+    assert_eq!(sched.request_state(h), Some(RequestState::Decoding));
+
+    // Decode 1 (ring_slot = 3): input token 100 -> emits 101
+    let s3 = sched.schedule_step(3, &mut target).unwrap().unwrap();
+    assert_eq!(s3.ring_slot, 3);
+    assert_eq!(s3.header.step_mode, StepMode::Decode as u32);
+    assert_eq!(s3.header.plan_flags(), PlanFlags::HAS_DECODE);
+    assert_eq!(target.last_q_lens, vec![1]);
+    assert_eq!(target.last_seq_lens, vec![11]);
+    assert_eq!(target.last_token_ids, vec![100]);
+    let o3 = sched.complete_step(s3.header.step_id, &[101], 0).unwrap();
+    assert_eq!(o3.emitted[0].token_id, 101);
+    assert!(!o3.emitted[0].finished);
+
+    // Decode 2 (ring_slot wraps to 0): input token 101 -> emits 102 -> max_new_tokens=3 reached -> Finished
+    let s4 = sched.schedule_step(4, &mut target).unwrap().unwrap();
+    assert_eq!(s4.ring_slot, 0 % PLAN_RING_SLOTS);
+    assert_eq!(target.last_token_ids, vec![101]);
+    let o4 = sched.complete_step(s4.header.step_id, &[102], 0).unwrap();
+    assert_eq!(o4.emitted[0].token_id, 102);
+    assert!(o4.emitted[0].finished);
+    assert_eq!(o4.finished, vec![(ReqId(5), h)]);
+    assert_eq!(sched.cache().active_page_count(), 0);
+    assert_eq!(sched.cache().free_page_count(), 16);
+}
+
+#[test]
+fn recompute_preemption_preserves_tokens_and_rejects_invalid_submissions() {
+    let cfg = test_config(1, 32, 1); // max_batch = 1
+    let mut cache = MockCache::new(4, 8);
+    cache.prefix_match_len = 0;
+    let mut sched = Scheduler::new(cfg, cache);
+    let mut target = RecordingTarget::new();
+
+    // Empty prompt rejected upfront
+    assert!(matches!(
+        sched.submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: Vec::new(),
+            max_new_tokens: 4,
+            priority: 0,
+        }),
+        Err(ScheduleError::InvalidRequest(_))
+    ));
+
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(2),
+            prompt_tokens: vec![10, 20, 30, 40],
+            max_new_tokens: 3,
+            priority: 1,
+        })
+        .unwrap();
+
+    // Batch full rejected upfront
+    assert!(matches!(
+        sched.submit(RequestInput {
+            req_id: ReqId(3),
+            prompt_tokens: vec![50, 60],
+            max_new_tokens: 1,
+            priority: 1,
+        }),
+        Err(ScheduleError::BatchFull)
+    ));
+
+    // Prefill -> emits 100 -> Decoding
+    let s1 = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let o1 = sched.complete_step(s1.header.step_id, &[100], 0).unwrap();
+    assert_eq!(o1.emitted[0].token_id, 100);
+    assert_eq!(sched.request_state(h), Some(RequestState::Decoding));
+
+    // Explicit preempt while Decoding -> releases pages, preserves prompt + generated, returns to Queued
+    sched.preempt(h).unwrap();
+    assert_eq!(sched.request_state(h), Some(RequestState::Queued));
+    assert_eq!(sched.generated_tokens(h), Some(&[100][..]));
+    assert_eq!(sched.cache().active_page_count(), 0);
+    assert_eq!(sched.cache().release_count(h), 1);
+
+    // Simulate prefix match hitting the original 4 prompt tokens on re-admission
+    sched.cache_mut().prefix_match_len = 4;
+    let s2 = sched.schedule_step(1, &mut target).unwrap().unwrap();
+    assert_eq!(s2.header.step_mode, StepMode::Prefill as u32);
+    // Only the preserved generated token [100] at position 4 needs recompute
+    assert_eq!(target.last_q_lens, vec![1]);
+    assert_eq!(target.last_seq_lens, vec![5]);
+    assert_eq!(target.last_token_ids, vec![100]);
+
+    let o2 = sched.complete_step(s2.header.step_id, &[101], 0).unwrap();
+    assert_eq!(o2.emitted[0].token_id, 101);
+    assert_eq!(sched.generated_tokens(h), Some(&[100, 101][..]));
+
+    // Final decode step emits 102 and finishes cleanly
+    let s3 = sched.schedule_step(2, &mut target).unwrap().unwrap();
+    let o3 = sched.complete_step(s3.header.step_id, &[102], 0).unwrap();
+    assert!(o3.emitted[0].finished);
+    assert_eq!(o3.finished, vec![(ReqId(2), h)]);
+    assert_eq!(sched.cache().active_page_count(), 0);
+}
+
+#[test]
+fn finfer_control_contains_no_model_or_backend_specific_names() {
+    let sources = [
+        include_str!("../src/lib.rs"),
+        include_str!("../src/fsm.rs"),
+        include_str!("../src/coordinator.rs"),
+        include_str!("../src/scheduler.rs"),
+    ];
+    let forbidden = ["qwen", "deepseek", "llama", "kv_indptr", "flashinfer"];
+    for src in sources {
+        let lower = src.to_ascii_lowercase();
+        for token in forbidden {
+            assert!(
+                !lower.contains(token),
+                "forbidden token '{token}' found in finfer-control source"
+            );
+        }
+    }
+}
