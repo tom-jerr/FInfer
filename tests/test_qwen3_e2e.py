@@ -37,6 +37,16 @@ def _cosine_similarity(a: torch.Tensor, b: torch.Tensor) -> float:
     return float(F.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item())
 
 
+def _committed_len(prompt_ids: list[int], emitted_ids: list[int]) -> int:
+    # Rust scheduler/cache only reserves KV slots up to committed_len; the newest sampled token
+    # is reserved on the subsequent decode step.
+    return len(prompt_ids) + max(len(emitted_ids) - 1, 0)
+
+
+def _committed_pages(prompt_ids: list[int], emitted_ids: list[int], page_size: int) -> int:
+    return math.ceil(_committed_len(prompt_ids, emitted_ids) / page_size)
+
+
 def _encode_chat(tokenizer: object, messages: list[dict[str, str]]) -> tuple[str, list[int]]:
     rendered = tokenizer.apply_chat_template(  # type: ignore[attr-defined]
         messages,
@@ -266,30 +276,31 @@ def test_qwen3_radix_prefix_reuse_continuous_batch_and_cancel(
 
         # Step until B and C have completed prefill and emitted at least 3 concurrent decode tokens.
         verified_prefix_sharing = False
+        saw_page_boundary = False
         while len(engine.outputs(req_c).token_ids) < 3:  # type: ignore[union-attr]
             assert engine.step()
             out_a = engine.outputs(req_a)
             out_b = engine.outputs(req_b)
             out_c = engine.outputs(req_c)
-            if (
-                not verified_prefix_sharing
-                and len(out_b.token_ids) >= 1  # type: ignore[union-attr]
-                and len(out_c.token_ids) >= 1  # type: ignore[union-attr]
-            ):
+            if len(out_b.token_ids) >= 1 and len(out_c.token_ids) >= 1:  # type: ignore[union-attr]
                 unshared_pages = (
-                    math.ceil((len(p_a) + len(out_a.token_ids)) / _PAGE_SIZE)  # type: ignore[union-attr]
-                    + math.ceil((len(p_b) + len(out_b.token_ids)) / _PAGE_SIZE)  # type: ignore[union-attr]
-                    + math.ceil((len(p_c) + len(out_c.token_ids)) / _PAGE_SIZE)  # type: ignore[union-attr]
+                    _committed_pages(p_a, out_a.token_ids, _PAGE_SIZE)  # type: ignore[union-attr]
+                    + _committed_pages(p_b, out_b.token_ids, _PAGE_SIZE)  # type: ignore[union-attr]
+                    + _committed_pages(p_c, out_c.token_ids, _PAGE_SIZE)  # type: ignore[union-attr]
                 )
                 assert engine.active_pages() == unshared_pages - shared_aligned_pages
-                print(
-                    f"[PrefixReuse] common_prefix={common_prefix_len} toks, "
-                    f"reused_pages={shared_aligned_pages}, active={engine.active_pages()}, "
-                    f"unshared={unshared_pages}"
-                )
-                verified_prefix_sharing = True
+                if _committed_len(p_b, out_b.token_ids) % _PAGE_SIZE == 0:  # type: ignore[union-attr]
+                    saw_page_boundary = True
+                if not verified_prefix_sharing:
+                    print(
+                        f"[PrefixReuse] common_prefix={common_prefix_len} toks, "
+                        f"reused_pages={shared_aligned_pages}, active={engine.active_pages()}, "
+                        f"unshared={unshared_pages}"
+                    )
+                    verified_prefix_sharing = True
 
         assert verified_prefix_sharing, "expected B and C to prefill and decode concurrently with A"
+        assert saw_page_boundary, "expected concurrent decode check across (committed_len % page_size) == 0"
 
         # 3. Cancel request C mid-generation between step() calls and finish surviving requests A & B.
         pre_cancel_tokens_c = list(engine.outputs(req_c).token_ids)  # type: ignore[union-attr]
