@@ -59,6 +59,27 @@ def _load_lib() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.finfer_adallm_fp8_paged_decode_attention.restype = ctypes.c_int
+
+    lib.finfer_adallm_fp8_paged_prefill_attention.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.finfer_adallm_fp8_paged_prefill_attention.restype = ctypes.c_int
     _LIB = lib
     return lib
 
@@ -173,6 +194,59 @@ def fp8_paged_decode_attention(
     return out
 
 
+def fp8_paged_prefill_attention(
+    q: torch.Tensor,
+    kv_cache_fp8: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    kv_last_page_len: torch.Tensor,
+    *,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    sm_scale: float | None = None,
+    max_q_len: int | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Runs SM89 FP8 Tensor Core causal paged prefill attention over `float8_e4m3fn` NHD KV cache."""
+    lib = _load_lib()
+    _, num_qo_heads, head_dim = q.shape
+    _, _, page_size, num_kv_heads, kv_head_dim = kv_cache_fp8.shape
+    if head_dim != kv_head_dim:
+        raise ValueError(f"head_dim mismatch: q={head_dim}, kv={kv_head_dim}")
+    b = int(qo_indptr.numel()) - 1
+    if max_q_len is None:
+        max_q_len = int((qo_indptr[1:] - qo_indptr[:-1]).max().item()) if b > 0 else 0
+    if out is None:
+        out = torch.empty_like(q, dtype=torch.bfloat16)
+    if b <= 0 or max_q_len <= 0:
+        return out
+    scale = (1.0 / math.sqrt(head_dim)) if sm_scale is None else float(sm_scale)
+    stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
+    rc = lib.finfer_adallm_fp8_paged_prefill_attention(
+        q.data_ptr(),
+        kv_cache_fp8.data_ptr(),
+        qo_indptr.data_ptr(),
+        kv_indptr.data_ptr(),
+        kv_indices.data_ptr(),
+        kv_last_page_len.data_ptr(),
+        float(k_scale),
+        float(v_scale),
+        float(scale),
+        out.data_ptr(),
+        int(b),
+        int(max_q_len),
+        int(num_qo_heads),
+        int(num_kv_heads),
+        int(head_dim),
+        int(page_size),
+        ctypes.c_void_p(stream_ptr),
+    )
+    if rc != 0:
+        raise RuntimeError(f"finfer_adallm_fp8_paged_prefill_attention failed with rc={rc}")
+    return out
+
+
 class AdaLLMNVFP4LinearAdapter(nn.Module):
     """Drop-in LinearAdapter storing NVFP4 weights and executing `NVFP4 x FP8` on SM89."""
 
@@ -221,5 +295,6 @@ __all__ = [
     "cutedsl_fp8_kv_append",
     "cutedsl_fp8_quantize",
     "fp8_paged_decode_attention",
+    "fp8_paged_prefill_attention",
     "nvfp4_fp8_linear",
 ]

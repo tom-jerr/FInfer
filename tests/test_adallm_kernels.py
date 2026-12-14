@@ -19,6 +19,7 @@ from finfer.kernels.adallm import (
     cutedsl_fp8_quantize,
     dequant_nvfp4_ref,
     fp8_paged_decode_attention,
+    fp8_paged_prefill_attention,
     nvfp4_fp8_linear,
     pack_nvfp4_weights,
     quantize_fp8_e4m3_per_tensor,
@@ -41,6 +42,7 @@ def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
     "n,k",
     [
         (4096, 1024),
+        (1024, 2048),
         (6144, 1024),
         (1024, 3072),
         (4096, 4096),
@@ -129,7 +131,7 @@ def test_cutedsl_fp8_quantize_and_kv_append_parity() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("batch_size,seq_len", [(1, 64), (4, 512), (8, 2048)])
+@pytest.mark.parametrize("batch_size,seq_len", [(1, 64), (2, 512), (4, 512), (8, 2048), (8, 4096)])
 def test_fp8_paged_decode_attention_parity(batch_size: int, seq_len: int) -> None:
     torch.manual_seed(99 + batch_size + seq_len)
     num_qo_heads = 16
@@ -251,3 +253,95 @@ def test_adallm_cuda_graph_capture_and_replay() -> None:
 
     assert torch.equal(out_gemv, out_gemv_eager)
     assert torch.equal(out_attn, out_attn_eager)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "batch_size,q_len,kv_len",
+    [
+        (1, 64, 64),
+        (1, 256, 1024),
+        (2, 512, 2048),
+    ],
+)
+def test_fp8_paged_prefill_attention_parity(batch_size: int, q_len: int, kv_len: int) -> None:
+    torch.manual_seed(314 + batch_size + q_len + kv_len)
+    num_qo_heads = 16
+    num_kv_heads = 8
+    head_dim = 128
+    page_size = 16
+    pages_per_req = (kv_len + page_size - 1) // page_size
+    total_pages = batch_size * pages_per_req
+
+    kv_cache_fp8 = torch.zeros(
+        (total_pages + 4, 2, page_size, num_kv_heads, head_dim),
+        dtype=torch.float8_e4m3fn,
+        device="cuda",
+    )
+    perm_pages = torch.randperm(total_pages + 4, dtype=torch.int32, device="cuda")[:total_pages]
+    kv_indptr = torch.arange(
+        0, batch_size * pages_per_req + 1, pages_per_req, dtype=torch.int32, device="cuda"
+    )
+    last_len = ((kv_len - 1) % page_size) + 1
+    kv_last_page_len = torch.full((batch_size,), last_len, dtype=torch.int32, device="cuda")
+    qo_indptr = torch.arange(0, batch_size * q_len + 1, q_len, dtype=torch.int32, device="cuda")
+
+    k_scale = 0.08
+    v_scale = 0.08
+    k_bf16 = torch.randn((batch_size, kv_len, num_kv_heads, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    v_bf16 = torch.randn((batch_size, kv_len, num_kv_heads, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    for b in range(batch_size):
+        p0 = int(kv_indptr[b].item())
+        for t in range(kv_len):
+            phys = int(perm_pages[p0 + t // page_size].item())
+            off = t % page_size
+            kv_cache_fp8[phys, 0, off].copy_(
+                (k_bf16[b, t].float() / k_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            )
+            kv_cache_fp8[phys, 1, off].copy_(
+                (v_bf16[b, t].float() / v_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            )
+
+    q = torch.randn((batch_size * q_len, num_qo_heads, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    out = fp8_paged_prefill_attention(
+        q,
+        kv_cache_fp8,
+        qo_indptr,
+        kv_indptr,
+        perm_pages,
+        kv_last_page_len,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        max_q_len=q_len,
+    )
+    torch.cuda.synchronize()
+    assert out.isfinite().all()
+
+    refs = []
+    sm_scale = 1.0 / math.sqrt(head_dim)
+    gqa = num_qo_heads // num_kv_heads
+    causal_offset = kv_len - q_len
+    q_pos = causal_offset + torch.arange(q_len, device="cuda")[:, None]
+    k_pos = torch.arange(kv_len, device="cuda")[None, :]
+    causal_mask = k_pos <= q_pos
+
+    for b in range(batch_size):
+        p0 = int(kv_indptr[b].item())
+        pids = perm_pages[p0 : p0 + pages_per_req].to(torch.int64)
+        k_seq = kv_cache_fp8[pids, 0].reshape(-1, num_kv_heads, head_dim)[:kv_len].float() * k_scale
+        v_seq = kv_cache_fp8[pids, 1].reshape(-1, num_kv_heads, head_dim)[:kv_len].float() * v_scale
+        k_seq = k_seq.repeat_interleave(gqa, dim=1)
+        v_seq = v_seq.repeat_interleave(gqa, dim=1)
+        qb = q[b * q_len : (b + 1) * q_len].float()
+        scores = torch.einsum("qhd,khd->hqk", qb, k_seq) * sm_scale
+        scores = scores.masked_fill(~causal_mask[None, :, :], float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        refs.append(torch.einsum("hqk,khd->qhd", probs, v_seq))
+    ref = torch.cat(refs, dim=0)
+
+    cos = _cos_sim(out, ref)
+    max_abs = float((out.float() - ref).abs().max().item())
+    mean_abs = float((out.float() - ref).abs().mean().item())
+    assert cos >= 0.995, f"B={batch_size},q={q_len},kv={kv_len} cos={cos:.6f} < 0.995"
+    assert max_abs <= 0.08, f"B={batch_size},q={q_len},kv={kv_len} max_abs={max_abs:.6f} > 0.08"
+    assert mean_abs <= 0.02, f"B={batch_size},q={q_len},kv={kv_len} mean_abs={mean_abs:.6f} > 0.02"
