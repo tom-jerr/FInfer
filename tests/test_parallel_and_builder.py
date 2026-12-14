@@ -127,6 +127,151 @@ def test_attention_dp_ep_sharding_and_sync_rule() -> None:
         validate_sync_rule(bad_dp.export_sync_rule(), mesh=bad_dp.mesh)
 
 
+def test_attention_dp_tp_ep_per_rank_sync_rule_and_deadlock_rejection() -> None:
+    dp_tp_ep = AttentionDP(dp=2, attention_tp=2, moe_ep=4, rank=2)
+    rule = dp_tp_ep.export_sync_rule()
+    assert len(rule.schedules) == 4
+
+    # Ranks 0, 1 belong to TP group 0; ranks 2, 3 belong to TP group 1; all share EP group 2
+    assert [g.group_id for g in dp_tp_ep.mesh.groups] == [0, 1, 2]
+    for r in (0, 1):
+        gids = [p.group_id for p in rule.schedules[r].phases]
+        assert gids == [0, 2, 2, 0]
+    for r in (2, 3):
+        gids = [p.group_id for p in rule.schedules[r].phases]
+        assert gids == [1, 2, 2, 1]
+
+    validate_sync_rule(rule, mesh=dp_tp_ep.mesh)
+
+    # Deadlock: rank 1 swaps order of TP group 0 and EP group 2
+    bad_schedules = list(rule.schedules)
+    bad_schedules[1] = CollectiveSchedule(
+        schedule_id=1,
+        idle_policy=rule.schedules[1].idle_policy,
+        phases=[
+            CollectivePhase(group_id=2, op=CollectiveKind.ALL_TO_ALL, order=0),
+            CollectivePhase(group_id=0, op=CollectiveKind.ALL_REDUCE, order=1),
+            CollectivePhase(group_id=2, op=CollectiveKind.ALL_TO_ALL, order=2),
+            CollectivePhase(group_id=0, op=CollectiveKind.ALL_REDUCE, order=3),
+        ],
+    )
+    with pytest.raises(ValueError, match="deadlock|mismatch"):
+        validate_sync_rule(SyncRule(schedules=bad_schedules), mesh=dp_tp_ep.mesh)
+
+    # Deadlock across DP replicas: DP replica 1 (ranks 2,3) swaps EP before TP1
+    bad_dp_schedules = list(rule.schedules)
+    for r in (2, 3):
+        bad_dp_schedules[r] = CollectiveSchedule(
+            schedule_id=r,
+            idle_policy=rule.schedules[r].idle_policy,
+            phases=[
+                CollectivePhase(group_id=2, op=CollectiveKind.ALL_TO_ALL, order=0),
+                CollectivePhase(group_id=1, op=CollectiveKind.ALL_REDUCE, order=1),
+                CollectivePhase(group_id=2, op=CollectiveKind.ALL_TO_ALL, order=2),
+                CollectivePhase(group_id=1, op=CollectiveKind.ALL_REDUCE, order=3),
+            ],
+        )
+    with pytest.raises(ValueError, match="deadlock|mismatch"):
+        validate_sync_rule(SyncRule(schedules=bad_dp_schedules), mesh=dp_tp_ep.mesh)
+
+    # SkipWhenGroupIdle is rejected for AttentionDP(dp=2, attention_tp=2, moe_ep=4)
+    bad_idle = AttentionDP(
+        dp=2,
+        attention_tp=2,
+        moe_ep=4,
+        idle_policy=IdlePolicy.SKIP_WHEN_GROUP_IDLE,
+    )
+    with pytest.raises(ValueError, match="SkipWhenGroupIdle"):
+        validate_sync_rule(bad_idle.export_sync_rule(), mesh=bad_idle.mesh)
+
+
+def test_subgroup_process_group_isolation_for_tp_and_ep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch.distributed as dist
+
+    tp0_pg = object()
+    tp1_pg = object()
+    ep_pg = object()
+    pg_map = {0: tp0_pg, 1: tp1_pg, 2: ep_pg}
+
+    all_reduce_calls: list[object] = []
+    all_to_all_calls: list[tuple[object, tuple[int, ...]]] = []
+
+    def fake_all_reduce(tensor: torch.Tensor, *args, group=None, **kwargs) -> None:
+        del args, kwargs
+        all_reduce_calls.append(group)
+        tensor.mul_(2)
+
+    def fake_all_to_all_single(
+        output: torch.Tensor, input: torch.Tensor, *args, group=None, **kwargs
+    ) -> None:
+        del args, kwargs
+        all_to_all_calls.append((group, tuple(input.shape)))
+        output.copy_(input)
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 4 if group is None else 2)
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(dist, "all_to_all_single", fake_all_to_all_single)
+
+    # Rank 0 (TP group 0) vs Rank 2 (TP group 1), both sharing EP group 2
+    strat_r0 = AttentionDP(dp=2, attention_tp=2, moe_ep=4, rank=0, process_groups=pg_map)
+    strat_r2 = AttentionDP(dp=2, attention_tp=2, moe_ep=4, rank=2, process_groups=pg_map)
+
+    lin_tp = TorchLinearAdapter(torch.eye(4, dtype=torch.float32))
+    o_r0 = strat_r0.wrap_linear("o_proj", lin_tp)
+    o_r2 = strat_r2.wrap_linear("o_proj", lin_tp)
+    assert o_r0.process_group is tp0_pg
+    assert o_r2.process_group is tp1_pg
+
+    x_tp = torch.ones((2, 4), dtype=torch.float32)
+    y0 = o_r0(x_tp)
+    y2 = o_r2(x_tp)
+    assert torch.equal(y0, torch.full((2, 4), 2.0))
+    assert torch.equal(y2, torch.full((2, 4), 2.0))
+    assert all_reduce_calls == [tp0_pg, tp1_pg]
+
+    # EP wrapper executes dispatch & combine all_to_all_single over EP subgroup only
+    lin_ep = TorchLinearAdapter(torch.eye(4, dtype=torch.float32) * 3.0)
+    ep_r0 = strat_r0.wrap_linear("experts", lin_ep)
+    assert ep_r0.process_group is ep_pg
+
+    x_ep = torch.ones((4, 4), dtype=torch.float32)
+    y_ep = ep_r0(x_ep)
+    assert torch.equal(y_ep, torch.full((4, 4), 3.0))
+    assert all_to_all_calls == [(ep_pg, (4, 4)), (ep_pg, (4, 4))]
+
+    # Safety guard: missing subgroup process_group when dist.is_initialized() must raise,
+    # never falling back to global group=None across DP replicas.
+    strat_unbound = AttentionDP(dp=2, attention_tp=2, moe_ep=4, rank=0)
+    monkeypatch.setattr(
+        dist, "new_group", lambda ranks: (_ for _ in ()).throw(RuntimeError("unexpected new_group"))
+    )
+    with pytest.raises(RuntimeError, match="new_group|process_group"):
+        strat_unbound.wrap_linear("o_proj", lin_tp)
+
+    from finfer.parallel import EPCollectiveLinear, RowParallelLinear, local_rank_sync_rule
+
+    unguarded_row = RowParallelLinear(
+        lin_tp, group_id=0, tp_size=2, rank=0, process_group=None, group_ranks=(0, 1)
+    )
+    with pytest.raises(RuntimeError, match="process_group"):
+        unguarded_row(x_tp)
+    unguarded_ep = EPCollectiveLinear(
+        lin_ep, group_id=2, ep_size=2, rank=0, process_group=None, group_ranks=(0, 1)
+    )
+    with pytest.raises(RuntimeError, match="process_group"):
+        unguarded_ep(x_ep)
+
+    # Local rank projection extracts co-scheduled TP peer schedules for Rust PyEngineCore
+    dp_tp_ep_r2 = AttentionDP(dp=2, attention_tp=2, moe_ep=4, rank=2)
+    projected = local_rank_sync_rule(dp_tp_ep_r2.export_sync_rule(), dp_tp_ep_r2.mesh)
+    assert [s.schedule_id for s in projected.schedules] == [2, 3]
+    assert all([p.group_id for p in s.phases] == [1, 2, 2, 1] for s in projected.schedules)
+
+
 def test_sync_rule_validation_detects_phase_order_deadlock() -> None:
     r0 = CollectiveSchedule(
         schedule_id=0,

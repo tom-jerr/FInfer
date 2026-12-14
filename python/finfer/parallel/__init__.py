@@ -6,6 +6,7 @@ from finfer.parallel.base import (
     EPCollectiveLinear,
     ParallelStrategy,
     RowParallelLinear,
+    local_rank_sync_rule,
     validate_sync_rule,
 )
 from finfer.parallel.mesh import CommGroupSpec, DeviceMesh
@@ -22,5 +23,6 @@ __all__ = [
     "RowParallelLinear",
     "SingleGPU",
     "TensorParallel",
+    "local_rank_sync_rule",
     "validate_sync_rule",
 ]

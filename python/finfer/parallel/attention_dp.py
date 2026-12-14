@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, Mapping
+
 import torch
 import torch.nn as nn
 
@@ -13,6 +15,7 @@ from finfer.parallel.base import (
     ColParallelLinear,
     EPCollectiveLinear,
     RowParallelLinear,
+    resolve_process_group,
     shard_tp_weight,
 )
 from finfer.parallel.mesh import CommGroupSpec, DeviceMesh
@@ -36,6 +39,7 @@ class AttentionDP:
         *,
         rank: int = 0,
         idle_policy: IdlePolicy = IdlePolicy.PARTICIPATE_WITH_ZERO_COUNT,
+        process_groups: Mapping[int, Any] | None = None,
     ) -> None:
         if dp < 1 or attention_tp < 1 or moe_ep < 1:
             raise ValueError(
@@ -54,6 +58,7 @@ class AttentionDP:
         self.moe_ep = int(moe_ep)
         self.rank = int(rank)
         self.idle_policy = idle_policy
+        self._process_groups: dict[int, Any] = dict(process_groups) if process_groups else {}
 
         self.dp_rank = self.rank // self.attention_tp
         self.tp_rank = self.rank % self.attention_tp
@@ -122,20 +127,30 @@ class AttentionDP:
     def wrap_linear(self, role: str, layer: nn.Module) -> nn.Module:
         if role in _EP_ROLES and self.moe_ep > 1:
             assert self._ep_group_id is not None
+            pg, ranks = resolve_process_group(
+                self.mesh, self._ep_group_id, self._process_groups
+            )
             return EPCollectiveLinear(
                 layer,
                 group_id=self._ep_group_id,
                 ep_size=self.moe_ep,
                 rank=self.ep_rank,
+                process_group=pg,
+                group_ranks=ranks,
             )
         if self.attention_tp > 1:
             assert self._tp_group_id is not None
             if role in _ROW_ROLES:
+                pg, ranks = resolve_process_group(
+                    self.mesh, self._tp_group_id, self._process_groups
+                )
                 return RowParallelLinear(
                     layer,
                     group_id=self._tp_group_id,
                     tp_size=self.attention_tp,
                     rank=self.tp_rank,
+                    process_group=pg,
+                    group_ranks=ranks,
                 )
             if role in _COL_ROLES:
                 return ColParallelLinear(
@@ -146,47 +161,54 @@ class AttentionDP:
                 )
         return layer
 
-    def export_sync_rule(self) -> SyncRule:
-        phases: list[CollectivePhase] = []
-        order = 0
-        if self._tp_group_id is not None:
-            phases.append(
-                CollectivePhase(
-                    group_id=self._tp_group_id, op=CollectiveKind.ALL_REDUCE, order=order
-                )
-            )
-            order += 1
-        if self._ep_group_id is not None:
-            phases.append(
-                CollectivePhase(
-                    group_id=self._ep_group_id, op=CollectiveKind.ALL_TO_ALL, order=order
-                )
-            )
-            order += 1
-            phases.append(
-                CollectivePhase(
-                    group_id=self._ep_group_id, op=CollectiveKind.ALL_TO_ALL, order=order
-                )
-            )
-            order += 1
-        if self._tp_group_id is not None:
-            phases.append(
-                CollectivePhase(
-                    group_id=self._tp_group_id, op=CollectiveKind.ALL_REDUCE, order=order
-                )
-            )
-            order += 1
+    def _group_id_for_rank(self, rank: int, role: str) -> int | None:
+        for g in self.mesh.groups_with_role(role):
+            if rank in g.ranks:
+                return g.group_id
+        return None
 
-        if not phases:
+    def export_sync_rule(self) -> SyncRule:
+        if self.attention_tp == 1 and self.moe_ep == 1:
             return SyncRule(schedules=())
 
-        num_scheds = self.dp if self.attention_tp == 1 else self.attention_tp
-        schedules = tuple(
-            CollectiveSchedule(
-                schedule_id=i,
-                idle_policy=self.idle_policy,
-                phases=tuple(phases),
+        schedules: list[CollectiveSchedule] = []
+        for rank in range(self.mesh.world_size):
+            tp_gid = self._group_id_for_rank(rank, "tp")
+            ep_gid = self._group_id_for_rank(rank, "ep")
+            phases: list[CollectivePhase] = []
+            order = 0
+            if tp_gid is not None:
+                phases.append(
+                    CollectivePhase(
+                        group_id=tp_gid, op=CollectiveKind.ALL_REDUCE, order=order
+                    )
+                )
+                order += 1
+            if ep_gid is not None:
+                phases.append(
+                    CollectivePhase(
+                        group_id=ep_gid, op=CollectiveKind.ALL_TO_ALL, order=order
+                    )
+                )
+                order += 1
+                phases.append(
+                    CollectivePhase(
+                        group_id=ep_gid, op=CollectiveKind.ALL_TO_ALL, order=order
+                    )
+                )
+                order += 1
+            if tp_gid is not None:
+                phases.append(
+                    CollectivePhase(
+                        group_id=tp_gid, op=CollectiveKind.ALL_REDUCE, order=order
+                    )
+                )
+                order += 1
+            schedules.append(
+                CollectiveSchedule(
+                    schedule_id=rank,
+                    idle_policy=self.idle_policy,
+                    phases=tuple(phases),
+                )
             )
-            for i in range(num_scheds)
-        )
-        return SyncRule(schedules=schedules)
+        return SyncRule(schedules=tuple(schedules))

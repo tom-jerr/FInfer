@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from collections import defaultdict, deque
+from typing import Any, Protocol, runtime_checkable
 
 import torch
 import torch.distributed as dist
@@ -81,7 +82,7 @@ class ColParallelLinear(nn.Module):
 
 
 class RowParallelLinear(nn.Module):
-    """Row-parallel linear wrapper executing/declaring `AllReduce` across TP ranks."""
+    """Row-parallel linear wrapper executing/declaring `AllReduce` across TP subgroup ranks."""
 
     def __init__(
         self,
@@ -90,24 +91,36 @@ class RowParallelLinear(nn.Module):
         group_id: int,
         tp_size: int,
         rank: int,
+        process_group: Any | None = None,
+        group_ranks: tuple[int, ...] = (),
     ) -> None:
         super().__init__()
         self.layer = layer
         self.group_id = int(group_id)
         self.tp_size = int(tp_size)
         self.rank = int(rank)
+        self.process_group = process_group
+        self.group_ranks = tuple(int(r) for r in group_ranks)
         self.parallel_role = "row"
         self.collective_op = CollectiveKind.ALL_REDUCE
 
     def forward(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         y = self.layer(x, out=out) if out is not None else self.layer(x)
         if self.tp_size > 1 and dist.is_available() and dist.is_initialized():
-            dist.all_reduce(y)
+            if (
+                self.process_group is None
+                and self.group_ranks
+                and len(self.group_ranks) < dist.get_world_size()
+            ):
+                raise RuntimeError(
+                    f"RowParallelLinear(group_id={self.group_id}) requires a subgroup process_group"
+                )
+            dist.all_reduce(y, group=self.process_group)
         return y
 
 
 class EPCollectiveLinear(nn.Module):
-    """Expert-parallel wrapper declaring `AllToAll` collective boundary."""
+    """Expert-parallel wrapper executing `AllToAll` over the EP subgroup `process_group`."""
 
     def __init__(
         self,
@@ -116,17 +129,108 @@ class EPCollectiveLinear(nn.Module):
         group_id: int,
         ep_size: int,
         rank: int,
+        process_group: Any | None = None,
+        group_ranks: tuple[int, ...] = (),
+        mode: str = "dispatch_combine",
     ) -> None:
         super().__init__()
+        if mode not in {"dispatch_combine", "dispatch", "combine"}:
+            raise ValueError(f"unsupported EPCollectiveLinear mode {mode!r}")
         self.layer = layer
         self.group_id = int(group_id)
         self.ep_size = int(ep_size)
         self.rank = int(rank)
+        self.process_group = process_group
+        self.group_ranks = tuple(int(r) for r in group_ranks)
+        self.mode = mode
         self.parallel_role = "ep"
         self.collective_op = CollectiveKind.ALL_TO_ALL
 
-    def forward(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-        return self.layer(x, out=out) if out is not None else self.layer(x)
+    def forward(
+        self,
+        x: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        input_split_sizes: list[int] | None = None,
+        output_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        if not (self.ep_size > 1 and dist.is_available() and dist.is_initialized()):
+            return self.layer(x, out=out) if out is not None else self.layer(x)
+
+        if (
+            self.process_group is None
+            and self.group_ranks
+            and len(self.group_ranks) < dist.get_world_size()
+        ):
+            raise RuntimeError(
+                f"EPCollectiveLinear(group_id={self.group_id}) requires a subgroup process_group"
+            )
+
+        if self.mode == "dispatch":
+            dispatched = torch.empty_like(x)
+            dist.all_to_all_single(
+                dispatched,
+                x,
+                output_split_sizes=output_split_sizes,
+                input_split_sizes=input_split_sizes,
+                group=self.process_group,
+            )
+            return dispatched
+
+        if self.mode == "combine":
+            combined = torch.empty_like(x)
+            dist.all_to_all_single(
+                combined,
+                x,
+                output_split_sizes=output_split_sizes,
+                input_split_sizes=input_split_sizes,
+                group=self.process_group,
+            )
+            if out is not None:
+                out.copy_(combined)
+                return out
+            return combined
+
+        dispatched = torch.empty_like(x)
+        dist.all_to_all_single(
+            dispatched,
+            x,
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+            group=self.process_group,
+        )
+        local_out = self.layer(dispatched)
+        combined = torch.empty_like(local_out)
+        dist.all_to_all_single(
+            combined,
+            local_out,
+            output_split_sizes=input_split_sizes,
+            input_split_sizes=output_split_sizes,
+            group=self.process_group,
+        )
+        if out is not None:
+            out.copy_(combined)
+            return out
+        return combined
+
+
+def resolve_process_group(
+    mesh: DeviceMesh,
+    group_id: int,
+    process_groups: dict[int, Any],
+) -> tuple[Any | None, tuple[int, ...]]:
+    """Resolves or lazily binds the `ProcessGroup` for `group_id` without falling back to global."""
+    group = mesh.group_for_id(group_id)
+    ranks = group.ranks if group is not None else ()
+    if group_id in process_groups:
+        return process_groups[group_id], ranks
+    if dist.is_available() and dist.is_initialized() and group is not None:
+        if len(ranks) == dist.get_world_size():
+            return None, ranks
+        pg = dist.new_group(list(ranks))
+        process_groups[group_id] = pg
+        return pg, ranks
+    return None, ranks
 
 
 @runtime_checkable
@@ -142,6 +246,26 @@ class ParallelStrategy(Protocol):
     def export_sync_rule(self) -> SyncRule: ...
 
 
+def _op_str(op: Any) -> str:
+    return str(op.value if hasattr(op, "value") else op)
+
+
+def local_rank_sync_rule(sync_rule: SyncRule, mesh: DeviceMesh) -> SyncRule:
+    """Projects a mesh-wide `SyncRule` to the local TP replica's co-scheduled schedules."""
+    schedules = list(sync_rule.schedules)
+    if not schedules or not mesh.groups or len(schedules) != mesh.world_size:
+        return sync_rule
+    tp_ranks: tuple[int, ...] = (mesh.rank,)
+    for g in mesh.groups_with_role("tp"):
+        if mesh.rank in g.ranks:
+            tp_ranks = g.ranks
+            break
+    by_id = {int(s.schedule_id): s for s in schedules}
+    if not all(r in by_id for r in tp_ranks):
+        return sync_rule
+    return SyncRule(schedules=tuple(by_id[r] for r in tp_ranks))
+
+
 def validate_sync_rule(sync_rule: SyncRule, mesh: DeviceMesh | None = None) -> None:
     """Statically validates `SyncRule` against cross-rank deadlock and unsafe `SkipWhenGroupIdle`."""
     schedules = list(sync_rule.schedules)
@@ -149,15 +273,7 @@ def validate_sync_rule(sync_rule: SyncRule, mesh: DeviceMesh | None = None) -> N
         return
 
     def _canonical(phases) -> list[tuple[int, int, str]]:
-        keys = [
-            (
-                int(p.order),
-                int(p.group_id),
-                str(p.op.value if hasattr(p.op, "value") else p.op),
-            )
-            for p in phases
-        ]
-        # Reject conflicting collective ops assigned to the same execution order within a schedule.
+        keys = [(int(p.order), int(p.group_id), _op_str(p.op)) for p in phases]
         by_order: dict[int, tuple[int, str]] = {}
         for order, gid, op in keys:
             prev = by_order.get(order)
@@ -169,14 +285,7 @@ def validate_sync_rule(sync_rule: SyncRule, mesh: DeviceMesh | None = None) -> N
         keys.sort()
         return keys
 
-    baseline = _canonical(schedules[0].phases)
-    for idx, sched in enumerate(schedules[1:], start=1):
-        candidate = _canonical(sched.phases)
-        if candidate != baseline:
-            raise ValueError(
-                f"cross-rank communicator deadlock / phase order mismatch on schedule[{idx}] "
-                f"(schedule_id={sched.schedule_id}): {candidate} != {baseline}"
-            )
+    canonical_by_idx = [_canonical(s.phases) for s in schedules]
 
     for sched in schedules:
         policy = (
@@ -193,3 +302,87 @@ def validate_sync_rule(sync_rule: SyncRule, mesh: DeviceMesh | None = None) -> N
                         f"unsafe SkipWhenGroupIdle on schedule_id={sched.schedule_id} "
                         f"for group_id={gid}: independent ranks may skip while peers execute"
                     )
+
+    if mesh is not None and mesh.groups and len(schedules) == mesh.world_size:
+        sched_by_rank = {int(s.schedule_id): s for s in schedules}
+        if set(sched_by_rank.keys()) != set(range(mesh.world_size)):
+            raise ValueError(
+                f"per-rank SyncRule schedule_ids {sorted(sched_by_rank)} != 0..{mesh.world_size}"
+            )
+
+        # 1. Verify every phase targets a declared group that contains that rank.
+        for r, sched in sched_by_rank.items():
+            for p in sched.phases:
+                gid = int(p.group_id)
+                group = mesh.group_for_id(gid)
+                if group is None:
+                    raise ValueError(
+                        f"schedule for rank {r} references unknown group_id={gid}"
+                    )
+                if r not in group.ranks:
+                    raise ValueError(
+                        f"schedule for rank {r} references group_id={gid} (ranks={group.ranks})"
+                    )
+
+        # 2. Verify all member ranks of every communicator group agree on (order, op).
+        for group in mesh.groups:
+            expected_group_phases: list[tuple[int, str]] | None = None
+            for r in group.ranks:
+                rank_group_phases = sorted(
+                    (int(p.order), _op_str(p.op))
+                    for p in sched_by_rank[r].phases
+                    if int(p.group_id) == group.group_id
+                )
+                if expected_group_phases is None:
+                    expected_group_phases = rank_group_phases
+                elif rank_group_phases != expected_group_phases:
+                    raise ValueError(
+                        f"cross-rank communicator deadlock / phase order mismatch in group_id={group.group_id} "
+                        f"on rank {r}: {rank_group_phases} != {expected_group_phases}"
+                    )
+
+        # 3. Collective-event DAG cycle check across overlapping groups.
+        nodes: set[tuple[int, int, str]] = set()
+        adj: dict[tuple[int, int, str], set[tuple[int, int, str]]] = defaultdict(set)
+        indeg: dict[tuple[int, int, str], int] = defaultdict(int)
+        for r, sched in sched_by_rank.items():
+            ordered = sorted(
+                sched.phases, key=lambda p: (int(p.order), int(p.group_id), _op_str(p.op))
+            )
+            occ_counts: dict[int, int] = defaultdict(int)
+            rank_events: list[tuple[int, int, str]] = []
+            for p in ordered:
+                gid = int(p.group_id)
+                occ = occ_counts[gid]
+                occ_counts[gid] = occ + 1
+                ev = (gid, occ, _op_str(p.op))
+                nodes.add(ev)
+                indeg.setdefault(ev, 0)
+                rank_events.append(ev)
+            for u, v in zip(rank_events, rank_events[1:]):
+                if v not in adj[u]:
+                    adj[u].add(v)
+                    indeg[v] += 1
+
+        queue = deque(n for n in nodes if indeg[n] == 0)
+        visited = 0
+        while queue:
+            u = queue.popleft()
+            visited += 1
+            for v in adj[u]:
+                indeg[v] -= 1
+                if indeg[v] == 0:
+                    queue.append(v)
+        if visited != len(nodes):
+            raise ValueError(
+                "cross-rank communicator deadlock: cyclic collective phase dependency detected"
+            )
+        return
+
+    baseline = canonical_by_idx[0]
+    for idx, candidate in enumerate(canonical_by_idx[1:], start=1):
+        if candidate != baseline:
+            raise ValueError(
+                f"cross-rank communicator deadlock / phase order mismatch on schedule[{idx}] "
+                f"(schedule_id={schedules[idx].schedule_id}): {candidate} != {baseline}"
+            )

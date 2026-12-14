@@ -11,7 +11,11 @@ from finfer.adapters.attention_flashinfer import FlashInferAttentionAdapter
 from finfer.adapters.base import AttentionAdapter
 from finfer.adapters.kv_store import KVStoreAdapter
 from finfer.adapters.sampler import SamplerAdapter
-from finfer.parallel.base import ParallelStrategy, validate_sync_rule
+from finfer.parallel.base import (
+    ParallelStrategy,
+    local_rank_sync_rule,
+    validate_sync_rule,
+)
 from finfer.parallel.single_gpu import SingleGPU
 from finfer.runtime.executor import Executor, GenerateOutput
 from finfer.runtime.kv_pool import KVPool
@@ -266,6 +270,7 @@ class EngineBuilder:
         # 2. Static SyncRule deadlock & SkipWhenGroupIdle check
         sync_rule = self.parallel.export_sync_rule()
         validate_sync_rule(sync_rule, mesh=self.parallel.mesh)
+        local_sync_rule = local_rank_sync_rule(sync_rule, self.parallel.mesh)
 
         # 3. Compute exact memory footprint & page count against RTX 4060 budget
         cfg = self.model.config
@@ -348,7 +353,7 @@ class EngineBuilder:
             recompute_cost_per_token=self.recompute_cost_per_token,
             cost_gate_enabled=self.cost_gate_enabled,
             states=state_specs,
-            sync_rule=sync_rule,
+            sync_rule=local_sync_rule,
             runtime_generation=1,
         )
         plan_ring = PlanRing(layout)

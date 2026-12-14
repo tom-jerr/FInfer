@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, Mapping
+
 import torch
 import torch.nn as nn
 
@@ -10,6 +12,7 @@ from finfer.parallel.base import (
     _ROW_ROLES,
     ColParallelLinear,
     RowParallelLinear,
+    resolve_process_group,
     shard_tp_weight,
 )
 from finfer.parallel.mesh import CommGroupSpec, DeviceMesh
@@ -31,12 +34,14 @@ class TensorParallel:
         *,
         rank: int = 0,
         idle_policy: IdlePolicy = IdlePolicy.SKIP_WHEN_GROUP_IDLE,
+        process_groups: Mapping[int, Any] | None = None,
     ) -> None:
         if tp < 1:
             raise ValueError(f"tp must be >= 1, got {tp}")
         self.tp = int(tp)
         self.rank = int(rank)
         self.idle_policy = idle_policy
+        self._process_groups: dict[int, Any] = dict(process_groups) if process_groups else {}
         groups = (
             (
                 CommGroupSpec(
@@ -66,7 +71,15 @@ class TensorParallel:
         if self.tp <= 1:
             return layer
         if role in _ROW_ROLES:
-            return RowParallelLinear(layer, group_id=0, tp_size=self.tp, rank=self.rank)
+            pg, ranks = resolve_process_group(self.mesh, 0, self._process_groups)
+            return RowParallelLinear(
+                layer,
+                group_id=0,
+                tp_size=self.tp,
+                rank=self.rank,
+                process_group=pg,
+                group_ranks=ranks,
+            )
         if role in _COL_ROLES:
             return ColParallelLinear(layer, group_id=0, tp_size=self.tp, rank=self.rank)
         return layer
