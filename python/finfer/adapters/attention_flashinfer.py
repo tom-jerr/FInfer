@@ -18,6 +18,7 @@ class FlashInferAttentionAdapter:
     """Thin FlashInfer 0.7.7 paged Prefill/Decode adapter with zero per-step allocation."""
 
     supported_page_sizes: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
+    supports_cuda_graph: bool = True
 
     def __init__(
         self,
@@ -56,11 +57,15 @@ class FlashInferAttentionAdapter:
         self._native_batch_invariant = False
         self._use_fa2_deterministic = False
         self._active_batch = 0
+        self._active_bucket_batch = 0
         self._total_pages = 0
         self._active_pin_slot = 0
         self._is_prefill = False
         self._needs_plan = False
         self._last_kv_pool: KVPool | None = None
+        self._decode_wrappers: dict[int, flashinfer.BatchDecodeWithPagedKVCacheWrapper] = {}
+        self._decode_indptr_bufs: dict[int, torch.Tensor] = {}
+        self._decode_last_page_len_bufs: dict[int, torch.Tensor] = {}
         self.last_kv_last_page_len_host: torch.Tensor = torch.empty(
             0, dtype=torch.int32
         )
@@ -181,6 +186,9 @@ class FlashInferAttentionAdapter:
             paged_kv_last_page_len_buffer=self._decode_kv_last_page_len_buf,
             batch_invariant=self._native_batch_invariant,
         )
+        self._decode_indptr_bufs[self._max_batch] = self._decode_kv_indptr_buf
+        self._decode_last_page_len_bufs[self._max_batch] = self._decode_kv_last_page_len_buf
+        self._decode_wrappers[self._max_batch] = self._decode_wrapper
 
         self._decode_q_buf: torch.Tensor | None = None
         self._decode_out_buf: torch.Tensor | None = None
@@ -204,16 +212,48 @@ class FlashInferAttentionAdapter:
             device=self.device,
         )
 
-    def _plan_current(self, kv_pool: KVPool) -> None:
+    def _get_decode_wrapper(
+        self, bucket_batch: int
+    ) -> flashinfer.BatchDecodeWithPagedKVCacheWrapper:
+        b = int(bucket_batch)
+        w = self._decode_wrappers.get(b)
+        if w is not None:
+            return w
+        indptr_buf = torch.zeros(b + 1, dtype=torch.int32, device=self.device)
+        last_buf = torch.zeros(b, dtype=torch.int32, device=self.device)
+        w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            self._float_workspace_buffer,
+            kv_layout=self.kv_layout,
+            use_cuda_graph=True,
+            use_tensor_cores=True,
+            paged_kv_indptr_buffer=indptr_buf,
+            paged_kv_indices_buffer=self._decode_kv_indices_buf,
+            paged_kv_last_page_len_buffer=last_buf,
+            batch_invariant=self._native_batch_invariant,
+        )
+        self._decode_indptr_bufs[b] = indptr_buf
+        self._decode_last_page_len_bufs[b] = last_buf
+        self._decode_wrappers[b] = w
+        return w
+
+    def _plan_current(
+        self, kv_pool: KVPool, meta: PagedMetadataWorkspace | None = None
+    ) -> None:
         assert self._max_batch is not None
         assert self._num_qo_heads is not None
+        m = self._meta if meta is None else meta
         pin_slot = self._active_pin_slot
-        kv_indptr_h = self._meta.kv_indptr_h[pin_slot, : self._max_batch + 1]
-        kv_last_page_len_h = self._meta.kv_last_page_len_h[pin_slot, : self._max_batch]
-        kv_indices_d = self._meta.kv_indices_gpu[: self._total_pages]
+        bucket_b = self._active_bucket_batch if self._active_bucket_batch > 0 else self._max_batch
+        kv_indptr_h = m.kv_indptr_h[
+            pin_slot, : (self._max_batch + 1 if self._is_prefill else bucket_b + 1)
+        ]
+        kv_last_page_len_h = m.kv_last_page_len_h[
+            pin_slot, : (self._max_batch if self._is_prefill else bucket_b)
+        ]
+        kv_indices_d = m.kv_indices_gpu[: self._total_pages]
 
         if self._is_prefill:
-            qo_indptr_h = self._meta.qo_indptr_h[pin_slot, : self._max_batch + 1]
+            qo_indptr_h = m.qo_indptr_h[pin_slot, : self._max_batch + 1]
             self._prefill_wrapper.plan(
                 qo_indptr_h,
                 kv_indptr_h,
@@ -230,7 +270,8 @@ class FlashInferAttentionAdapter:
                 disable_split_kv=self._use_fa2_deterministic,
             )
         else:
-            self._decode_wrapper.plan(
+            wrapper = self._get_decode_wrapper(bucket_b)
+            wrapper.plan(
                 kv_indptr_h,
                 kv_indices_d,
                 kv_last_page_len_h,
@@ -243,17 +284,55 @@ class FlashInferAttentionAdapter:
                 kv_data_type=kv_pool.dtype,
                 disable_split_kv=self._use_fa2_deterministic,
             )
-        self._meta.record_slot(pin_slot)
+        m.record_slot(pin_slot)
         self._needs_plan = False
 
-    def prepare(self, plan_view: PlanView, kv_pool: KVPool) -> None:
+    def prepare_graph_capture(self, kv_pool: KVPool, bucket_batch: int) -> None:
+        """Plans a fixed-bucket decode wrapper with dummy scratch-page entries for graph capture."""
+        b = int(bucket_batch)
+        assert self._num_qo_heads is not None
+        kv_indptr_h = torch.arange(0, b + 1, dtype=torch.int32)
+        kv_last_page_len_h = torch.ones(b, dtype=torch.int32)
+        self._meta.kv_indices_gpu[:b].fill_(int(kv_pool.scratch_page_id))
+        kv_indices_d = self._meta.kv_indices_gpu[:b]
+
+        self._is_prefill = False
+        self._active_batch = b
+        self._active_bucket_batch = b
+        self._total_pages = b
+        self._last_kv_pool = kv_pool
+        wrapper = self._get_decode_wrapper(b)
+        wrapper.plan(
+            kv_indptr_h,
+            kv_indices_d,
+            kv_last_page_len_h,
+            num_qo_heads=self._num_qo_heads,
+            num_kv_heads=kv_pool.num_kv_heads,
+            head_dim=kv_pool.head_dim,
+            page_size=kv_pool.page_size,
+            pos_encoding_mode="NONE",
+            q_data_type=kv_pool.dtype,
+            kv_data_type=kv_pool.dtype,
+            disable_split_kv=self._use_fa2_deterministic,
+        )
+        self._needs_plan = False
+
+    def prepare(
+        self,
+        plan_view: PlanView,
+        kv_pool: KVPool,
+        *,
+        pad_to_batch: int | None = None,
+        shared_meta: tuple[PagedMetadataWorkspace, int, int] | None = None,
+    ) -> None:
         """Prepares host CSR metadata without GPU->CPU sync and runs wrapper ``plan()``."""
         if not self._initialized:
             self.configure(
                 max_batch=kv_pool.max_batch,
                 max_pages=max(
                     kv_pool.num_pages, kv_pool.max_batch * kv_pool.max_pages_per_req
-                ),
+                )
+                + kv_pool.max_batch,
                 num_kv_heads=kv_pool.num_kv_heads,
                 head_dim=kv_pool.head_dim,
                 page_size=kv_pool.page_size,
@@ -284,7 +363,7 @@ class FlashInferAttentionAdapter:
                 f"plan_view.num_tokens {plan_view.num_tokens} exceeds fixed max_total_num_rows {self.max_total_num_rows}"
             )
 
-        if int(plan_view.num_requests) > 0:
+        if int(plan_view.num_requests) > 0 and shared_meta is None:
             page_size = kv_pool.page_size
             total_pages_needed = sum(
                 (int(seq_len) + page_size - 1) // page_size
@@ -295,30 +374,54 @@ class FlashInferAttentionAdapter:
                     f"total_pages {total_pages_needed} exceeds fixed wrapper max_pages {self._max_pages}"
                 )
 
+        bucket_batch = (
+            self._max_batch
+            if (is_prefill or pad_to_batch is None)
+            else int(pad_to_batch)
+        )
+        scratch = (
+            kv_pool.scratch_page_id
+            if (not is_prefill and pad_to_batch is not None)
+            else None
+        )
+
         self._is_prefill = is_prefill
         self._last_kv_pool = kv_pool
-        active_batch, total_pages, pin_slot = self._meta.prepare_kv_metadata(
-            plan_view,
-            kv_pool,
-            pad_to_batch=self._max_batch,
-            include_qo=self._is_prefill,
-            copy_kv_meta_to_gpu=False,
-            auto_record_slot=False,
-        )
-        self._active_batch = active_batch
+        self._active_bucket_batch = bucket_batch
+
+        if shared_meta is not None:
+            meta_ws, total_pages, pin_slot = shared_meta
+            active_batch = int(plan_view.num_requests)
+            if total_pages > self._max_pages:
+                raise ValueError(
+                    f"total_pages {total_pages} exceeds fixed wrapper max_pages {self._max_pages}"
+                )
+        else:
+            meta_ws = self._meta
+            active_batch, total_pages, pin_slot = meta_ws.prepare_kv_metadata(
+                plan_view,
+                kv_pool,
+                pad_to_batch=bucket_batch,
+                include_qo=self._is_prefill,
+                copy_kv_meta_to_gpu=False,
+                auto_record_slot=False,
+                scratch_page_id=scratch,
+            )
+
+        self._active_batch = bucket_batch if scratch is not None else active_batch
         self._total_pages = total_pages
         self._active_pin_slot = pin_slot
-        self.last_kv_last_page_len_host = self._meta.kv_last_page_len_h[
+        self.last_kv_last_page_len_host = meta_ws.kv_last_page_len_h[
             pin_slot, :active_batch
         ]
 
         if active_batch == 0:
-            self._meta.record_slot(pin_slot)
+            meta_ws.record_slot(pin_slot)
             self._needs_plan = False
             return
 
         if self._num_qo_heads is not None:
-            self._plan_current(kv_pool)
+            self._plan_current(kv_pool, meta_ws)
         else:
             self._needs_plan = True
 
@@ -348,14 +451,18 @@ class FlashInferAttentionAdapter:
             return out
 
         assert self._max_batch is not None
-        if self._active_batch == self._max_batch:
-            self._decode_wrapper.run(q, layer_kv, out=out)
+        bucket_b = self._active_bucket_batch if self._active_bucket_batch > 0 else self._max_batch
+        wrapper = self._get_decode_wrapper(bucket_b)
+        if q.shape[0] == bucket_b and out.shape[0] == bucket_b:
+            wrapper.run(q, layer_kv, out=out)
             return out
 
         assert self._decode_q_buf is not None and self._decode_out_buf is not None
         self._decode_q_buf[: self._active_batch].copy_(q)
-        self._decode_wrapper.run(
-            self._decode_q_buf, layer_kv, out=self._decode_out_buf
+        wrapper.run(
+            self._decode_q_buf[:bucket_b],
+            layer_kv,
+            out=self._decode_out_buf[:bucket_b],
         )
         out.copy_(self._decode_out_buf[: self._active_batch])
         return out

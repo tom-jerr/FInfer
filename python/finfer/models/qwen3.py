@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import flashinfer
 from safetensors import safe_open
 import torch
 import torch.nn as nn
@@ -50,12 +51,9 @@ class _Qwen3Layer(nn.Module):
         post_attention_layernorm_weight: torch.Tensor,
         q_norm_weight: torch.Tensor,
         k_norm_weight: torch.Tensor,
-        q_proj: nn.Module,
-        k_proj: nn.Module,
-        v_proj: nn.Module,
+        qkv_proj: nn.Module,
         o_proj: nn.Module,
-        gate_proj: nn.Module,
-        up_proj: nn.Module,
+        gate_up_proj: nn.Module,
         down_proj: nn.Module,
     ) -> None:
         super().__init__()
@@ -65,12 +63,9 @@ class _Qwen3Layer(nn.Module):
         )
         self.register_buffer("q_norm_weight", q_norm_weight, persistent=False)
         self.register_buffer("k_norm_weight", k_norm_weight, persistent=False)
-        self.q_proj = q_proj
-        self.k_proj = k_proj
-        self.v_proj = v_proj
+        self.qkv_proj = qkv_proj
         self.o_proj = o_proj
-        self.gate_proj = gate_proj
-        self.up_proj = up_proj
+        self.gate_up_proj = gate_up_proj
         self.down_proj = down_proj
 
 
@@ -137,6 +132,9 @@ class Qwen3:
         # Pre-allocated scratch buffers grown lazily if needed during warmup.
         self._input_ids_buf: torch.Tensor | None = None
         self._attn_out_buf: torch.Tensor | None = None
+        self._q_buf: torch.Tensor | None = None
+        self._k_buf: torch.Tensor | None = None
+        self._v_buf: torch.Tensor | None = None
 
     def _load_eos_token_ids(self, raw_cfg: dict[str, Any]) -> tuple[int, ...]:
         gen_cfg_path = self.model_path / "generation_config.json"
@@ -275,6 +273,17 @@ class Qwen3:
             b = raw_tensors.pop(f"{prefix}.{role}.bias", None)
             return strat.wrap_linear(role, TorchLinearAdapter(w, bias=b))
 
+        def _fused_linear(prefix: str, roles: tuple[str, ...], fused_role: str) -> nn.Module:
+            ws = [raw_tensors.pop(f"{prefix}.{r}.weight") for r in roles]
+            bs = [raw_tensors.pop(f"{prefix}.{r}.bias", None) for r in roles]
+            fused_w = torch.cat(ws, dim=0).contiguous()
+            fused_b = (
+                torch.cat([b for b in bs if b is not None], dim=0).contiguous()
+                if all(b is not None for b in bs)
+                else None
+            )
+            return strat.wrap_linear(fused_role, TorchLinearAdapter(fused_w, bias=fused_b))
+
         layers: list[_Qwen3Layer] = []
         for idx in range(self.config.num_hidden_layers):
             lp = f"model.layers.{idx}"
@@ -286,12 +295,13 @@ class Qwen3:
                     ),
                     q_norm_weight=raw_tensors.pop(f"{lp}.self_attn.q_norm.weight"),
                     k_norm_weight=raw_tensors.pop(f"{lp}.self_attn.k_norm.weight"),
-                    q_proj=_linear(f"{lp}.self_attn", "q_proj"),
-                    k_proj=_linear(f"{lp}.self_attn", "k_proj"),
-                    v_proj=_linear(f"{lp}.self_attn", "v_proj"),
+                    qkv_proj=_fused_linear(
+                        f"{lp}.self_attn", ("q_proj", "k_proj", "v_proj"), "qkv_proj"
+                    ),
                     o_proj=_linear(f"{lp}.self_attn", "o_proj"),
-                    gate_proj=_linear(f"{lp}.mlp", "gate_proj"),
-                    up_proj=_linear(f"{lp}.mlp", "up_proj"),
+                    gate_up_proj=_fused_linear(
+                        f"{lp}.mlp", ("gate_proj", "up_proj"), "gate_up_proj"
+                    ),
                     down_proj=_linear(f"{lp}.mlp", "down_proj"),
                 )
             )
@@ -305,6 +315,15 @@ class Qwen3:
         self._attn_out_buf = torch.zeros(
             (cap, self.num_qo_heads, self.head_dim), dtype=self.dtype, device=self.device
         )
+        self._q_buf = torch.zeros(
+            (cap, self.num_qo_heads, self.head_dim), dtype=self.dtype, device=self.device
+        )
+        self._k_buf = torch.zeros(
+            (cap, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.device
+        )
+        self._v_buf = torch.zeros(
+            (cap, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.device
+        )
 
     def _stage_input_ids(self, plan_view: PlanView, nnz: int) -> torch.Tensor:
         if self._input_ids_buf is None or self._input_ids_buf.numel() < nnz:
@@ -313,14 +332,122 @@ class Qwen3:
         buf.copy_(plan_view.token_ids[:nnz], non_blocking=True)
         return buf
 
-    def _get_attn_out_buf(self, nnz: int) -> torch.Tensor:
+    def _get_qkv_attn_bufs(
+        self, nnz: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if self._attn_out_buf is None or self._attn_out_buf.shape[0] < nnz:
-            self._attn_out_buf = torch.zeros(
-                (nnz, self.num_qo_heads, self.head_dim), dtype=self.dtype, device=self.device
-            )
-        return self._attn_out_buf[:nnz]
+            self.allocate_scratch(nnz)
+        assert (
+            self._q_buf is not None
+            and self._k_buf is not None
+            and self._v_buf is not None
+            and self._attn_out_buf is not None
+        )
+        return (
+            self._q_buf[:nnz],
+            self._k_buf[:nnz],
+            self._v_buf[:nnz],
+            self._attn_out_buf[:nnz],
+        )
 
-    @torch.inference_mode()
+    def _forward_transformer_layers(
+        self,
+        ids_gpu: torch.Tensor,
+        nnz: int,
+        kv_pool: KVPool,
+        attention_adapter: AttentionAdapter,
+        kv_store_adapter: KVStoreAdapterProtocol,
+        plan_view: PlanView | None,
+        *,
+        graph_batch: int | None = None,
+    ) -> torch.Tensor:
+        assert self.embed_tokens is not None
+        assert self.final_norm_weight is not None
+
+        norm = self.norm_adapter
+        eps = self.config.rms_norm_eps
+        num_layers = len(self.layers)
+        q_size = self.num_qo_heads * self.head_dim
+        kv_size = self.num_kv_heads * self.head_dim
+
+        residual = F.embedding(ids_gpu, self.embed_tokens)
+        hidden = norm.rmsnorm(residual, self.layers[0].input_layernorm_weight, eps)
+        q_buf, k_buf, v_buf, attn_out = self._get_qkv_attn_bufs(nnz)
+
+        for layer_idx, layer in enumerate(self.layers):
+            qkv = layer.qkv_proj(hidden)
+            q_view, k_view, v_view = qkv.split([q_size, kv_size, kv_size], dim=-1)
+
+            norm.rmsnorm(
+                q_view.view(nnz, self.num_qo_heads, self.head_dim),
+                layer.q_norm_weight,
+                eps,
+                out=q_buf,
+            )
+            norm.rmsnorm(
+                k_view.view(nnz, self.num_kv_heads, self.head_dim),
+                layer.k_norm_weight,
+                eps,
+                out=k_buf,
+            )
+            v_buf.copy_(v_view.view(nnz, self.num_kv_heads, self.head_dim))
+
+            if graph_batch is not None:
+                kv_store_adapter.append_kv(
+                    q_buf,
+                    k_buf,
+                    v_buf,
+                    None,
+                    kv_pool,
+                    layer_idx,
+                    apply_rope=True,
+                    graph_batch=graph_batch,
+                )
+            else:
+                kv_store_adapter.append_kv(
+                    q_buf, k_buf, v_buf, plan_view, kv_pool, layer_idx, apply_rope=True
+                )
+            attention_adapter.forward(q_buf, k_buf, v_buf, kv_pool, layer_idx, attn_out)
+
+            o = layer.o_proj(attn_out.view(nnz, q_size))
+            norm.fused_add_rmsnorm(o, residual, layer.post_attention_layernorm_weight, eps)
+
+            act = flashinfer.activation.silu_and_mul(layer.gate_up_proj(o))
+            mlp_out = layer.down_proj(act)
+            next_norm_w = (
+                self.layers[layer_idx + 1].input_layernorm_weight
+                if layer_idx + 1 < num_layers
+                else self.final_norm_weight
+            )
+            norm.fused_add_rmsnorm(mlp_out, residual, next_norm_w, eps)
+            hidden = mlp_out
+
+        return hidden
+
+    @torch.no_grad()
+    def forward_step_decode_graph(
+        self,
+        bucket_batch: int,
+        input_ids_buf: torch.Tensor,
+        logits_out_buf: torch.Tensor,
+        kv_pool: KVPool,
+        attention_adapter: AttentionAdapter,
+        kv_store_adapter: KVStoreAdapterProtocol,
+    ) -> None:
+        """Executes a fixed-shape decode pass over pre-allocated buffers for CUDA Graph capture."""
+        assert self.lm_head is not None
+        hidden = self._forward_transformer_layers(
+            input_ids_buf,
+            bucket_batch,
+            kv_pool,
+            attention_adapter,
+            kv_store_adapter,
+            None,
+            graph_batch=bucket_batch,
+        )
+        logits_out_buf.copy_(self.lm_head(hidden))
+
+    @torch.no_grad()
     def forward_step(
         self,
         plan_view: PlanView,
@@ -350,36 +477,15 @@ class Qwen3:
         else:
             ids_gpu = input_ids.to(device=self.device, dtype=torch.int64, non_blocking=True)
 
-        norm = self.norm_adapter
-        eps = self.config.rms_norm_eps
-        num_layers = len(self.layers)
-
-        residual = F.embedding(ids_gpu, self.embed_tokens)
-        hidden = norm.rmsnorm(residual, self.layers[0].input_layernorm_weight, eps)
-        attn_out = self._get_attn_out_buf(nnz)
-
-        for layer_idx, layer in enumerate(self.layers):
-            q = layer.q_proj(hidden).view(nnz, self.num_qo_heads, self.head_dim)
-            k = layer.k_proj(hidden).view(nnz, self.num_kv_heads, self.head_dim)
-            v = layer.v_proj(hidden).view(nnz, self.num_kv_heads, self.head_dim)
-
-            norm.rmsnorm(q, layer.q_norm_weight, eps, out=q)
-            norm.rmsnorm(k, layer.k_norm_weight, eps, out=k)
-
-            kv_store_adapter.append_kv(q, k, v, plan_view, kv_pool, layer_idx, apply_rope=True)
-            attention_adapter.forward(q, k, v, kv_pool, layer_idx, attn_out)
-
-            o = layer.o_proj(attn_out.view(nnz, self.num_qo_heads * self.head_dim))
-            norm.fused_add_rmsnorm(o, residual, layer.post_attention_layernorm_weight, eps)
-
-            mlp_out = layer.down_proj(F.silu(layer.gate_proj(o)) * layer.up_proj(o))
-            next_norm_w = (
-                self.layers[layer_idx + 1].input_layernorm_weight
-                if layer_idx + 1 < num_layers
-                else self.final_norm_weight
-            )
-            norm.fused_add_rmsnorm(mlp_out, residual, next_norm_w, eps)
-            hidden = mlp_out
+        hidden = self._forward_transformer_layers(
+            ids_gpu,
+            nnz,
+            kv_pool,
+            attention_adapter,
+            kv_store_adapter,
+            plan_view,
+            graph_batch=None,
+        )
 
         if return_all_logits or (plan_view.is_decode and nnz == batch_size):
             selected = hidden

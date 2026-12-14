@@ -44,6 +44,7 @@ class _RequestState:
     temperature: float
     top_k: int
     top_p: float
+    ignore_eos: bool = False
     token_ids: list[int] = field(default_factory=list)
     finished: bool = False
     cancelled: bool = False
@@ -56,6 +57,9 @@ class _RequestState:
             finished=self.finished,
             cancelled=self.cancelled,
         )
+
+
+_DEFAULT_DECODE_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
 
 
 class Executor:
@@ -71,6 +75,8 @@ class Executor:
         attention: AttentionAdapter,
         kv_store: KVStoreAdapterProtocol,
         sampler: SamplerAdapter,
+        enable_cuda_graph: bool = True,
+        cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
     ) -> None:
         self.runtime_config = runtime_config
         self.plan_ring = plan_ring  # Kept alive for the entire lifetime of PyEngineCore.
@@ -104,6 +110,91 @@ class Executor:
             self._max_batch, dtype=torch.int64, device=kv_pool.device
         )
 
+        raw_buckets = _DEFAULT_DECODE_BUCKETS if cuda_graph_buckets is None else tuple(cuda_graph_buckets)
+        buckets = sorted({int(b) for b in raw_buckets if 1 <= int(b) <= self._max_batch})
+        if self._max_batch not in buckets:
+            buckets.append(self._max_batch)
+            buckets.sort()
+        self._cuda_graph_buckets: tuple[int, ...] = tuple(buckets)
+        self.enable_cuda_graph = bool(enable_cuda_graph)
+        self._decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._graph_input_ids: dict[int, torch.Tensor] = {}
+        self._graph_logits: dict[int, torch.Tensor] = {}
+        self._graph_pool = None
+
+        if (
+            self.enable_cuda_graph
+            and kv_pool.device.type == "cuda"
+            and bool(getattr(attention, "supports_cuda_graph", False))
+            and hasattr(model, "forward_step_decode_graph")
+            and bool(getattr(model, "_weights_loaded", False))
+            and hasattr(kv_store, "prepare_graph_capture")
+            and hasattr(attention, "prepare_graph_capture")
+        ):
+            self._capture_decode_graphs()
+
+    @torch.no_grad()
+    def _capture_decode_graphs(self) -> None:
+        device = self.kv_pool.device
+        vocab_size = int(self.model.config.vocab_size)
+        dtype = self.model.dtype
+        with torch.cuda.device(device):
+            self._graph_pool = torch.cuda.graph_pool_handle()
+            cap_stream = torch.cuda.Stream(device=device)
+            cap_stream.wait_stream(torch.cuda.current_stream(device=device))
+            for b in self._cuda_graph_buckets:
+                inp = torch.zeros(b, dtype=torch.int64, device=device)
+                out_logits = torch.zeros((b, vocab_size), dtype=dtype, device=device)
+                with torch.cuda.stream(cap_stream):
+                    self.kv_store.prepare_graph_capture(self.kv_pool, b)  # type: ignore[attr-defined]
+                    self.attention.prepare_graph_capture(self.kv_pool, b)  # type: ignore[attr-defined]
+                    for _ in range(2):
+                        self.model.forward_step_decode_graph(  # type: ignore[attr-defined]
+                            b, inp, out_logits, self.kv_pool, self.attention, self.kv_store
+                        )
+                cap_stream.synchronize()
+
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.stream(cap_stream):
+                    self.kv_store.prepare_graph_capture(self.kv_pool, b)  # type: ignore[attr-defined]
+                    self.attention.prepare_graph_capture(self.kv_pool, b)  # type: ignore[attr-defined]
+                with torch.cuda.graph(g, pool=self._graph_pool, stream=cap_stream):
+                    self.model.forward_step_decode_graph(  # type: ignore[attr-defined]
+                        b, inp, out_logits, self.kv_pool, self.attention, self.kv_store
+                    )
+                cap_stream.synchronize()
+                self._graph_input_ids[b] = inp
+                self._graph_logits[b] = out_logits
+                self._decode_graphs[b] = g
+            torch.cuda.current_stream(device=device).wait_stream(cap_stream)
+            if hasattr(self.kv_store, "_prepared_key"):
+                self.kv_store._prepared_key = None
+
+    def _pick_decode_bucket(self, batch_size: int, plan_view) -> int | None:
+        if (
+            not self._decode_graphs
+            or not plan_view.is_decode
+            or batch_size <= 0
+            or int(plan_view.num_tokens) != batch_size
+        ):
+            return None
+        chosen: int | None = None
+        for b in self._cuda_graph_buckets:
+            if b >= batch_size:
+                chosen = b
+                break
+        if chosen is None or chosen not in self._decode_graphs:
+            return None
+        max_pages = getattr(self.attention, "_max_pages", None)
+        if max_pages is not None:
+            pad_slots = chosen - batch_size
+            if pad_slots > 0:
+                ps = self.kv_pool.page_size
+                used_pages = sum((int(s) + ps - 1) // ps for s in plan_view.seq_lens.tolist())
+                if used_pages + pad_slots > int(max_pages):
+                    return None
+        return chosen
+
     def submit(
         self,
         prompt_ids: list[int],
@@ -114,6 +205,7 @@ class Executor:
         temperature: float = 0.0,
         top_k: int = -1,
         top_p: float = 1.0,
+        ignore_eos: bool = False,
     ) -> tuple[int, int, int]:
         """Submits a request and returns ``(req_id, slot, generation)``."""
         prompt = [int(t) for t in prompt_ids]
@@ -140,6 +232,7 @@ class Executor:
             temperature=float(temperature),
             top_k=int(top_k),
             top_p=float(top_p),
+            ignore_eos=bool(ignore_eos),
         )
         self._requests[req_id] = rec
         self._active_by_slot[(int(slot), int(gen))] = req_id
@@ -166,6 +259,12 @@ class Executor:
         first_cfg = (recs[0].temperature, recs[0].top_k, recs[0].top_p)
         uniform = all((r.temperature, r.top_k, r.top_p) == first_cfg for r in recs)
         if uniform:
+            temp, tk, tp = first_cfg
+            if temp <= 0.0 or tk == 1:
+                toks = self.sampler.sample(
+                    logits, None, None, temperature=temp, top_k=tk, top_p=tp
+                )
+                return [int(t) for t in toks.tolist()]
             for i, rec in enumerate(recs):
                 self._seed_pin[i] = rec.seed
             self._seed_gpu[:n].copy_(self._seed_pin[:n], non_blocking=True)
@@ -173,42 +272,76 @@ class Executor:
                 logits,
                 self._seed_gpu[:n],
                 seq_lens,
-                temperature=first_cfg[0],
-                top_k=first_cfg[1],
-                top_p=first_cfg[2],
+                temperature=temp,
+                top_k=tk,
+                top_p=tp,
             )
             return [int(t) for t in toks.tolist()]
 
         out: list[int] = []
         for i, rec in enumerate(recs):
-            self._seed_pin[i] = rec.seed
-            self._seed_gpu[i : i + 1].copy_(self._seed_pin[i : i + 1], non_blocking=True)
-            tok = self.sampler.sample(
-                logits[i : i + 1],
-                self._seed_gpu[i : i + 1],
-                seq_lens[i : i + 1],
-                temperature=rec.temperature,
-                top_k=rec.top_k,
-                top_p=rec.top_p,
-            )
+            if rec.temperature <= 0.0 or rec.top_k == 1:
+                tok = self.sampler.sample(
+                    logits[i : i + 1],
+                    None,
+                    None,
+                    temperature=rec.temperature,
+                    top_k=rec.top_k,
+                    top_p=rec.top_p,
+                )
+            else:
+                self._seed_pin[i] = rec.seed
+                self._seed_gpu[i : i + 1].copy_(self._seed_pin[i : i + 1], non_blocking=True)
+                tok = self.sampler.sample(
+                    logits[i : i + 1],
+                    self._seed_gpu[i : i + 1],
+                    seq_lens[i : i + 1],
+                    temperature=rec.temperature,
+                    top_k=rec.top_k,
+                    top_p=rec.top_p,
+                )
             out.append(int(tok[0].item()))
         return out
 
-    def step(self, epoch: int = 0) -> bool:
-        """Schedules, executes, samples, and completes one step. Returns ``False`` if idle."""
+    @torch.no_grad()
+    def step_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:
+        """Schedules, executes, samples, completes one step, and returns emitted tokens (or ``None`` if idle)."""
         hdr = self.core.schedule_step(int(epoch))
         if hdr is None:
-            return False
+            return None
 
         ring_slot, step_id, _step_mode, num_requests, _num_tokens, _npd, _nso = hdr
         plan_view = self.plan_ring.view(ring_slot, hdr)
 
         self.kv_store.apply_page_deltas(plan_view, self.kv_pool)
-        self.attention.prepare(plan_view, self.kv_pool)
-
-        logits = self.model.forward_step(
-            plan_view, self.kv_pool, self.attention, self.kv_store
-        )
+        bucket = self._pick_decode_bucket(int(num_requests), plan_view)
+        shared_meta = None
+        if hasattr(self.kv_store, "prepare"):
+            self.kv_store.prepare(plan_view, self.kv_pool, pad_to_batch=bucket)  # type: ignore[attr-defined]
+            if bucket is not None and hasattr(self.kv_store, "_meta"):
+                shared_meta = (
+                    self.kv_store._meta,  # type: ignore[attr-defined]
+                    self.kv_store._prepared_total_pages,  # type: ignore[attr-defined]
+                    self.kv_store._prepared_pin_slot,  # type: ignore[attr-defined]
+                )
+        if bucket is not None:
+            self.attention.prepare(
+                plan_view,
+                self.kv_pool,
+                pad_to_batch=bucket,  # type: ignore[call-arg]
+                shared_meta=shared_meta,  # type: ignore[call-arg]
+            )
+            n_req = int(num_requests)
+            self._graph_input_ids[bucket][:n_req].copy_(
+                plan_view.token_ids[:n_req], non_blocking=True
+            )
+            self._decode_graphs[bucket].replay()
+            logits = self._graph_logits[bucket][:n_req]
+        else:
+            self.attention.prepare(plan_view, self.kv_pool)
+            logits = self.model.forward_step(
+                plan_view, self.kv_pool, self.attention, self.kv_store
+            )
 
         req_slots = plan_view.req_slots.tolist()
         req_gens = plan_view.req_generations.tolist()
@@ -228,25 +361,34 @@ class Executor:
             if rec.max_new_tokens == 0:
                 sampled_list[idx] = 0
                 continue
-            if sampled_list[idx] in self.eos_token_ids:
+            if not rec.ignore_eos and sampled_list[idx] in self.eos_token_ids:
                 eos_mask |= 1 << idx
 
         emitted = self.core.complete_step(step_id, sampled_list, eos_mask)
+        emitted_out: list[tuple[int, int, bool]] = []
         for req_id, tok_id, fin_flag in emitted:
-            rec = self._requests[int(req_id)]
+            rid = int(req_id)
+            tid = int(tok_id)
+            fin = bool(fin_flag)
+            rec = self._requests[rid]
             if rec.cancelled:
                 continue
-            rec.token_ids.append(int(tok_id))
-            if fin_flag:
+            rec.token_ids.append(tid)
+            if fin:
                 rec.finished = True
                 self._active_by_slot.pop((rec.slot, rec.gen), None)
+            emitted_out.append((rid, tid, fin))
 
         for rec, seq_len in zip(recs, seq_lens_list):
             if rec.max_new_tokens == 0 and not rec.finished and seq_len >= len(rec.prompt_ids):
                 rec.finished = True
                 self._active_by_slot.pop((rec.slot, rec.gen), None)
 
-        return True
+        return emitted_out
+
+    def step(self, epoch: int = 0) -> bool:
+        """Schedules, executes, samples, and completes one step. Returns ``False`` if idle."""
+        return self.step_with_outputs(epoch) is not None
 
     def run_until_done(self) -> None:
         """Steps continuously until no live requests remain in `PyEngineCore`."""
@@ -280,6 +422,8 @@ class Executor:
                 ring_slot, step_id, *_ = hdr
                 plan_view = self.plan_ring.view(ring_slot, hdr)
                 self.kv_store.apply_page_deltas(plan_view, self.kv_pool)
+                if hasattr(self.kv_store, "prepare"):
+                    self.kv_store.prepare(plan_view, self.kv_pool)  # type: ignore[attr-defined]
                 self.attention.prepare(plan_view, self.kv_pool)
                 logits = self.model.forward_step(
                     plan_view, self.kv_pool, self.attention, self.kv_store

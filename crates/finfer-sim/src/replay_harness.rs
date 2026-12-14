@@ -51,6 +51,8 @@ pub struct ReplayReport {
     pub mean_tpot_us: u64,
     pub prefix_hit_rate: f64,
     pub leaked_pages: u32,
+    pub total_wall_us: u64,
+    pub output_tokens: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -259,8 +261,10 @@ pub fn run_replay(
     let mut ttfts: Vec<u64> = Vec::new();
     let mut decode_time_total = 0u64;
     let mut decode_tokens_total = 0u64;
+    let mut output_tokens_total = 0u64;
 
     for t in timings.values() {
+        output_tokens_total = output_tokens_total.saturating_add(u64::from(t.emitted_tokens));
         if let Some(comp_us) = t.completion_us {
             let ttft_base = t.first_token_us.unwrap_or(comp_us);
             ttfts.push(ttft_base.saturating_sub(t.arrival_us));
@@ -305,5 +309,7 @@ pub fn run_replay(
         mean_tpot_us,
         prefix_hit_rate,
         leaked_pages: engine.leaked_pages(),
+        total_wall_us: virtual_time_us.max(gpu_busy_until_us),
+        output_tokens: output_tokens_total,
     }
 }

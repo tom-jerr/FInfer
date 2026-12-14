@@ -225,6 +225,9 @@ class PagedMetadataWorkspace:
         self.tok_batch_idx_gpu = torch.zeros(
             self.max_tokens, dtype=torch.int32, device=dev
         )
+        self.decode_tok_batch_idx_gpu = torch.arange(
+            0, self.max_batch, dtype=torch.int32, device=dev
+        )
         self.tok_pos_gpu = torch.zeros(
             self.max_tokens, dtype=torch.int32, device=dev
         )
@@ -243,6 +246,7 @@ class PagedMetadataWorkspace:
         include_qo: bool = False,
         copy_kv_meta_to_gpu: bool = False,
         auto_record_slot: bool = True,
+        scratch_page_id: int | None = None,
     ) -> tuple[int, int, int]:
         """Builds CSR KV metadata on pinned host and gathers ``kv_indices`` on GPU.
 
@@ -254,16 +258,19 @@ class PagedMetadataWorkspace:
             raise ValueError(
                 f"active batch_size {batch_size} exceeds padded capacity {out_batch}"
             )
+        pad_slots = out_batch - batch_size
+        extra_pad_pages = pad_slots if (scratch_page_id is not None and pad_slots > 0) else 0
         req_pages = (
             self.max_pages
             if not self.allow_grow
             else max(kv_pool.num_pages, kv_pool.max_batch * kv_pool.max_pages_per_req)
+            + kv_pool.max_batch
         )
         req_batch = out_batch if not self.allow_grow else max(out_batch, kv_pool.max_batch)
         self.ensure_capacity(
             req_batch,
             req_pages,
-            max(int(plan_view.num_tokens), self.max_tokens),
+            max(int(plan_view.num_tokens), out_batch, self.max_tokens),
             kv_pool.device,
         )
 
@@ -310,33 +317,52 @@ class PagedMetadataWorkspace:
             req_slots_h[:batch_size].copy_(req_slots)
 
         total_pages = int(kv_indptr_h[batch_size].item()) if batch_size > 0 else 0
-        if total_pages > self.max_pages:
+        padded_total_pages = total_pages + extra_pad_pages
+        if padded_total_pages > self.max_pages:
             raise ValueError(
-                f"total_pages {total_pages} exceeds allocated page index capacity {self.max_pages}"
+                f"total_pages {padded_total_pages} exceeds allocated page index capacity {self.max_pages}"
             )
 
-        if out_batch > batch_size:
-            kv_indptr_h[batch_size + 1 : out_batch + 1].fill_(total_pages)
-            kv_last_page_len_h[batch_size:out_batch].zero_()
-            if include_qo:
-                total_q = int(qo_indptr_h[batch_size].item()) if batch_size > 0 else 0
-                qo_indptr_h[batch_size + 1 : out_batch + 1].fill_(total_q)
+        if pad_slots > 0:
+            if scratch_page_id is not None:
+                kv_indptr_h[batch_size + 1 : out_batch + 1].copy_(
+                    torch.arange(
+                        total_pages + 1,
+                        padded_total_pages + 1,
+                        dtype=torch.int32,
+                    )
+                )
+                kv_last_page_len_h[batch_size:out_batch].fill_(1)
+                pages_per_req_h[batch_size:out_batch].fill_(1)
+                seq_lens_h[batch_size:out_batch].fill_(1)
+                if include_qo:
+                    total_q = int(qo_indptr_h[batch_size].item()) if batch_size > 0 else 0
+                    qo_indptr_h[batch_size + 1 : out_batch + 1].copy_(
+                        torch.arange(total_q + 1, total_q + pad_slots + 1, dtype=torch.int32)
+                    )
+            else:
+                kv_indptr_h[batch_size + 1 : out_batch + 1].fill_(total_pages)
+                kv_last_page_len_h[batch_size:out_batch].zero_()
+                if include_qo:
+                    total_q = int(qo_indptr_h[batch_size].item()) if batch_size > 0 else 0
+                    qo_indptr_h[batch_size + 1 : out_batch + 1].fill_(total_q)
 
-        if copy_kv_meta_to_gpu and batch_size > 0:
-            self.kv_last_page_len_gpu[:batch_size].copy_(
-                kv_last_page_len_h[:batch_size], non_blocking=True
+        gpu_batch = out_batch if extra_pad_pages > 0 else batch_size
+        if copy_kv_meta_to_gpu and gpu_batch > 0:
+            self.kv_last_page_len_gpu[:gpu_batch].copy_(
+                kv_last_page_len_h[:gpu_batch], non_blocking=True
             )
-            self.seq_lens_gpu[:batch_size].copy_(
-                seq_lens_h[:batch_size], non_blocking=True
+            self.seq_lens_gpu[:gpu_batch].copy_(
+                seq_lens_h[:gpu_batch], non_blocking=True
             )
             if include_qo:
-                self.qo_indptr_gpu[: batch_size + 1].copy_(
-                    qo_indptr_h[: batch_size + 1], non_blocking=True
+                self.qo_indptr_gpu[: gpu_batch + 1].copy_(
+                    qo_indptr_h[: gpu_batch + 1], non_blocking=True
                 )
 
         if total_pages > 0:
-            self.kv_indptr_gpu[: batch_size + 1].copy_(
-                kv_indptr_h[: batch_size + 1], non_blocking=True
+            self.kv_indptr_gpu[: gpu_batch + 1].copy_(
+                kv_indptr_h[: gpu_batch + 1], non_blocking=True
             )
             self.pages_per_req_gpu[:batch_size].copy_(
                 pages_per_req_h[:batch_size], non_blocking=True
@@ -369,10 +395,18 @@ class PagedMetadataWorkspace:
                 lin,
                 out=self.kv_indices_gpu[:total_pages],
             )
+        elif padded_total_pages > 0:
+            self.kv_indptr_gpu[: gpu_batch + 1].copy_(
+                kv_indptr_h[: gpu_batch + 1], non_blocking=True
+            )
         elif copy_kv_meta_to_gpu:
             self.kv_indptr_gpu[: batch_size + 1].zero_()
+
+        if extra_pad_pages > 0:
+            assert scratch_page_id is not None
+            self.kv_indices_gpu[total_pages:padded_total_pages].fill_(int(scratch_page_id))
 
         if auto_record_slot:
             self.record_slot(slot)
 
-        return batch_size, total_pages, slot
+        return batch_size, padded_total_pages, slot

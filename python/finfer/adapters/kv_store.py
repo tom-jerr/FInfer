@@ -31,10 +31,17 @@ class KVStoreAdapter:
         self.interleave = bool(interleave)
         self._meta = PagedMetadataWorkspace(
             max_batch=max_batch,
-            max_pages=max_batch * max_pages_per_req,
-            max_tokens=max_tokens,
+            max_pages=max_batch * max_pages_per_req + max_batch,
+            max_tokens=max(max_tokens, max_batch),
             device=canonical_device(device),
         )
+        self._prepared_key: tuple[int, int, int, int] | None = None
+        self._prepared_batch: int = 0
+        self._prepared_nnz: int = 0
+        self._prepared_total_pages: int = 0
+        self._prepared_pin_slot: int = 0
+        self._prepared_for_graph: bool = False
+        self._prepared_is_decode_fast: bool = False
 
     def apply_page_deltas(self, plan_view: PlanView, kv_pool: KVPool) -> None:
         """Updates ``kv_pool.page_table_gpu`` only when ``num_page_updates > 0``."""
@@ -42,6 +49,7 @@ class KVStoreAdapter:
         if n == 0:
             # Review Focus #4: 15/16 decode steps skip with zero kernel launches or H2D copies.
             return
+        self._prepared_key = None
         if n > kv_pool.delta_req_slots_gpu.numel():
             raise ValueError(
                 f"num_page_updates {n} exceeds KVPool delta buffer capacity {kv_pool.delta_req_slots_gpu.numel()}"
@@ -61,43 +69,140 @@ class KVStoreAdapter:
         linear_idx.add_(logical_pages)
         kv_pool.page_table_gpu.view(-1).scatter_(0, linear_idx, physical_pages)
 
+    def prepare(
+        self,
+        plan_view: PlanView,
+        kv_pool: KVPool,
+        *,
+        pad_to_batch: int | None = None,
+    ) -> None:
+        """Computes KV append CSR metadata and token (batch_idx, pos) once per step."""
+        active_batch = int(plan_view.num_requests)
+        active_nnz = int(plan_view.num_tokens)
+        if active_batch == 0 or active_nnz == 0:
+            self._prepared_key = (id(kv_pool), int(plan_view.step_id), 0, 0)
+            self._prepared_batch = 0
+            self._prepared_nnz = 0
+            self._prepared_total_pages = 0
+            self._prepared_for_graph = False
+            return
+
+        use_graph_pad = pad_to_batch is not None and not plan_view.is_prefill
+        decode_fast = not plan_view.is_prefill
+        out_batch = int(pad_to_batch) if pad_to_batch is not None else active_batch
+        nnz = out_batch if use_graph_pad else active_nnz
+        scratch = kv_pool.scratch_page_id if pad_to_batch is not None else None
+
+        _, total_pages, pin_slot = self._meta.prepare_kv_metadata(
+            plan_view,
+            kv_pool,
+            pad_to_batch=pad_to_batch,
+            include_qo=not decode_fast,
+            copy_kv_meta_to_gpu=True,
+            auto_record_slot=False,
+            scratch_page_id=scratch,
+        )
+        if decode_fast and active_nnz == active_batch:
+            torch.sub(
+                self._meta.seq_lens_gpu[:out_batch],
+                1,
+                out=self._meta.tok_pos_gpu[:out_batch],
+            )
+            self._meta.record_slot(pin_slot)
+            self._prepared_is_decode_fast = True
+        else:
+            flashinfer.page.get_batch_indices_positions(
+                self._meta.qo_indptr_gpu[: out_batch + 1],
+                self._meta.seq_lens_gpu[:out_batch],
+                nnz,
+                batch_indices=self._meta.tok_batch_idx_gpu[:nnz],
+                positions=self._meta.tok_pos_gpu[:nnz],
+            )
+            self._meta.record_slot(pin_slot)
+            self._prepared_is_decode_fast = False
+        self._prepared_key = (id(kv_pool), int(plan_view.step_id), out_batch, nnz)
+        self._prepared_batch = out_batch
+        self._prepared_nnz = nnz
+        self._prepared_total_pages = total_pages
+        self._prepared_pin_slot = pin_slot
+        self._prepared_for_graph = use_graph_pad
+
+    def prepare_graph_capture(self, kv_pool: KVPool, bucket_batch: int) -> None:
+        """Seeds static metadata buffers with dummy scratch-page entries for CUDA Graph capture."""
+        b = int(bucket_batch)
+        self._meta.ensure_capacity(
+            max(b, kv_pool.max_batch),
+            max(kv_pool.num_pages, kv_pool.max_batch * kv_pool.max_pages_per_req)
+            + kv_pool.max_batch,
+            max(b, self._meta.max_tokens),
+            kv_pool.device,
+        )
+        self._meta.qo_indptr_gpu[: b + 1].copy_(
+            torch.arange(0, b + 1, dtype=torch.int32, device=kv_pool.device)
+        )
+        self._meta.kv_indptr_gpu[: b + 1].copy_(
+            torch.arange(0, b + 1, dtype=torch.int32, device=kv_pool.device)
+        )
+        self._meta.kv_last_page_len_gpu[:b].fill_(1)
+        self._meta.seq_lens_gpu[:b].fill_(1)
+        self._meta.kv_indices_gpu[:b].fill_(int(kv_pool.scratch_page_id))
+        torch.sub(
+            self._meta.seq_lens_gpu[:b],
+            1,
+            out=self._meta.tok_pos_gpu[:b],
+        )
+        self._prepared_key = (id(kv_pool), -1, b, b)
+        self._prepared_batch = b
+        self._prepared_nnz = b
+        self._prepared_total_pages = b
+        self._prepared_for_graph = True
+        self._prepared_is_decode_fast = True
+
     def append_kv(
         self,
         q: torch.Tensor | None,
         k: torch.Tensor,
         v: torch.Tensor,
-        plan_view: PlanView,
+        plan_view: PlanView | None,
         kv_pool: KVPool,
         layer_idx: int,
         *,
         apply_rope: bool = True,
+        graph_batch: int | None = None,
     ) -> None:
         """Applies in-place RoPE to ``(q, k)`` and appends ``(k, v)`` into ``kv_pool``."""
-        batch_size = int(plan_view.num_requests)
-        nnz = int(plan_view.num_tokens)
+        if graph_batch is not None:
+            batch_size = int(graph_batch)
+            nnz = int(graph_batch)
+            use_full_indices = True
+            is_decode_fast = True
+        else:
+            assert plan_view is not None
+            active_batch = int(plan_view.num_requests)
+            active_nnz = int(plan_view.num_tokens)
+            if active_batch == 0 or active_nnz == 0:
+                return
+            key_step = int(plan_view.step_id)
+            if (
+                self._prepared_key is None
+                or self._prepared_key[0] != id(kv_pool)
+                or self._prepared_key[1] != key_step
+            ):
+                self.prepare(plan_view, kv_pool)
+            batch_size = self._prepared_batch
+            nnz = self._prepared_nnz
+            use_full_indices = self._prepared_for_graph
+            is_decode_fast = self._prepared_is_decode_fast
+
         if batch_size == 0 or nnz == 0:
             return
 
-        _, total_pages, _ = self._meta.prepare_kv_metadata(
-            plan_view,
-            kv_pool,
-            pad_to_batch=None,
-            include_qo=True,
-            copy_kv_meta_to_gpu=True,
+        batch_indices_d = (
+            self._meta.decode_tok_batch_idx_gpu[:nnz]
+            if is_decode_fast
+            else self._meta.tok_batch_idx_gpu[:nnz]
         )
-
-        qo_indptr_d = self._meta.qo_indptr_gpu[: batch_size + 1]
-        seq_lens_d = self._meta.seq_lens_gpu[:batch_size]
-        batch_indices_d = self._meta.tok_batch_idx_gpu[:nnz]
         positions_d = self._meta.tok_pos_gpu[:nnz]
-
-        flashinfer.page.get_batch_indices_positions(
-            qo_indptr_d,
-            seq_lens_d,
-            nnz,
-            batch_indices=batch_indices_d,
-            positions=positions_d,
-        )
 
         if apply_rope:
             if q is None:
@@ -112,13 +217,18 @@ class KVStoreAdapter:
                 rope_theta=self.rope_theta,
             )
 
+        kv_indices = (
+            self._meta.kv_indices_gpu
+            if use_full_indices
+            else self._meta.kv_indices_gpu[: self._prepared_total_pages]
+        )
         flashinfer.page.append_paged_kv_cache(
             k if k.is_contiguous() else k.contiguous(),
             v if v.is_contiguous() else v.contiguous(),
             batch_indices_d,
             positions_d,
             kv_pool.layer_kv(layer_idx),
-            self._meta.kv_indices_gpu[:total_pages],
+            kv_indices,
             self._meta.kv_indptr_gpu[: batch_size + 1],
             self._meta.kv_last_page_len_gpu[:batch_size],
             kv_layout="NHD",

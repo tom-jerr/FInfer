@@ -42,6 +42,8 @@ class KVPool:
         self.num_kv_heads = int(num_kv_heads)
         self.head_dim = int(head_dim)
         self.num_pages = int(num_pages)
+        # Extra scratch page appended after [0, num_pages) for padded CUDA-graph slots.
+        self.scratch_page_id = int(num_pages)
         self.page_size = int(page_size)
         self.max_batch = int(max_batch)
         self.max_pages_per_req = int(max_pages_per_req)
@@ -52,7 +54,7 @@ class KVPool:
         self.kv_cache = torch.zeros(
             (
                 self.num_layers,
-                self.num_pages,
+                self.num_pages + 1,
                 2,
                 self.page_size,
                 self.num_kv_heads,

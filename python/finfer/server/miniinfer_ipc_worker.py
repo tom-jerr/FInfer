@@ -1,0 +1,360 @@
+"""Headless GPU worker speaking MiniInfer's AF_UNIX binary IPC wire protocol."""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import signal
+import socket
+import struct
+import threading
+import time
+
+import torch
+
+from finfer import EngineBuilder, FlashInferAttention, Qwen3, SingleGPU
+
+_MSG_GENERATE = 1
+_MSG_ABORT = 2
+_MSG_TOKEN_OUTPUT = 3
+
+_HDR_STRUCT = struct.Struct("<IB")
+_GEN_HEAD_STRUCT = struct.Struct("<QQifB")
+_U32_STRUCT = struct.Struct("<I")
+_OUT_HEAD_STRUCT = struct.Struct("<QiBI")
+
+
+@dataclass
+class _IpcGenerateRequest:
+    req_id: int
+    namespace_id: int
+    max_tokens: int
+    temperature: float
+    ignore_eos: bool
+    prompt_token_ids: list[int]
+    rendered_prompt: str
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes | None:
+    chunks: list[bytes] = []
+    got = 0
+    while got < n:
+        data = sock.recv(n - got)
+        if not data:
+            return None
+        chunks.append(data)
+        got += len(data)
+    return b"".join(chunks)
+
+
+def _recv_frame(sock: socket.socket) -> tuple[int, bytes] | None:
+    hdr = _recv_exact(sock, 4)
+    if hdr is None:
+        return None
+    (total,) = _U32_STRUCT.unpack(hdr)
+    if total == 0 or total > 64 * 1024 * 1024:
+        return None
+    body = _recv_exact(sock, total)
+    if body is None:
+        return None
+    return body[0], body[1:]
+
+
+def _decode_generate(payload: bytes) -> _IpcGenerateRequest | None:
+    if len(payload) < _GEN_HEAD_STRUCT.size + 8:
+        return None
+    req_id, ns_id, max_tokens, temperature, ignore_eos = _GEN_HEAD_STRUCT.unpack_from(
+        payload, 0
+    )
+    off = _GEN_HEAD_STRUCT.size
+    (n_toks,) = _U32_STRUCT.unpack_from(payload, off)
+    off += 4
+    tok_bytes = n_toks * 4
+    if off + tok_bytes + 4 > len(payload):
+        return None
+    prompt_ids = list(struct.unpack_from(f"<{n_toks}i", payload, off))
+    off += tok_bytes
+    (plen,) = _U32_STRUCT.unpack_from(payload, off)
+    off += 4
+    if off + plen > len(payload):
+        return None
+    rendered = payload[off : off + plen].decode("utf-8", errors="replace")
+    return _IpcGenerateRequest(
+        req_id=int(req_id),
+        namespace_id=int(ns_id),
+        max_tokens=int(max_tokens),
+        temperature=float(temperature),
+        ignore_eos=bool(ignore_eos != 0),
+        prompt_token_ids=prompt_ids,
+        rendered_prompt=rendered,
+    )
+
+
+def _encode_token_output(req_id: int, token_id: int, finished: bool, reason: str) -> bytes:
+    reason_bytes = reason.encode("utf-8")
+    payload_len = 1 + _OUT_HEAD_STRUCT.size + len(reason_bytes)
+    return (
+        _HDR_STRUCT.pack(payload_len, _MSG_TOKEN_OUTPUT)
+        + _OUT_HEAD_STRUCT.pack(
+            int(req_id), int(token_id), 1 if finished else 0, len(reason_bytes)
+        )
+        + reason_bytes
+    )
+
+
+class _UnixIpcServer:
+    """Minimal AF_UNIX server matching MiniInfer's `miniinfer::fe::UnixIpcEngineServer`."""
+
+    def __init__(self, socket_path: str) -> None:
+        self.socket_path = socket_path
+        self._stop = False
+        self._listen_sock: socket.socket | None = None
+        self._client_mu = threading.Lock()
+        self._client_sock: socket.socket | None = None
+        self._in_mu = threading.Lock()
+        self._in_cv = threading.Condition(self._in_mu)
+        self._incoming: deque[_IpcGenerateRequest] = deque()
+        self._aborts: list[int] = []
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        p = Path(self.socket_path)
+        if p.exists():
+            p.unlink()
+        ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ls.bind(self.socket_path)
+        ls.listen(4)
+        ls.settimeout(0.05)
+        self._listen_sock = ls
+        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop = True
+        with self._in_cv:
+            self._in_cv.notify_all()
+        if self._listen_sock is not None:
+            try:
+                self._listen_sock.close()
+            except OSError:
+                pass
+            self._listen_sock = None
+        with self._client_mu:
+            if self._client_sock is not None:
+                try:
+                    self._client_sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    self._client_sock.close()
+                except OSError:
+                    pass
+                self._client_sock = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        p = Path(self.socket_path)
+        if p.exists():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+    def _serve_loop(self) -> None:
+        assert self._listen_sock is not None
+        while not self._stop:
+            try:
+                cfd, _ = self._listen_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with self._client_mu:
+                self._client_sock = cfd
+            try:
+                while not self._stop:
+                    frame = _recv_frame(cfd)
+                    if frame is None:
+                        break
+                    msg_type, payload = frame
+                    if msg_type == _MSG_GENERATE:
+                        req = _decode_generate(payload)
+                        if req is not None:
+                            with self._in_cv:
+                                self._incoming.append(req)
+                                self._in_cv.notify()
+                    elif msg_type == _MSG_ABORT and len(payload) >= 8:
+                        (rid,) = struct.unpack_from("<Q", payload, 0)
+                        with self._in_cv:
+                            self._aborts.append(int(rid))
+                            self._in_cv.notify()
+            except OSError:
+                pass
+            finally:
+                with self._client_mu:
+                    if self._client_sock is cfd:
+                        try:
+                            cfd.close()
+                        except OSError:
+                            pass
+                        self._client_sock = None
+
+    def drain_requests(self, wait_ms: int = 0) -> list[_IpcGenerateRequest]:
+        with self._in_cv:
+            if wait_ms > 0 and not self._incoming and not self._aborts and not self._stop:
+                self._in_cv.wait(timeout=wait_ms / 1000.0)
+            res = list(self._incoming)
+            self._incoming.clear()
+            return res
+
+    def drain_aborts(self) -> list[int]:
+        with self._in_mu:
+            res = list(self._aborts)
+            self._aborts.clear()
+            return res
+
+    def push_output(self, req_id: int, token_id: int, finished: bool, reason: str = "") -> None:
+        frame = _encode_token_output(req_id, token_id, finished, reason)
+        with self._client_mu:
+            cfd = self._client_sock
+            if cfd is None:
+                return
+            try:
+                cfd.sendall(frame)
+            except OSError:
+                pass
+
+
+def _warmup_engine(engine, max_prefill_tokens: int, max_context_len: int) -> None:
+    # Brief decode + prefill warmup so FlashInfer JIT/cuBLAS paths are hot before serving.
+    _, s0, g0 = engine.submit([1, 2, 3, 4], max_new_tokens=2, ignore_eos=True)
+    while engine.live_requests() > 0:
+        engine.step()
+    warm_len = min(2048, max_prefill_tokens, max_context_len - 2)
+    if warm_len >= 16:
+        prompt = [100 + (i % 512) for i in range(warm_len)]
+        _, s1, g1 = engine.submit(prompt, max_new_tokens=2, ignore_eos=True)
+        engine.step()
+        if (s1, g1) in engine.executor._active_by_slot:
+            engine.cancel(s1, g1)
+    torch.cuda.synchronize()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="FInfer V2 MiniInfer IPC Worker")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--socket", required=True)
+    ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--max-num-seqs", type=int, default=8)
+    ap.add_argument("--max-context-len", type=int, default=8192)
+    ap.add_argument("--max-prefill-tokens", type=int, default=2048)
+    ap.add_argument("--page-size", type=int, default=16)
+    ap.add_argument("--dtype", default="bfloat16", choices=["auto", "bfloat16", "float16"])
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.80)
+    ap.add_argument("--no-cuda-graph", action="store_true")
+    args = ap.parse_args()
+
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", str(args.gpu))
+    dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "auto": None}
+
+    total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    vram_budget_gb = min(5.5, max(2.5, total_vram_gb * float(args.gpu_memory_utilization)))
+
+    model = Qwen3(args.model, dtype=dtype_map[args.dtype], device="cuda")
+    engine = EngineBuilder(
+        model=model,
+        parallel=SingleGPU(),
+        attention=FlashInferAttention(),
+        max_batch=int(args.max_num_seqs),
+        max_seq_len=int(args.max_context_len),
+        max_prefill_tokens=int(args.max_prefill_tokens),
+        page_size=int(args.page_size),
+        vram_budget_gb=vram_budget_gb,
+        enable_cuda_graph=not args.no_cuda_graph,
+    ).build()
+
+    _warmup_engine(engine, int(args.max_prefill_tokens), int(args.max_context_len))
+
+    stop = False
+
+    def _on_sig(_sig, _frame) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    ipc = _UnixIpcServer(args.socket)
+    ipc.start()
+
+    pending: deque[_IpcGenerateRequest] = deque()
+    fe_to_eng: dict[int, tuple[int, int, int]] = {}  # fe_req_id -> (eng_req_id, slot, gen)
+    eng_to_fe: dict[int, tuple[int, int]] = {}  # eng_req_id -> (fe_req_id, max_tokens)
+
+    try:
+        while not stop:
+            was_idle = not eng_to_fe and not pending
+            reqs = ipc.drain_requests(wait_ms=10 if was_idle else 0)
+            if was_idle and reqs:
+                # Match MiniInfer's brief burst coalescing window so shared prefixes arrive together.
+                deadline = time.monotonic() + 0.010
+                while time.monotonic() < deadline:
+                    more = ipc.drain_requests(wait_ms=1)
+                    if not more:
+                        break
+                    reqs.extend(more)
+            pending.extend(reqs)
+
+            for fe_rid in ipc.drain_aborts():
+                pending = deque(r for r in pending if r.req_id != fe_rid)
+                entry = fe_to_eng.pop(fe_rid, None)
+                if entry is not None:
+                    eng_rid, slot, gen = entry
+                    eng_to_fe.pop(eng_rid, None)
+                    try:
+                        engine.cancel(slot, gen)
+                    except Exception:
+                        pass
+
+            while pending and engine.live_requests() < int(args.max_num_seqs):
+                r = pending.popleft()
+                if not r.prompt_token_ids:
+                    ipc.push_output(r.req_id, -1, True, "error: empty prompt_token_ids")
+                    continue
+                try:
+                    eng_rid, slot, gen = engine.submit(
+                        r.prompt_token_ids,
+                        max_new_tokens=max(1, r.max_tokens),
+                        temperature=float(r.temperature),
+                        ignore_eos=bool(r.ignore_eos),
+                    )
+                except Exception as exc:
+                    ipc.push_output(r.req_id, -1, True, f"error: {exc}")
+                    continue
+                fe_to_eng[r.req_id] = (eng_rid, slot, gen)
+                eng_to_fe[eng_rid] = (r.req_id, r.max_tokens)
+
+            if engine.live_requests() == 0:
+                continue
+
+            emitted = engine.step_with_outputs()
+            if emitted:
+                for eng_rid, tok_id, fin in emitted:
+                    info = eng_to_fe.get(eng_rid)
+                    if info is None:
+                        continue
+                    fe_rid, _max_toks = info
+                    reason = "stop" if fin else ""
+                    ipc.push_output(fe_rid, tok_id, fin, reason)
+                    if fin:
+                        eng_to_fe.pop(eng_rid, None)
+                        fe_to_eng.pop(fe_rid, None)
+    finally:
+        ipc.stop()
+        engine.close()
+
+
+if __name__ == "__main__":
+    main()

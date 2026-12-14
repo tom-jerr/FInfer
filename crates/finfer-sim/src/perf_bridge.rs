@@ -197,6 +197,131 @@ impl UpstreamAisimPerfBridge for LookupPerfModel {
     }
 }
 
+/// Analytical L1/L2 roofline latency model for dense GQA transformers (e.g. Qwen3-0.6B).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DenseGqaRooflineModel {
+    pub name: String,
+    pub active_weight_bytes: f64,
+    pub kv_bytes_per_token: f64,
+    pub linear_flops_per_token: f64,
+    pub lm_head_flops_per_req: f64,
+    pub attn_flops_per_kv_pair: f64,
+    pub eff_tflops: f64,
+    pub eff_bw_gbps: f64,
+    pub prefill_launch_us: f64,
+    pub decode_launch_us: f64,
+    pub activation_bytes_per_token: f64,
+}
+
+impl DenseGqaRooflineModel {
+    /// Builds an L1-peak or L2-realistic roofline model for Qwen3-0.6B (BF16) on `profile`.
+    #[must_use]
+    pub fn qwen3_0_6b_bf16(profile: &HardwareProfile, realistic_l2: bool) -> Self {
+        let num_layers = 28.0_f64;
+        let hidden = 1024.0_f64;
+        let intermediate = 3072.0_f64;
+        let n_q = 16.0_f64;
+        let n_kv = 8.0_f64;
+        let head_dim = 128.0_f64;
+        let vocab = 151_936.0_f64;
+        let dtype_bytes = 2.0_f64;
+
+        let q_out = n_q * head_dim;
+        let kv_out = n_kv * head_dim;
+        let layer_linear_elems =
+            (q_out + 2.0 * kv_out) * hidden + q_out * hidden + 3.0 * intermediate * hidden;
+        let layer_norm_elems = 2.0 * hidden + 2.0 * head_dim;
+        let lm_head_elems = vocab * hidden + hidden;
+        let active_weight_bytes =
+            (num_layers * (layer_linear_elems + layer_norm_elems) + lm_head_elems) * dtype_bytes;
+
+        let kv_bytes_per_token = 2.0 * num_layers * n_kv * head_dim * dtype_bytes;
+        let linear_flops_per_token = 2.0 * num_layers * layer_linear_elems;
+        let lm_head_flops_per_req = 2.0 * vocab * hidden;
+        let attn_flops_per_kv_pair = 4.0 * num_layers * n_q * head_dim;
+        let activation_bytes_per_token = if realistic_l2 {
+            num_layers * 8.0 * hidden * dtype_bytes
+        } else {
+            0.0
+        };
+
+        let (eff_tflops, eff_bw_gbps, prefill_launch_us, decode_launch_us, tag) = if realistic_l2 {
+            (
+                (profile.peak_bf16_tflops * profile.compute_eff).max(0.1),
+                (profile.hbm_bw_gbps * profile.bw_eff).max(1.0),
+                // Approximate eager per-step launch overhead (~28 layers * ~10 kernels * 6.36 us/launch).
+                profile.eager_launch_us * 120.0,
+                // CUDA-graphed decode: graph_launch_us + ~2.0 us/op across 28 layers.
+                profile.graph_launch_us.max(15.0) + 28.0 * 7.0 * 2.0,
+                "L2-realistic",
+            )
+        } else {
+            (
+                profile.peak_bf16_tflops.max(0.1),
+                profile.hbm_bw_gbps.max(1.0),
+                0.0,
+                0.0,
+                "L1-physical-peak",
+            )
+        };
+
+        Self {
+            name: format!("Qwen3-0.6B BF16 {tag} ({})", profile.name),
+            active_weight_bytes,
+            kv_bytes_per_token,
+            linear_flops_per_token,
+            lm_head_flops_per_req,
+            attn_flops_per_kv_pair,
+            eff_tflops,
+            eff_bw_gbps,
+            prefill_launch_us,
+            decode_launch_us,
+            activation_bytes_per_token,
+        }
+    }
+}
+
+impl StepPerfModel for DenseGqaRooflineModel {
+    fn predict_prefill_us(&self, num_tokens: u32, cached_tokens: u32) -> u64 {
+        if num_tokens == 0 {
+            return 0;
+        }
+        let t = f64::from(num_tokens);
+        let c = f64::from(cached_tokens);
+        let flops = t * self.linear_flops_per_token
+            + self.lm_head_flops_per_req
+            + self.attn_flops_per_kv_pair * t * (c + 0.5 * t);
+        let bytes = self.active_weight_bytes
+            + (t + c) * self.kv_bytes_per_token
+            + t * self.activation_bytes_per_token;
+
+        let compute_us = flops / (self.eff_tflops * 1e6);
+        let mem_us = bytes / (self.eff_bw_gbps * 1e3);
+        (compute_us.max(mem_us) + self.prefill_launch_us)
+            .round()
+            .max(1.0) as u64
+    }
+
+    fn predict_decode_us(&self, batch_size: u32, total_kv_tokens: u32) -> u64 {
+        if batch_size == 0 {
+            return 0;
+        }
+        let b = f64::from(batch_size);
+        let kv = f64::from(total_kv_tokens);
+        let flops = b * (self.linear_flops_per_token + self.lm_head_flops_per_req)
+            + self.attn_flops_per_kv_pair * kv;
+        let bytes = self.active_weight_bytes
+            + kv * self.kv_bytes_per_token
+            + b * self.activation_bytes_per_token;
+
+        let compute_us = flops / (self.eff_tflops * 1e6);
+        let mem_us = bytes / (self.eff_bw_gbps * 1e3);
+        (compute_us.max(mem_us) + self.decode_launch_us)
+            .round()
+            .max(1.0) as u64
+    }
+}
+
 fn interpolate_points(points: &[CalibrationPoint], x: u32) -> f64 {
     if points.is_empty() {
         return 0.0;

@@ -55,6 +55,7 @@ class Engine:
         temperature: float = 0.0,
         top_k: int = -1,
         top_p: float = 1.0,
+        ignore_eos: bool = False,
     ) -> tuple[int, int, int]:
         return self.executor.submit(
             prompt_ids,
@@ -64,6 +65,7 @@ class Engine:
             temperature=temperature,
             top_k=top_k,
             top_p=top_p,
+            ignore_eos=ignore_eos,
         )
 
     def cancel(self, slot: int, generation: int) -> None:
@@ -71,6 +73,9 @@ class Engine:
 
     def step(self, epoch: int = 0) -> bool:
         return self.executor.step(epoch)
+
+    def step_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:
+        return self.executor.step_with_outputs(epoch)
 
     def run_until_done(self) -> None:
         self.executor.run_until_done()
@@ -152,16 +157,19 @@ class Engine:
 
     def close(self) -> None:
         """Releases heavy GPU references cleanly."""
+        self.executor._decode_graphs.clear()
+        self.executor._graph_input_ids.clear()
+        self.executor._graph_logits.clear()
+        self.executor._graph_pool = None
         self.executor.kv_pool.kv_cache = torch.empty(0)
         self.executor.model.layers = []
         self.executor.model.embed_tokens = None
         self.executor.model.lm_head = None
         if hasattr(self.executor.model, "_weights_loaded"):
             self.executor.model._weights_loaded = False
-        if hasattr(self.executor.model, "_input_ids_buf"):
-            self.executor.model._input_ids_buf = None
-        if hasattr(self.executor.model, "_attn_out_buf"):
-            self.executor.model._attn_out_buf = None
+        for buf_name in ("_input_ids_buf", "_attn_out_buf", "_q_buf", "_k_buf", "_v_buf"):
+            if hasattr(self.executor.model, buf_name):
+                setattr(self.executor.model, buf_name, None)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -185,6 +193,8 @@ class EngineBuilder:
         decode_headroom_pages: int = 0,
         recompute_cost_per_token: int = 4,
         cost_gate_enabled: bool = True,
+        enable_cuda_graph: bool = True,
+        cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
     ) -> None:
         self.model = model
         self.parallel: ParallelStrategy = parallel if parallel is not None else SingleGPU()
@@ -201,6 +211,8 @@ class EngineBuilder:
         self.decode_headroom_pages = int(decode_headroom_pages)
         self.recompute_cost_per_token = int(recompute_cost_per_token)
         self.cost_gate_enabled = bool(cost_gate_enabled)
+        self.enable_cuda_graph = bool(enable_cuda_graph)
+        self.cuda_graph_buckets = cuda_graph_buckets
 
     def _validate_pre_initialized_attention(
         self,
@@ -396,7 +408,7 @@ class EngineBuilder:
         ):
             self.attention.configure(
                 max_batch=self.max_batch,
-                max_pages=required_attn_max_pages,
+                max_pages=required_attn_max_pages + self.max_batch,
                 num_qo_heads=local_qo_heads,
                 num_kv_heads=local_kv_heads,
                 head_dim=cfg.head_dim,
@@ -428,6 +440,8 @@ class EngineBuilder:
             attention=self.attention,
             kv_store=kv_store,
             sampler=sampler,
+            enable_cuda_graph=self.enable_cuda_graph,
+            cuda_graph_buckets=self.cuda_graph_buckets,
         )
         model_path = getattr(self.model, "model_path", None)
         return Engine(executor, model_path=str(model_path) if model_path is not None else None)
