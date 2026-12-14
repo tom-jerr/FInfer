@@ -75,6 +75,21 @@ pub trait CachePort {
     /// Probes prefix reuse opportunities without mutating request allocations.
     fn match_prefix(&mut self, tokens: &[u32], recompute_cost_per_token: u64) -> RestorePlan;
 
+    /// Probes prefix reuse bounded to at most `max_resume_pos`.
+    fn match_prefix_bounded(
+        &mut self,
+        tokens: &[u32],
+        recompute_cost_per_token: u64,
+        max_resume_pos: u32,
+    ) -> RestorePlan {
+        let mut plan = self.match_prefix(tokens, recompute_cost_per_token);
+        if plan.resume_position > max_resume_pos {
+            plan.resume_position = max_resume_pos;
+            plan.recompute_from = max_resume_pos;
+        }
+        plan
+    }
+
     /// Binds reusable prefix pages/checkpoints up to `resume_pos` for `handle`.
     fn bind_prefix(
         &mut self,
@@ -92,6 +107,9 @@ pub trait CachePort {
 
     /// Rolls back pages/slots allocated by a prior [`CachePort::reserve_step`] call.
     fn rollback_step(&mut self, items: &[StepReserveItem], plan: &StepCachePlan);
+
+    /// Commits a completed step's computed tokens up to `committed_len` into prefix cache storage.
+    fn commit_step(&mut self, _handle: SlotHandle, _committed_len: u32, _step_tokens: &[u32]) {}
 
     /// Releases all pages and slots owned by `handle` (idempotent if already released).
     fn release_request(&mut self, handle: SlotHandle);
@@ -946,13 +964,20 @@ impl<C: CachePort> Scheduler<C> {
                 continue;
             }
 
-            let finished_now = {
+            let (finished_now, step_tokens) = {
                 let req = slot_rec
                     .request
                     .as_mut()
                     .expect("slot_rec.matches checked is_some");
 
-                if entry.was_prefill {
+                let mut step_tokens = Vec::with_capacity(
+                    entry.new_seq_len.saturating_sub(entry.prev_seq_len) as usize,
+                );
+                for pos in entry.prev_seq_len..entry.new_seq_len {
+                    step_tokens.push(req.token_at(pos as usize));
+                }
+
+                let finished_now = if entry.was_prefill {
                     req.prefill_pos = entry.new_seq_len;
                     req.committed_len = entry.new_seq_len;
                     if req.prefill_pos < req.prefill_target_len {
@@ -993,8 +1018,12 @@ impl<C: CachePort> Scheduler<C> {
                         finished: done,
                     });
                     done
-                }
+                };
+                (finished_now, step_tokens)
             };
+
+            self.cache
+                .commit_step(entry.handle, entry.new_seq_len, &step_tokens);
 
             if finished_now {
                 let req = slot_rec.request.take().expect("finished request present");
@@ -1091,10 +1120,12 @@ impl<C: CachePort> Scheduler<C> {
             }
             let req = self.slots[idx].request.as_ref().expect("queued present");
             req.copy_all_tokens_into(&mut all_tokens_buf);
-            let restore = self
-                .cache
-                .match_prefix(&all_tokens_buf, self.config.recompute_cost_per_token);
             let max_resume = req.prefill_target_len.saturating_sub(1);
+            let restore = self.cache.match_prefix_bounded(
+                &all_tokens_buf,
+                self.config.recompute_cost_per_token,
+                max_resume,
+            );
             let resume_pos = restore.resume_position.min(max_resume);
             let rem = req.prefill_target_len.saturating_sub(resume_pos);
             projected_tokens = projected_tokens.saturating_add(rem);

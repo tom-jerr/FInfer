@@ -1122,6 +1122,7 @@ fn finfer_control_contains_no_model_or_backend_specific_names() {
     let sources = [
         include_str!("../src/lib.rs"),
         include_str!("../src/fsm.rs"),
+        include_str!("../src/cache.rs"),
         include_str!("../src/coordinator.rs"),
         include_str!("../src/scheduler.rs"),
     ];
