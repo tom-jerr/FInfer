@@ -9,7 +9,7 @@ use finfer_control::scheduler::{
     InFlightSlot, PlanPayload, PlanTarget, RequestInput, ScheduleError, ScheduledStep, Scheduler,
     StepOutcome,
 };
-use finfer_core::abi::{PLAN_RING_SLOTS, PlanHeader};
+use finfer_core::abi::{PlanHeader, PLAN_RING_SLOTS};
 use finfer_core::config::{RuntimeConfig, StepMode};
 use finfer_core::ids::{ReqId, SlotHandle};
 use finfer_core::state::StorageSpec;
@@ -107,8 +107,10 @@ pub struct SimScheduledStep {
 pub trait AisimEngineCallbacks {
     fn submit_request(&mut self, req: RequestInput) -> Result<SlotHandle, ScheduleError>;
     fn cancel_request(&mut self, handle: SlotHandle) -> Result<(), ScheduleError>;
-    fn step_epoch(&mut self, intents: &[StepIntent])
-        -> Result<Option<SimScheduledStep>, ScheduleError>;
+    fn step_epoch(
+        &mut self,
+        intents: &[StepIntent],
+    ) -> Result<Option<SimScheduledStep>, ScheduleError>;
     fn finish_step(
         &mut self,
         step_id: u64,
@@ -132,16 +134,17 @@ pub struct FinferSimEngine {
 impl FinferSimEngine {
     /// Initializes a simulation engine from `RuntimeConfig`, validating `max_state_ops` headroom.
     pub fn new(config: RuntimeConfig) -> Result<Self, ScheduleError> {
-        let default_schedule = config
-            .sync_rule
-            .schedules
-            .first()
-            .cloned()
-            .unwrap_or(CollectiveSchedule {
-                schedule_id: 0,
-                idle_policy: IdlePolicy::ParticipateWithZeroCount,
-                phases: Vec::new(),
-            });
+        let default_schedule =
+            config
+                .sync_rule
+                .schedules
+                .first()
+                .cloned()
+                .unwrap_or(CollectiveSchedule {
+                    schedule_id: 0,
+                    idle_policy: IdlePolicy::ParticipateWithZeroCount,
+                    phases: Vec::new(),
+                });
         Self::with_schedule(config, default_schedule)
     }
 

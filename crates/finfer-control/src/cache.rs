@@ -8,6 +8,7 @@ use finfer_core::state::{PrefixReusePolicy, RestorePlan, StateKind, StateSpec, S
 pub use crate::scheduler::{
     CacheError, CachePort, PageDelta, StateOp, StepCachePlan, StepReserveItem,
 };
+use crate::tree_core::{NodeArena, NodeId, UnifiedTreeCore};
 
 /// State operation code: zero-initialize a fixed-slot state for a cold request.
 pub const STATE_OP_RESET: u32 = 1;
@@ -20,8 +21,6 @@ pub const STATE_OP_BIND_SLOT: u32 = 4;
 
 /// Base metadata cost unit per restored checkpoint operation in reuse-cost estimation.
 const CKPT_RESTORE_COST_UNITS: u64 = 32;
-
-const ROOT_NODE_ID: usize = 0;
 
 /// Packs `(state_id, slot_or_ckpt_index)` into a `StateOp::arg` word.
 #[must_use]
@@ -136,7 +135,7 @@ impl PagedPool {
 
 #[derive(Debug, Clone, Copy)]
 struct CkptSlotMeta {
-    node_id: usize,
+    node_id: NodeId,
     pin_count: u32,
     last_used_tick: u64,
 }
@@ -280,35 +279,16 @@ struct RadixCkpt {
 }
 
 #[derive(Debug, Clone)]
-struct RadixNode {
-    parent: Option<usize>,
-    start_depth: u32,
-    depth: u32,
-    edge_tokens: Vec<u32>,
-    children: HashMap<u32, usize>,
+struct MultiStatePayload {
     paged_blocks: Vec<Vec<RadixPagedBlock>>,
     checkpoints: Vec<Vec<RadixCkpt>>,
-    last_used_tick: u64,
 }
 
-impl RadixNode {
-    fn new(
-        parent: Option<usize>,
-        start_depth: u32,
-        depth: u32,
-        edge_tokens: Vec<u32>,
-        num_pools: usize,
-        tick: u64,
-    ) -> Self {
+impl MultiStatePayload {
+    fn new(num_pools: usize) -> Self {
         Self {
-            parent,
-            start_depth,
-            depth,
-            edge_tokens,
-            children: HashMap::new(),
             paged_blocks: vec![Vec::new(); num_pools],
             checkpoints: vec![Vec::new(); num_pools],
-            last_used_tick: tick,
         }
     }
 
@@ -331,522 +311,115 @@ impl RadixNode {
     fn is_storage_empty(&self) -> bool {
         self.paged_blocks.iter().all(Vec::is_empty) && self.checkpoints.iter().all(Vec::is_empty)
     }
-}
 
-#[derive(Debug)]
-struct RadixTree {
-    num_pools: usize,
-    nodes: Vec<Option<RadixNode>>,
-    free_node_ids: Vec<usize>,
-    lru_leaves: BTreeSet<(u64, usize)>,
-    tick: u64,
-}
-
-impl RadixTree {
-    fn new(num_pools: usize) -> Self {
-        let root = RadixNode::new(None, 0, 0, Vec::new(), num_pools, 0);
-        Self {
-            num_pools,
-            nodes: vec![Some(root)],
-            free_node_ids: Vec::new(),
-            lru_leaves: BTreeSet::new(),
-            tick: 1,
-        }
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        let t = self.tick;
-        self.tick = self.tick.wrapping_add(1);
-        t
-    }
-
-    fn alloc_node(&mut self, node: RadixNode) -> usize {
-        if let Some(id) = self.free_node_ids.pop() {
-            self.nodes[id] = Some(node);
-            id
-        } else {
-            let id = self.nodes.len();
-            self.nodes.push(Some(node));
-            id
-        }
-    }
-
-    fn node(&self, id: usize) -> &RadixNode {
-        self.nodes[id].as_ref().expect("valid radix node")
-    }
-
-    fn node_mut(&mut self, id: usize) -> &mut RadixNode {
-        self.nodes[id].as_mut().expect("valid radix node")
-    }
-
-    fn touch_node(&mut self, id: usize, tick: u64) {
-        if id == ROOT_NODE_ID {
-            return;
-        }
-        let (old_tick, is_leaf) = {
-            let n = self.node(id);
-            (n.last_used_tick, n.children.is_empty())
-        };
-        if is_leaf {
-            self.lru_leaves.remove(&(old_tick, id));
-        }
-        self.node_mut(id).last_used_tick = tick;
-        if is_leaf {
-            self.lru_leaves.insert((tick, id));
-        }
-    }
-
-    /// Walks the longest matching prefix of `tokens`, returning `(matched_tokens, path)`
-    /// where each path item is `(node_id, matched_end_depth)`.
-    fn walk_match(&self, tokens: &[u32]) -> (u32, Vec<(usize, u32)>) {
-        let mut cur = ROOT_NODE_ID;
-        let mut pos: u32 = 0;
-        let mut path = Vec::new();
-
-        while (pos as usize) < tokens.len() {
-            let first = tokens[pos as usize];
-            let Some(&child_id) = self.node(cur).children.get(&first) else {
-                break;
-            };
-            let child = self.node(child_id);
-            let common = common_prefix_len(&child.edge_tokens, &tokens[pos as usize..]);
-            debug_assert!(common > 0);
-            let matched_end = child.start_depth + common as u32;
-            path.push((child_id, matched_end));
-            pos = matched_end;
-            if common < child.edge_tokens.len() {
-                break;
-            }
-            cur = child_id;
-        }
-
-        (pos, path)
-    }
-
-    /// Ensures a radix path covering `tokens` exists (splitting edges if divergent),
-    /// returning the ordered list of node IDs from root-child down to the node ending at `tokens.len()`.
-    fn ensure_path(&mut self, tokens: &[u32], pools: &mut [PoolState]) -> Vec<usize> {
-        if tokens.is_empty() {
-            return Vec::new();
-        }
-        let tick = self.next_tick();
-        let mut cur = ROOT_NODE_ID;
-        let mut pos: u32 = 0;
-        let mut path = Vec::new();
-
-        while (pos as usize) < tokens.len() {
-            let first = tokens[pos as usize];
-            let child_opt = self.node(cur).children.get(&first).copied();
-
-            match child_opt {
-                Some(child_id) => {
-                    let (start_depth, edge_len, common) = {
-                        let child = self.node(child_id);
-                        let common = common_prefix_len(&child.edge_tokens, &tokens[pos as usize..]);
-                        (child.start_depth, child.edge_tokens.len(), common)
-                    };
-                    if common == edge_len {
-                        self.touch_node(child_id, tick);
-                        path.push(child_id);
-                        pos = start_depth + common as u32;
-                        cur = child_id;
-                    } else {
-                        let split_depth = start_depth + common as u32;
-                        let mid_id = self.split_node(child_id, split_depth, tick, pools);
-                        path.push(mid_id);
-                        pos = split_depth;
-                        cur = mid_id;
-                    }
-                }
-                None => {
-                    // Extend leaf in-place when cur has no children and is non-root;
-                    // otherwise attach a new leaf child.
-                    let can_extend = cur != ROOT_NODE_ID && self.node(cur).children.is_empty();
-                    if can_extend {
-                        let old_tick = self.node(cur).last_used_tick;
-                        self.lru_leaves.remove(&(old_tick, cur));
-                        {
-                            let n = self.node_mut(cur);
-                            n.edge_tokens.extend_from_slice(&tokens[pos as usize..]);
-                            n.depth = tokens.len() as u32;
-                            n.last_used_tick = tick;
-                        }
-                        self.lru_leaves.insert((tick, cur));
-                        break;
-                    }
-
-                    let leaf_node = RadixNode::new(
-                        Some(cur),
-                        pos,
-                        tokens.len() as u32,
-                        tokens[pos as usize..].to_vec(),
-                        self.num_pools,
-                        tick,
-                    );
-                    let leaf_id = self.alloc_node(leaf_node);
-                    self.node_mut(cur).children.insert(first, leaf_id);
-                    self.lru_leaves.insert((tick, leaf_id));
-                    path.push(leaf_id);
-                    break;
-                }
+    fn split_at(&mut self, split_depth: u32, mid_id: NodeId, pools: &mut [PoolState]) -> Self {
+        let num_pools = self.paged_blocks.len();
+        let mut mid = Self::new(num_pools);
+        for state_idx in 0..num_pools {
+            let split_idx =
+                self.paged_blocks[state_idx].partition_point(|b| b.end_pos <= split_depth);
+            if split_idx > 0 {
+                mid.paged_blocks[state_idx] =
+                    self.paged_blocks[state_idx].drain(..split_idx).collect();
             }
         }
-
-        path
-    }
-
-    fn split_node(
-        &mut self,
-        child_id: usize,
-        split_depth: u32,
-        tick: u64,
-        pools: &mut [PoolState],
-    ) -> usize {
-        let (parent_id, old_start, prefix_len, first_prefix, first_suffix, suffix_tokens, old_tick) = {
-            let child = self.node(child_id);
-            let prefix_len = (split_depth - child.start_depth) as usize;
-            (
-                child.parent.expect("non-root child has parent"),
-                child.start_depth,
-                prefix_len,
-                child.edge_tokens[0],
-                child.edge_tokens[prefix_len],
-                child.edge_tokens[prefix_len..].to_vec(),
-                child.last_used_tick,
-            )
-        };
-
-        let mut mid = RadixNode::new(
-            Some(parent_id),
-            old_start,
-            split_depth,
-            self.node(child_id).edge_tokens[..prefix_len].to_vec(),
-            self.num_pools,
-            tick,
-        );
-
-        let num_pools = self.num_pools;
-        let moved_ckpts: Vec<(usize, u32)> = {
-            let child = self.node_mut(child_id);
-            child.edge_tokens = suffix_tokens;
-            child.start_depth = split_depth;
-
-            for state_idx in 0..num_pools {
-                let split_idx =
-                    child.paged_blocks[state_idx].partition_point(|b| b.end_pos <= split_depth);
-                if split_idx > 0 {
-                    let moved: Vec<RadixPagedBlock> =
-                        child.paged_blocks[state_idx].drain(..split_idx).collect();
-                    mid.paged_blocks[state_idx] = moved;
-                }
-            }
-
-            let mut moved_ckpts = Vec::new();
-            for state_idx in 0..num_pools {
-                let split_idx =
-                    child.checkpoints[state_idx].partition_point(|c| c.pos <= split_depth);
-                if split_idx > 0 {
-                    let moved: Vec<RadixCkpt> =
-                        child.checkpoints[state_idx].drain(..split_idx).collect();
+        for (state_idx, pool) in pools.iter_mut().enumerate().take(num_pools) {
+            let split_idx = self.checkpoints[state_idx].partition_point(|c| c.pos <= split_depth);
+            if split_idx > 0 {
+                let moved: Vec<RadixCkpt> =
+                    self.checkpoints[state_idx].drain(..split_idx).collect();
+                if let Some(fixed) = pool.as_fixed_mut() {
                     for c in &moved {
-                        moved_ckpts.push((state_idx, c.ckpt_slot));
-                    }
-                    mid.checkpoints[state_idx] = moved;
-                }
-            }
-            moved_ckpts
-        };
-
-        mid.children.insert(first_suffix, child_id);
-        let mid_id = self.alloc_node(mid);
-        self.node_mut(child_id).parent = Some(mid_id);
-        self.node_mut(parent_id)
-            .children
-            .insert(first_prefix, mid_id);
-
-        for (state_idx, ckpt_slot) in moved_ckpts {
-            if let Some(fixed) = pools[state_idx].as_fixed_mut() {
-                if let Some(meta) = fixed.ckpt_meta[ckpt_slot as usize].as_mut() {
-                    meta.node_id = mid_id;
-                }
-            }
-        }
-
-        // Preserve child_id's leaf status in lru_leaves if it is a leaf.
-        if self.node(child_id).children.is_empty() {
-            debug_assert!(self.lru_leaves.contains(&(old_tick, child_id)));
-        }
-
-        mid_id
-    }
-
-    fn delete_empty_leaf_upward(&mut self, mut leaf_id: usize) {
-        while leaf_id != ROOT_NODE_ID {
-            let (parent_id, first_tok, is_empty_leaf) = {
-                let node = self.node(leaf_id);
-                let empty = node.children.is_empty() && node.is_storage_empty();
-                (
-                    node.parent.expect("non-root has parent"),
-                    node.edge_tokens[0],
-                    empty,
-                )
-            };
-
-            if !is_empty_leaf {
-                // If this node is a childless leaf with trailing unbacked tokens, trim edge_tokens to max_stored_end_pos.
-                if self.node(leaf_id).children.is_empty() {
-                    let keep_depth = self.node(leaf_id).max_stored_end_pos();
-                    let tick = self.node(leaf_id).last_used_tick;
-                    let start = self.node(leaf_id).start_depth;
-                    if keep_depth > start {
-                        let new_len = (keep_depth - start) as usize;
-                        let n = self.node_mut(leaf_id);
-                        n.edge_tokens.truncate(new_len);
-                        n.depth = keep_depth;
-                        self.lru_leaves.insert((tick, leaf_id));
-                    }
-                }
-                break;
-            }
-
-            let old_tick = self.node(leaf_id).last_used_tick;
-            self.lru_leaves.remove(&(old_tick, leaf_id));
-            self.node_mut(parent_id).children.remove(&first_tok);
-            self.nodes[leaf_id] = None;
-            self.free_node_ids.push(leaf_id);
-
-            if parent_id == ROOT_NODE_ID || !self.node(parent_id).children.is_empty() {
-                break;
-            }
-            // Parent just became childless; check whether it needs trimming or removal.
-            let parent_keep = self.node(parent_id).max_stored_end_pos();
-            let parent_start = self.node(parent_id).start_depth;
-            if parent_keep <= parent_start {
-                leaf_id = parent_id;
-            } else {
-                let new_len = (parent_keep - parent_start) as usize;
-                let tick = self.node(parent_id).last_used_tick;
-                let p = self.node_mut(parent_id);
-                p.edge_tokens.truncate(new_len);
-                p.depth = parent_keep;
-                self.lru_leaves.insert((tick, parent_id));
-                break;
-            }
-        }
-    }
-
-    fn evict_one_page(&mut self, target_state_idx: usize, pools: &mut [PoolState]) -> Option<u32> {
-        let mut skipped = Vec::new();
-        let mut reclaimed = None;
-
-        while let Some((tick, leaf_id)) = self.lru_leaves.pop_first() {
-            let can_pop_tail = {
-                let leaf = self.node(leaf_id);
-                if let Some(&tail_block) = leaf.paged_blocks[target_state_idx].last() {
-                    let target_end = tail_block.end_pos;
-                    // Tail block and all blocks/checkpoints at >= target_end must be unpinned.
-                    let all_pages_unpinned = (0..self.num_pools).all(|s_idx| {
-                        let Some(paged) = pools[s_idx].as_paged() else {
-                            return true;
-                        };
-                        leaf.paged_blocks[s_idx]
-                            .iter()
-                            .rev()
-                            .take_while(|b| b.end_pos >= target_end)
-                            .all(|b| paged.refcounts[b.physical_page as usize] == 0)
-                    });
-                    let all_ckpts_unpinned = (0..self.num_pools).all(|s_idx| {
-                        let Some(fixed) = pools[s_idx].as_fixed() else {
-                            return true;
-                        };
-                        leaf.checkpoints[s_idx]
-                            .iter()
-                            .rev()
-                            .take_while(|c| c.pos >= target_end)
-                            .all(|c| {
-                                fixed.ckpt_meta[c.ckpt_slot as usize]
-                                    .is_none_or(|m| m.pin_count == 0)
-                            })
-                    });
-                    all_pages_unpinned && all_ckpts_unpinned
-                } else {
-                    false
-                }
-            };
-
-            if !can_pop_tail {
-                skipped.push((tick, leaf_id));
-                continue;
-            }
-
-            let target_block = self.node_mut(leaf_id).paged_blocks[target_state_idx]
-                .pop()
-                .expect("checked non-empty");
-            let target_end = target_block.end_pos;
-            if let Some(paged) = pools[target_state_idx].as_paged_mut() {
-                paged.set_in_radix(target_block.physical_page, false);
-            }
-            reclaimed = Some(target_block.physical_page);
-
-            // Also evict any sibling-state blocks/checkpoints at >= target_end so depth stays < target_end.
-            for (s_idx, pool) in pools.iter_mut().enumerate().take(self.num_pools) {
-                if s_idx == target_state_idx {
-                    continue;
-                }
-                while self.node(leaf_id).paged_blocks[s_idx]
-                    .last()
-                    .is_some_and(|b| b.end_pos >= target_end)
-                {
-                    let b = self.node_mut(leaf_id).paged_blocks[s_idx]
-                        .pop()
-                        .expect("checked");
-                    if let Some(paged) = pool.as_paged_mut() {
-                        paged.set_in_radix(b.physical_page, false);
-                        paged.free_pages.push(b.physical_page);
-                    }
-                }
-            }
-            for (s_idx, pool) in pools.iter_mut().enumerate().take(self.num_pools) {
-                while self.node(leaf_id).checkpoints[s_idx]
-                    .last()
-                    .is_some_and(|c| c.pos >= target_end)
-                {
-                    let c = self.node_mut(leaf_id).checkpoints[s_idx]
-                        .pop()
-                        .expect("checked");
-                    if let Some(fixed) = pool.as_fixed_mut() {
-                        if let Some(meta) = fixed.ckpt_meta[c.ckpt_slot as usize].take() {
-                            fixed
-                                .unpinned_ckpts
-                                .remove(&(meta.last_used_tick, c.ckpt_slot));
-                            fixed.free_ckpt_slots.push(c.ckpt_slot);
+                        if let Some(meta) = fixed.ckpt_meta[c.ckpt_slot as usize].as_mut() {
+                            meta.node_id = mid_id;
                         }
                     }
                 }
+                mid.checkpoints[state_idx] = moved;
             }
-
-            let max_rem = self.node(leaf_id).max_stored_end_pos();
-            let start = self.node(leaf_id).start_depth;
-            if max_rem <= start {
-                self.delete_empty_leaf_upward(leaf_id);
-            } else {
-                let n = self.node_mut(leaf_id);
-                n.edge_tokens.truncate((max_rem - start) as usize);
-                n.depth = max_rem;
-                self.lru_leaves.insert((tick, leaf_id));
-            }
-            break;
         }
-
-        for entry in skipped {
-            self.lru_leaves.insert(entry);
-        }
-        if reclaimed.is_some() {
-            return reclaimed;
-        }
-
-        self.evict_unpinned_non_tail_page(target_state_idx, pools)
+        mid
     }
+}
 
-    fn subtree_has_pinned_ckpt(&self, root_id: usize, min_pos: u32, pools: &[PoolState]) -> bool {
-        let mut stack = vec![(root_id, true)];
-        while let Some((nid, is_root)) = stack.pop() {
-            let n = self.node(nid);
-            for (s_idx, pool) in pools.iter().enumerate().take(self.num_pools) {
-                let Some(fixed) = pool.as_fixed() else {
-                    continue;
-                };
-                for ckpt in &n.checkpoints[s_idx] {
-                    if (!is_root || ckpt.pos >= min_pos)
-                        && fixed.ckpt_meta[ckpt.ckpt_slot as usize].is_some_and(|m| m.pin_count > 0)
-                    {
+fn evict_one_page_in_tree(
+    tree: &mut UnifiedTreeCore<MultiStatePayload>,
+    target_state_idx: usize,
+    pools: &mut [PoolState],
+) -> Option<u32> {
+    let num_pools = pools.len();
+    let evicted = tree.try_evict_leaf_with(|arena, leaf_id, _tick| {
+        let can_pop_tail = {
+            let leaf = arena.node(leaf_id);
+            if let Some(&tail_block) = leaf.payload.paged_blocks[target_state_idx].last() {
+                let target_end = tail_block.end_pos;
+                let all_pages_unpinned = (0..num_pools).all(|s_idx| {
+                    let Some(paged) = pools[s_idx].as_paged() else {
                         return true;
-                    }
-                }
+                    };
+                    leaf.payload.paged_blocks[s_idx]
+                        .iter()
+                        .rev()
+                        .take_while(|b| b.end_pos >= target_end)
+                        .all(|b| paged.refcounts[b.physical_page as usize] == 0)
+                });
+                let all_ckpts_unpinned = (0..num_pools).all(|s_idx| {
+                    let Some(fixed) = pools[s_idx].as_fixed() else {
+                        return true;
+                    };
+                    leaf.payload.checkpoints[s_idx]
+                        .iter()
+                        .rev()
+                        .take_while(|c| c.pos >= target_end)
+                        .all(|c| {
+                            fixed.ckpt_meta[c.ckpt_slot as usize].is_none_or(|m| m.pin_count == 0)
+                        })
+                });
+                all_pages_unpinned && all_ckpts_unpinned
+            } else {
+                false
             }
-            for &child_id in n.children.values() {
-                stack.push((child_id, false));
-            }
-        }
-        false
-    }
+        };
 
-    fn evict_unpinned_non_tail_page(
-        &mut self,
-        target_state_idx: usize,
-        pools: &mut [PoolState],
-    ) -> Option<u32> {
-        let paged = pools[target_state_idx].as_paged()?;
-        let mut best: Option<(u64, usize, usize)> = None;
-        for (node_id, node_opt) in self.nodes.iter().enumerate() {
-            if node_id == ROOT_NODE_ID {
-                continue;
-            }
-            let Some(node) = node_opt.as_ref() else {
-                continue;
-            };
-            if let Some((b_idx, block)) = node.paged_blocks[target_state_idx]
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, b)| paged.refcounts[b.physical_page as usize] == 0)
-            {
-                if !self.subtree_has_pinned_ckpt(node_id, block.end_pos, pools)
-                    && best.is_none_or(|(best_tick, _, _)| node.last_used_tick < best_tick)
-                {
-                    best = Some((node.last_used_tick, node_id, b_idx));
-                }
-            }
+        if !can_pop_tail {
+            return None;
         }
 
-        let (_, node_id, b_idx) = best?;
-        let target_block = self.node_mut(node_id).paged_blocks[target_state_idx].remove(b_idx);
+        let target_block = arena.node_mut(leaf_id).payload.paged_blocks[target_state_idx]
+            .pop()
+            .expect("checked non-empty");
         let target_end = target_block.end_pos;
         if let Some(paged) = pools[target_state_idx].as_paged_mut() {
             paged.set_in_radix(target_block.physical_page, false);
         }
 
-        let num_pools = self.num_pools;
-        let drained_target: Vec<RadixPagedBlock> = self.node_mut(node_id).paged_blocks
-            [target_state_idx]
-            .drain(b_idx..)
-            .collect();
-        if let Some(paged) = pools[target_state_idx].as_paged_mut() {
-            for b in drained_target {
-                paged.set_in_radix(b.physical_page, false);
-                if paged.refcounts[b.physical_page as usize] == 0 {
-                    paged.free_pages.push(b.physical_page);
-                }
-            }
-        }
-
+        // Evict sibling-state blocks/checkpoints at >= target_end so node depth stays consistent.
         for (s_idx, pool) in pools.iter_mut().enumerate().take(num_pools) {
             if s_idx == target_state_idx {
                 continue;
             }
-            let split_idx =
-                self.node(node_id).paged_blocks[s_idx].partition_point(|b| b.end_pos < target_end);
-            let drained: Vec<RadixPagedBlock> = self.node_mut(node_id).paged_blocks[s_idx]
-                .drain(split_idx..)
-                .collect();
-            if let Some(paged) = pool.as_paged_mut() {
-                for b in drained {
+            while arena.node(leaf_id).payload.paged_blocks[s_idx]
+                .last()
+                .is_some_and(|b| b.end_pos >= target_end)
+            {
+                let b = arena.node_mut(leaf_id).payload.paged_blocks[s_idx]
+                    .pop()
+                    .expect("checked");
+                if let Some(paged) = pool.as_paged_mut() {
                     paged.set_in_radix(b.physical_page, false);
-                    if paged.refcounts[b.physical_page as usize] == 0 {
-                        paged.free_pages.push(b.physical_page);
-                    }
+                    paged.free_pages.push(b.physical_page);
                 }
             }
         }
-
         for (s_idx, pool) in pools.iter_mut().enumerate().take(num_pools) {
-            let split_idx =
-                self.node(node_id).checkpoints[s_idx].partition_point(|c| c.pos < target_end);
-            let drained: Vec<RadixCkpt> = self.node_mut(node_id).checkpoints[s_idx]
-                .drain(split_idx..)
-                .collect();
-            if let Some(fixed) = pool.as_fixed_mut() {
-                for c in drained {
+            while arena.node(leaf_id).payload.checkpoints[s_idx]
+                .last()
+                .is_some_and(|c| c.pos >= target_end)
+            {
+                let c = arena.node_mut(leaf_id).payload.checkpoints[s_idx]
+                    .pop()
+                    .expect("checked");
+                if let Some(fixed) = pool.as_fixed_mut() {
                     if let Some(meta) = fixed.ckpt_meta[c.ckpt_slot as usize].take() {
                         fixed
                             .unpinned_ckpts
@@ -857,77 +430,202 @@ impl RadixTree {
             }
         }
 
-        let mut children_stack: Vec<usize> = self
-            .node_mut(node_id)
-            .children
-            .drain()
-            .map(|(_, c)| c)
-            .collect();
-        while let Some(desc_id) = children_stack.pop() {
-            let desc = self.nodes[desc_id].take().expect("valid descendant");
-            if desc.children.is_empty() {
-                self.lru_leaves.remove(&(desc.last_used_tick, desc_id));
-            } else {
-                children_stack.extend(desc.children.into_values());
-            }
-            for (s_idx, blocks) in desc.paged_blocks.into_iter().enumerate() {
-                if let Some(paged) = pools[s_idx].as_paged_mut() {
-                    for b in blocks {
-                        paged.set_in_radix(b.physical_page, false);
-                        if paged.refcounts[b.physical_page as usize] == 0 {
-                            paged.free_pages.push(b.physical_page);
-                        }
-                    }
-                }
-            }
-            for (s_idx, ckpts) in desc.checkpoints.into_iter().enumerate() {
-                if let Some(fixed) = pools[s_idx].as_fixed_mut() {
-                    for c in ckpts {
-                        if let Some(meta) = fixed.ckpt_meta[c.ckpt_slot as usize].take() {
-                            fixed
-                                .unpinned_ckpts
-                                .remove(&(meta.last_used_tick, c.ckpt_slot));
-                            fixed.free_ckpt_slots.push(c.ckpt_slot);
-                        }
-                    }
-                }
-            }
-            self.free_node_ids.push(desc_id);
-        }
-
-        self.delete_empty_leaf_upward(node_id);
         Some(target_block.physical_page)
+    });
+
+    if let Some((leaf_id, phys)) = evicted {
+        tree.prune_upward(
+            leaf_id,
+            MultiStatePayload::is_storage_empty,
+            MultiStatePayload::max_stored_end_pos,
+        );
+        return Some(phys);
     }
 
-    fn evict_one_ckpt(&mut self, state_idx: usize, pools: &mut [PoolState]) -> Option<u32> {
-        let fixed = pools[state_idx].as_fixed_mut()?;
-        let (tick, ckpt_slot) = fixed.unpinned_ckpts.pop_first()?;
-        let meta = fixed.ckpt_meta[ckpt_slot as usize].take()?;
-        debug_assert_eq!(meta.last_used_tick, tick);
-        debug_assert_eq!(meta.pin_count, 0);
+    evict_unpinned_non_tail_page_in_tree(tree, target_state_idx, pools)
+}
 
-        let node = self.node_mut(meta.node_id);
-        if let Some(idx) = node.checkpoints[state_idx]
+fn subtree_has_pinned_ckpt(
+    arena: &NodeArena<MultiStatePayload>,
+    root_id: NodeId,
+    min_pos: u32,
+    pools: &[PoolState],
+) -> bool {
+    let num_pools = pools.len();
+    let mut stack = vec![(root_id, true)];
+    while let Some((nid, is_root)) = stack.pop() {
+        let n = arena.node(nid);
+        for (s_idx, pool) in pools.iter().enumerate().take(num_pools) {
+            let Some(fixed) = pool.as_fixed() else {
+                continue;
+            };
+            for ckpt in &n.payload.checkpoints[s_idx] {
+                if (!is_root || ckpt.pos >= min_pos)
+                    && fixed.ckpt_meta[ckpt.ckpt_slot as usize].is_some_and(|m| m.pin_count > 0)
+                {
+                    return true;
+                }
+            }
+        }
+        for child_id in n.children.values() {
+            stack.push((child_id, false));
+        }
+    }
+    false
+}
+
+fn evict_unpinned_non_tail_page_in_tree(
+    tree: &mut UnifiedTreeCore<MultiStatePayload>,
+    target_state_idx: usize,
+    pools: &mut [PoolState],
+) -> Option<u32> {
+    let num_pools = pools.len();
+    let best: Option<(u64, NodeId, usize)> = {
+        let paged = pools[target_state_idx].as_paged()?;
+        let arena = tree.arena();
+        let mut best: Option<(u64, NodeId, usize)> = None;
+        for (node_id, node) in arena.iter_occupied() {
+            if node_id == NodeId::ROOT {
+                continue;
+            }
+            if let Some((b_idx, block)) = node.payload.paged_blocks[target_state_idx]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, b)| paged.refcounts[b.physical_page as usize] == 0)
+            {
+                if !subtree_has_pinned_ckpt(arena, node_id, block.end_pos, pools)
+                    && best.is_none_or(|(best_tick, _, _)| node.last_access_tick < best_tick)
+                {
+                    best = Some((node.last_access_tick, node_id, b_idx));
+                }
+            }
+        }
+        best
+    };
+
+    let (_, node_id, b_idx) = best?;
+    let target_block = tree.node_mut(node_id).payload.paged_blocks[target_state_idx].remove(b_idx);
+    let target_end = target_block.end_pos;
+    if let Some(paged) = pools[target_state_idx].as_paged_mut() {
+        paged.set_in_radix(target_block.physical_page, false);
+    }
+
+    let drained_target: Vec<RadixPagedBlock> = tree.node_mut(node_id).payload.paged_blocks
+        [target_state_idx]
+        .drain(b_idx..)
+        .collect();
+    if let Some(paged) = pools[target_state_idx].as_paged_mut() {
+        for b in drained_target {
+            paged.set_in_radix(b.physical_page, false);
+            if paged.refcounts[b.physical_page as usize] == 0 {
+                paged.free_pages.push(b.physical_page);
+            }
+        }
+    }
+
+    for (s_idx, pool) in pools.iter_mut().enumerate().take(num_pools) {
+        if s_idx == target_state_idx {
+            continue;
+        }
+        let split_idx = tree.node(node_id).payload.paged_blocks[s_idx]
+            .partition_point(|b| b.end_pos < target_end);
+        let drained: Vec<RadixPagedBlock> = tree.node_mut(node_id).payload.paged_blocks[s_idx]
+            .drain(split_idx..)
+            .collect();
+        if let Some(paged) = pool.as_paged_mut() {
+            for b in drained {
+                paged.set_in_radix(b.physical_page, false);
+                if paged.refcounts[b.physical_page as usize] == 0 {
+                    paged.free_pages.push(b.physical_page);
+                }
+            }
+        }
+    }
+
+    for (s_idx, pool) in pools.iter_mut().enumerate().take(num_pools) {
+        let split_idx =
+            tree.node(node_id).payload.checkpoints[s_idx].partition_point(|c| c.pos < target_end);
+        let drained: Vec<RadixCkpt> = tree.node_mut(node_id).payload.checkpoints[s_idx]
+            .drain(split_idx..)
+            .collect();
+        if let Some(fixed) = pool.as_fixed_mut() {
+            for c in drained {
+                if let Some(meta) = fixed.ckpt_meta[c.ckpt_slot as usize].take() {
+                    fixed
+                        .unpinned_ckpts
+                        .remove(&(meta.last_used_tick, c.ckpt_slot));
+                    fixed.free_ckpt_slots.push(c.ckpt_slot);
+                }
+            }
+        }
+    }
+
+    let mut children_stack = tree.node_mut(node_id).children.drain_values();
+    while let Some(desc_id) = children_stack.pop() {
+        let mut desc = tree.arena_mut().free(desc_id);
+        children_stack.extend(desc.children.drain_values());
+        for (s_idx, blocks) in desc.payload.paged_blocks.into_iter().enumerate() {
+            if let Some(paged) = pools[s_idx].as_paged_mut() {
+                for b in blocks {
+                    paged.set_in_radix(b.physical_page, false);
+                    if paged.refcounts[b.physical_page as usize] == 0 {
+                        paged.free_pages.push(b.physical_page);
+                    }
+                }
+            }
+        }
+        for (s_idx, ckpts) in desc.payload.checkpoints.into_iter().enumerate() {
+            if let Some(fixed) = pools[s_idx].as_fixed_mut() {
+                for c in ckpts {
+                    if let Some(meta) = fixed.ckpt_meta[c.ckpt_slot as usize].take() {
+                        fixed
+                            .unpinned_ckpts
+                            .remove(&(meta.last_used_tick, c.ckpt_slot));
+                        fixed.free_ckpt_slots.push(c.ckpt_slot);
+                    }
+                }
+            }
+        }
+    }
+
+    tree.prune_upward(
+        node_id,
+        MultiStatePayload::is_storage_empty,
+        MultiStatePayload::max_stored_end_pos,
+    );
+    Some(target_block.physical_page)
+}
+
+fn evict_one_ckpt_in_tree(
+    tree: &mut UnifiedTreeCore<MultiStatePayload>,
+    state_idx: usize,
+    pools: &mut [PoolState],
+) -> Option<u32> {
+    let fixed = pools[state_idx].as_fixed_mut()?;
+    let (tick, ckpt_slot) = fixed.unpinned_ckpts.pop_first()?;
+    let meta = fixed.ckpt_meta[ckpt_slot as usize].take()?;
+    debug_assert_eq!(meta.last_used_tick, tick);
+    debug_assert_eq!(meta.pin_count, 0);
+
+    let is_leaf = {
+        let node = tree.node_mut(meta.node_id);
+        if let Some(idx) = node.payload.checkpoints[state_idx]
             .iter()
             .position(|c| c.ckpt_slot == ckpt_slot)
         {
-            node.checkpoints[state_idx].remove(idx);
+            node.payload.checkpoints[state_idx].remove(idx);
         }
-        let is_leaf = node.children.is_empty();
-        if is_leaf {
-            self.delete_empty_leaf_upward(meta.node_id);
-        }
-        Some(ckpt_slot)
+        node.children.is_empty()
+    };
+    if is_leaf {
+        tree.prune_upward(
+            meta.node_id,
+            MultiStatePayload::is_storage_empty,
+            MultiStatePayload::max_stored_end_pos,
+        );
     }
-}
-
-fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
-    let limit = a.len().min(b.len());
-    let mut i = 0;
-    while i < limit && a[i] == b[i] {
-        i += 1;
-    }
-    i
+    Some(ckpt_slot)
 }
 
 #[derive(Debug, Clone)]
@@ -965,7 +663,7 @@ pub struct CacheManager {
     state_index: HashMap<StateId, usize>,
     primary_paged_idx: Option<usize>,
     cost_gate_enabled: bool,
-    radix: RadixTree,
+    radix: UnifiedTreeCore<MultiStatePayload>,
     requests: HashMap<SlotHandle, RequestEntry>,
 }
 
@@ -1077,7 +775,7 @@ impl CacheManager {
             state_index,
             primary_paged_idx,
             cost_gate_enabled,
-            radix: RadixTree::new(num_pools),
+            radix: UnifiedTreeCore::new(MultiStatePayload::new(num_pools)),
             requests: HashMap::new(),
         })
     }
@@ -1195,7 +893,9 @@ impl CacheManager {
         let mut freed = 0;
         for s_idx in 0..self.pools.len() {
             if self.pools[s_idx].is_paged() {
-                while let Some(phys) = self.radix.evict_one_page(s_idx, &mut self.pools) {
+                while let Some(phys) =
+                    evict_one_page_in_tree(&mut self.radix, s_idx, &mut self.pools)
+                {
                     if let Some(paged) = self.pools[s_idx].as_paged_mut() {
                         paged.free_pages.push(phys);
                     }
@@ -1203,7 +903,9 @@ impl CacheManager {
                 }
             }
             if self.pools[s_idx].as_fixed().is_some() {
-                while let Some(ckpt_slot) = self.radix.evict_one_ckpt(s_idx, &mut self.pools) {
+                while let Some(ckpt_slot) =
+                    evict_one_ckpt_in_tree(&mut self.radix, s_idx, &mut self.pools)
+                {
                     if let Some(fixed) = self.pools[s_idx].as_fixed_mut() {
                         fixed.free_ckpt_slots.push(ckpt_slot);
                     }
@@ -1352,7 +1054,7 @@ impl CacheManager {
         recompute_cost_per_token: u64,
         max_resume_pos: u32,
     ) -> RestorePlan {
-        let (matched_tokens, path) = self.radix.walk_match(tokens);
+        let (matched_tokens, path) = self.radix.match_prefix(tokens);
         if matched_tokens == 0 || max_resume_pos == 0 || self.pools.is_empty() {
             return RestorePlan {
                 matched_tokens,
@@ -1400,7 +1102,7 @@ impl CacheManager {
                     let mut positions = Vec::new();
                     for &(node_id, node_match_end) in &path {
                         let cap = node_match_end.min(limit);
-                        for ckpt in &self.radix.node(node_id).checkpoints[s_idx] {
+                        for ckpt in &self.radix.node(node_id).payload.checkpoints[s_idx] {
                             if ckpt.pos <= cap {
                                 positions.push(ckpt.pos);
                             }
@@ -1535,7 +1237,7 @@ impl CacheManager {
             ));
         }
 
-        let (matched_tokens, path) = self.radix.walk_match(&tokens[..resume_pos as usize]);
+        let (matched_tokens, path) = self.radix.match_prefix(&tokens[..resume_pos as usize]);
         if matched_tokens < resume_pos {
             return Err(CacheError::InvalidState(format!(
                 "prefix mismatch: requested resume_pos={resume_pos}, matched={matched_tokens}"
@@ -1660,7 +1362,7 @@ impl CacheManager {
         }
 
         let prefix_tokens = req.tokens[..pos as usize].to_vec();
-        let (matched, path) = self.radix.walk_match(&prefix_tokens);
+        let (matched, path) = self.radix.match_prefix(&prefix_tokens);
         let existing_ckpts: Vec<Option<u32>> = ckpt_states
             .iter()
             .map(|&s_idx| {
@@ -1738,7 +1440,7 @@ impl CacheManager {
         }
         self.publish_committed_pages(handle);
 
-        let inserted_path = self.radix.ensure_path(&prefix_tokens, &mut self.pools);
+        let inserted_path = self.ensure_radix_path(&prefix_tokens);
         let target_node_id = *inserted_path.last().expect("non-empty path");
         let tick = self.radix.next_tick();
 
@@ -1798,7 +1500,7 @@ impl CacheManager {
                 }
                 continue;
             };
-            let inserted_path = self.radix.ensure_path(&prefix_tokens, &mut self.pools);
+            let inserted_path = self.ensure_radix_path(&prefix_tokens);
             let target_node_id = *inserted_path.last().expect("non-empty path");
             let tick = self.radix.next_tick();
 
@@ -1920,8 +1622,7 @@ impl CacheManager {
         let phys = if let Some(p) = free_opt {
             p
         } else {
-            self.radix
-                .evict_one_page(state_idx, &mut self.pools)
+            evict_one_page_in_tree(&mut self.radix, state_idx, &mut self.pools)
                 .expect("pre-checked available_pages covers eviction")
         };
         let paged = self.pools[state_idx].as_paged_mut().expect("paged pool");
@@ -1929,18 +1630,31 @@ impl CacheManager {
         phys
     }
 
+    fn ensure_radix_path(&mut self, prefix_tokens: &[u32]) -> Vec<NodeId> {
+        let num_pools = self.pools.len();
+        let pools = &mut self.pools;
+        self.radix
+            .ensure_path(prefix_tokens, |child_payload, split_depth, mid_id, _| {
+                if mid_id.is_none() {
+                    MultiStatePayload::new(num_pools)
+                } else {
+                    child_payload.split_at(split_depth, mid_id, pools)
+                }
+            })
+    }
+
     fn alloc_ckpt_slot(&mut self, state_idx: usize) -> Option<u32> {
         let free_opt = self.pools[state_idx].as_fixed_mut()?.free_ckpt_slots.pop();
         if free_opt.is_some() {
             return free_opt;
         }
-        self.radix.evict_one_ckpt(state_idx, &mut self.pools)
+        evict_one_ckpt_in_tree(&mut self.radix, state_idx, &mut self.pools)
     }
 
     fn insert_ckpt_into_node(
         &mut self,
         state_idx: usize,
-        node_id: usize,
+        node_id: NodeId,
         pos: u32,
         ckpt_slot: u32,
         tick: u64,
@@ -1953,18 +1667,18 @@ impl CacheManager {
             });
             fixed.unpinned_ckpts.insert((tick, ckpt_slot));
         }
-        let ckpts = &mut self.radix.node_mut(node_id).checkpoints[state_idx];
+        let ckpts = &mut self.radix.node_mut(node_id).payload.checkpoints[state_idx];
         let insert_idx = ckpts.partition_point(|c| c.pos < pos);
         ckpts.insert(insert_idx, RadixCkpt { pos, ckpt_slot });
     }
 
-    fn find_ckpt_slot_in_node(&self, node_id: usize, state_idx: usize, pos: u32) -> Option<u32> {
-        let ckpts = &self.radix.node(node_id).checkpoints[state_idx];
+    fn find_ckpt_slot_in_node(&self, node_id: NodeId, state_idx: usize, pos: u32) -> Option<u32> {
+        let ckpts = &self.radix.node(node_id).payload.checkpoints[state_idx];
         let idx = ckpts.binary_search_by_key(&pos, |c| c.pos).ok()?;
         Some(ckpts[idx].ckpt_slot)
     }
 
-    fn find_ckpt_slot(&self, path: &[(usize, u32)], state_idx: usize, pos: u32) -> Option<u32> {
+    fn find_ckpt_slot(&self, path: &[(NodeId, u32)], state_idx: usize, pos: u32) -> Option<u32> {
         for &(node_id, match_end) in path {
             if match_end < pos {
                 continue;
@@ -1978,7 +1692,7 @@ impl CacheManager {
 
     fn contiguous_paged_pos(
         &self,
-        path: &[(usize, u32)],
+        path: &[(NodeId, u32)],
         state_idx: usize,
         page_size: u32,
         limit: u32,
@@ -1988,7 +1702,7 @@ impl CacheManager {
 
         for &(node_id, match_end) in path {
             let cap = match_end.min(limit);
-            for block in &self.radix.node(node_id).paged_blocks[state_idx] {
+            for block in &self.radix.node(node_id).payload.paged_blocks[state_idx] {
                 if block.end_pos > cap {
                     return last_valid;
                 }
@@ -2005,7 +1719,7 @@ impl CacheManager {
 
     fn collect_paged_pages(
         &self,
-        path: &[(usize, u32)],
+        path: &[(NodeId, u32)],
         state_idx: usize,
         page_size: u32,
         target_pos: u32,
@@ -2016,7 +1730,7 @@ impl CacheManager {
 
         for &(node_id, match_end) in path {
             let cap = match_end.min(target_pos);
-            for block in &self.radix.node(node_id).paged_blocks[state_idx] {
+            for block in &self.radix.node(node_id).payload.paged_blocks[state_idx] {
                 if block.end_pos > cap {
                     break;
                 }
@@ -2084,7 +1798,7 @@ impl CacheManager {
         }
 
         let prefix_tokens = self.requests[&handle].tokens[..max_aligned as usize].to_vec();
-        let path = self.radix.ensure_path(&prefix_tokens, &mut self.pools);
+        let path = self.ensure_radix_path(&prefix_tokens);
 
         for (s_idx, page_size, pages) in per_state_pages {
             let mut lp = 0usize;
@@ -2096,7 +1810,7 @@ impl CacheManager {
                         break;
                     }
                     let phys = pages[lp];
-                    let blocks = &mut self.radix.node_mut(node_id).paged_blocks[s_idx];
+                    let blocks = &mut self.radix.node_mut(node_id).payload.paged_blocks[s_idx];
                     let pos_idx = blocks.partition_point(|b| b.end_pos < end_pos);
                     if pos_idx < blocks.len() && blocks[pos_idx].end_pos == end_pos {
                         let existing = blocks[pos_idx].physical_page;

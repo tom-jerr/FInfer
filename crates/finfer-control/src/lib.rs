@@ -4,3 +4,4 @@ pub mod cache;
 pub mod coordinator;
 pub mod fsm;
 pub mod scheduler;
+pub mod tree_core;

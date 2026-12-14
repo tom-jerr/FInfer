@@ -192,12 +192,8 @@ fn aisim_hybrid_3state_qwen3_5_0_8b_replay_is_deterministic_with_zero_leaks() {
 
 #[test]
 fn aisim_hybrid_preemption_recovery_under_tight_capacity() {
-    let perf = LookupPerfModel::from_tables(
-        vec![(1, 40), (64, 180)],
-        vec![(1, 30), (8, 55)],
-        10,
-        10,
-    );
+    let perf =
+        LookupPerfModel::from_tables(vec![(1, 40), (64, 180)], vec![(1, 30), (8, 55)], 10, 10);
 
     // Tight capacity: only 20 paged KV pages and 2 FixedSlot entries while 6 requests arrive simultaneously.
     let mut cfg = make_qwen3_5_0_8b_hybrid_config(20, 2, 8, 6);

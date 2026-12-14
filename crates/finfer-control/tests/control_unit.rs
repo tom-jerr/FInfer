@@ -1140,6 +1140,7 @@ fn finfer_control_contains_no_model_or_backend_specific_names() {
         include_str!("../src/cache.rs"),
         include_str!("../src/coordinator.rs"),
         include_str!("../src/scheduler.rs"),
+        include_str!("../src/tree_core.rs"),
     ];
     let forbidden = ["qwen", "deepseek", "llama", "kv_indptr", "flashinfer"];
     for src in sources {

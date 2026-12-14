@@ -160,8 +160,7 @@ pub fn run_replay(
                             if !t.initial_hit_recorded {
                                 t.initial_hit_recorded = true;
                                 total_prompt_tokens += u64::from(t.prompt_len);
-                                total_cached_tokens +=
-                                    u64::from((*cached_len).min(t.prompt_len));
+                                total_cached_tokens += u64::from((*cached_len).min(t.prompt_len));
                             }
                         }
                     }
@@ -192,9 +191,7 @@ pub fn run_replay(
         }
 
         let next_finish = in_flight.front().map(|s| s.finish_us);
-        let next_arrival = requests
-            .get(next_arrival_idx)
-            .map(|r| r.arrival_time_us);
+        let next_arrival = requests.get(next_arrival_idx).map(|r| r.arrival_time_us);
 
         match (next_finish, next_arrival) {
             (Some(fin_us), Some(arr_us)) if arr_us < fin_us => {

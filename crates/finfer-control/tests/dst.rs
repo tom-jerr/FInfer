@@ -42,7 +42,10 @@ impl PlanTarget for TestPlanTarget {
     ) -> Result<(), ContractError> {
         assert!(ring_slot < PLAN_RING_SLOTS);
         assert_eq!(payload.header.abi_version, ABI_VERSION);
-        assert_eq!(payload.req_slots.len(), payload.header.num_requests as usize);
+        assert_eq!(
+            payload.req_slots.len(),
+            payload.header.num_requests as usize
+        );
         assert_eq!(
             payload.req_generations.len(),
             payload.header.num_requests as usize
@@ -320,14 +323,17 @@ fn active_in_flight_entries(
     scheduler: &Scheduler<CacheManager>,
     step_id: u64,
 ) -> Option<Vec<SlotEntry>> {
-    scheduler.in_flight_slots().iter().find_map(|slot| match slot {
-        InFlightSlot::InFlight {
-            step_id: id,
-            entries,
-            ..
-        } if *id == step_id => Some(entries.clone()),
-        _ => None,
-    })
+    scheduler
+        .in_flight_slots()
+        .iter()
+        .find_map(|slot| match slot {
+            InFlightSlot::InFlight {
+                step_id: id,
+                entries,
+                ..
+            } if *id == step_id => Some(entries.clone()),
+            _ => None,
+        })
 }
 
 fn run_dst_sequence(config: RuntimeConfig, ops: Vec<DstOp>) {
@@ -452,10 +458,7 @@ fn run_dst_sequence(config: RuntimeConfig, ops: Vec<DstOp>) {
                             .cancelled
                             .iter()
                             .any(|&(_, h)| h == cancelled_handle));
-                        assert!(!outcome
-                            .finished
-                            .iter()
-                            .any(|&(_, h)| h == cancelled_handle));
+                        assert!(!outcome.finished.iter().any(|&(_, h)| h == cancelled_handle));
                         assert!(!outcome
                             .emitted
                             .iter()
@@ -509,7 +512,9 @@ fn run_dst_sequence(config: RuntimeConfig, ops: Vec<DstOp>) {
                         .any(|(_, _, entries)| entries.iter().any(|e| e.handle == h));
                     let res = scheduler.preempt(h);
                     if is_in_flight {
-                        assert!(matches!(res, Err(ScheduleError::RequestInFlight(bad)) if bad == h));
+                        assert!(
+                            matches!(res, Err(ScheduleError::RequestInFlight(bad)) if bad == h)
+                        );
                     } else if matches!(
                         prev_state,
                         RequestState::Prefilling | RequestState::Decoding
