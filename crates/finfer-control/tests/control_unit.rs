@@ -72,6 +72,35 @@ impl PlanTarget for RecordingTarget {
     }
 }
 
+struct FailingTarget {
+    writes: u64,
+}
+
+impl FailingTarget {
+    fn new() -> Self {
+        Self { writes: 0 }
+    }
+}
+
+impl PlanTarget for FailingTarget {
+    fn write_slot(
+        &mut self,
+        _ring_slot: usize,
+        _payload: &PlanPayload<'_>,
+    ) -> Result<(), ContractError> {
+        Err(ContractError::OutOfBounds {
+            field: "mock",
+            offset: 0,
+            len_bytes: 4,
+            slot_bytes: 0,
+        })
+    }
+
+    fn write_count(&self) -> u64 {
+        self.writes
+    }
+}
+
 struct MockCache {
     page_size: u32,
     total_pages: u32,
@@ -230,6 +259,19 @@ impl CachePort for MockCache {
             page_deltas,
             state_ops: Vec::new(),
         })
+    }
+
+    fn rollback_step(&mut self, items: &[StepReserveItem], plan: &StepCachePlan) {
+        for delta in &plan.page_deltas {
+            if let Some(item) = items.iter().find(|i| i.handle.slot == delta.slot) {
+                if let Some(pages) = self.req_pages.get_mut(&item.handle) {
+                    if let Some(pos) = pages.iter().position(|&p| p == delta.physical_page) {
+                        pages.remove(pos);
+                        self.free_pages.push(delta.physical_page);
+                    }
+                }
+            }
+        }
     }
 
     fn release_request(&mut self, handle: SlotHandle) {
@@ -862,6 +904,217 @@ fn recompute_preemption_preserves_tokens_and_rejects_invalid_submissions() {
     assert!(o3.emitted[0].finished);
     assert_eq!(o3.finished, vec![(ReqId(2), h)]);
     assert_eq!(sched.cache().active_page_count(), 0);
+}
+
+#[test]
+fn multi_prefilling_oom_preemption_recovery_under_max_in_flight_gt_1() {
+    let cfg = test_config(4, 4, 2); // max_prefill_tokens = 4, max_in_flight = 2
+    let cache = MockCache::new(4, 2); // Only 2 pages total
+    let mut sched = Scheduler::new(cfg, cache);
+    let mut target = RecordingTarget::new();
+
+    let a = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            max_new_tokens: 1,
+            priority: 2,
+        })
+        .unwrap();
+    let b = sched
+        .submit(RequestInput {
+            req_id: ReqId(2),
+            prompt_tokens: vec![11, 12, 13, 14, 15, 16, 17, 18],
+            max_new_tokens: 1,
+            priority: 1,
+        })
+        .unwrap();
+
+    // Admit A chunk 1 -> uses page 0
+    let s0 = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    assert_eq!(target.last_req_slots, vec![a.slot.0]);
+    // Admit B chunk 1 while A is in-flight -> uses page 1 (0 free pages remain)
+    let s1 = sched.schedule_step(1, &mut target).unwrap().unwrap();
+    assert_eq!(target.last_req_slots, vec![b.slot.0]);
+
+    sched.complete_step(s0.header.step_id, &[0], 0).unwrap();
+    sched.complete_step(s1.header.step_id, &[0], 0).unwrap();
+    assert_eq!(sched.request_state(a), Some(RequestState::Prefilling));
+    assert_eq!(sched.request_state(b), Some(RequestState::Prefilling));
+    assert_eq!(sched.cache().free_page_count(), 0);
+
+    // Step 2: both A and B need 1 more page to finish prefill, 0 free pages, 0 decoding requests.
+    // Scheduler must preempt lower-priority B to Queued so A finishes without deadlocking.
+    let s2 = sched
+        .schedule_step(2, &mut target)
+        .unwrap()
+        .expect("must preempt B and schedule A instead of deadlocking");
+    assert_eq!(target.last_req_slots, vec![a.slot.0]);
+    assert_eq!(sched.request_state(b), Some(RequestState::Queued));
+
+    // Complete A (finishes with max_new_tokens = 1, freeing 2 pages)
+    let o2 = sched.complete_step(s2.header.step_id, &[99], 0).unwrap();
+    assert_eq!(o2.finished, vec![(ReqId(1), a)]);
+    assert_eq!(sched.cache().free_page_count(), 2);
+
+    // Now B re-admits and completes cleanly across 2 prefill chunks
+    let s3 = sched.schedule_step(3, &mut target).unwrap().unwrap();
+    sched.complete_step(s3.header.step_id, &[0], 0).unwrap();
+    let s4 = sched.schedule_step(4, &mut target).unwrap().unwrap();
+    let o4 = sched.complete_step(s4.header.step_id, &[88], 0).unwrap();
+    assert_eq!(o4.finished, vec![(ReqId(2), b)]);
+    assert_eq!(sched.cache().free_page_count(), 2);
+    assert_eq!(sched.cache().active_page_count(), 0);
+}
+
+#[test]
+fn write_slot_error_and_layout_overflow_rollback_all_pages() {
+    // A. write_slot failure during new admission (bind_prefix + reserve_step) rolls back 100%
+    let cfg = test_config(4, 32, 1);
+    let mut cache = MockCache::new(4, 8);
+    cache.prefix_match_len = 4; // bind_prefix uses 1 page, reserve_step uses 1 page
+    let mut sched = Scheduler::new(cfg, cache);
+    let mut failing = FailingTarget::new();
+
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            max_new_tokens: 4,
+            priority: 1,
+        })
+        .unwrap();
+
+    let err = sched.schedule_step(0, &mut failing).unwrap_err();
+    assert!(matches!(err, ScheduleError::Contract(_)));
+    assert_eq!(sched.cache().free_page_count(), 8);
+    assert_eq!(sched.cache().active_page_count(), 0);
+    assert_eq!(sched.request_state(h), Some(RequestState::Queued));
+    assert!(sched
+        .in_flight_slots()
+        .iter()
+        .all(|s| matches!(s, InFlightSlot::Free)));
+
+    // B. write_slot failure during active Decoding crossing page boundary rolls back new page only
+    sched.cache_mut().prefix_match_len = 0;
+    let h_active = sched
+        .submit(RequestInput {
+            req_id: ReqId(2),
+            prompt_tokens: vec![10, 11, 12, 13],
+            max_new_tokens: 4,
+            priority: 2,
+        })
+        .unwrap();
+    // Cancel queued h so only h_active runs
+    sched.cancel(h).unwrap();
+    let mut recorder = RecordingTarget::new();
+    let p0 = sched.schedule_step(1, &mut recorder).unwrap().unwrap();
+    sched.complete_step(p0.header.step_id, &[100], 0).unwrap();
+    assert_eq!(sched.request_state(h_active), Some(RequestState::Decoding));
+    assert_eq!(sched.cache().free_page_count(), 7); // 1 page held by h_active
+
+    let err_decode = sched.schedule_step(2, &mut failing).unwrap_err();
+    assert!(matches!(err_decode, ScheduleError::Contract(_)));
+    assert_eq!(sched.cache().free_page_count(), 7);
+    assert_eq!(sched.cache().active_page_count(), 1);
+    assert_eq!(sched.cache().release_count(h_active), 0);
+    assert_eq!(sched.request_state(h_active), Some(RequestState::Decoding));
+    assert!(sched
+        .in_flight_slots()
+        .iter()
+        .all(|s| matches!(s, InFlightSlot::Free)));
+
+    // C. Post-reserve_step LayoutCapacityExceeded (max_page_updates = 1) rolls back all pages
+    let mut cfg_small = test_config(4, 32, 1);
+    cfg_small.layout = PlanLayout::new_core(0, 4, 32, 1, 4); // max_page_updates = 1
+    let mut cache_small = MockCache::new(4, 8);
+    cache_small.prefix_match_len = 4; // bind_prefix (1 delta) + reserve_step (1 delta) = 2 > 1
+    let mut sched_small = Scheduler::new(cfg_small, cache_small);
+    let mut rec_small = RecordingTarget::new();
+
+    let h_new = sched_small
+        .submit(RequestInput {
+            req_id: ReqId(10),
+            prompt_tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            max_new_tokens: 2,
+            priority: 1,
+        })
+        .unwrap();
+    let err_ovf_new = sched_small.schedule_step(0, &mut rec_small).unwrap_err();
+    assert!(matches!(
+        err_ovf_new,
+        ScheduleError::LayoutCapacityExceeded("page_deltas")
+    ));
+    assert_eq!(sched_small.cache().free_page_count(), 8);
+    assert_eq!(sched_small.cache().active_page_count(), 0);
+    assert_eq!(sched_small.request_state(h_new), Some(RequestState::Queued));
+    assert_eq!(rec_small.write_count(), 0);
+
+    // D. Post-reserve_step LayoutCapacityExceeded on 2 already-active Decoding requests
+    sched_small.cancel(h_new).unwrap();
+    sched_small.cache_mut().prefix_match_len = 0;
+    let d1 = sched_small
+        .submit(RequestInput {
+            req_id: ReqId(11),
+            prompt_tokens: vec![1, 2, 3, 4],
+            max_new_tokens: 8,
+            priority: 1,
+        })
+        .unwrap();
+    let s_d1 = sched_small
+        .schedule_step(1, &mut rec_small)
+        .unwrap()
+        .unwrap();
+    sched_small
+        .complete_step(s_d1.header.step_id, &[50], 0)
+        .unwrap();
+    for epoch in 2..=5 {
+        let step = sched_small
+            .schedule_step(epoch, &mut rec_small)
+            .unwrap()
+            .unwrap();
+        sched_small
+            .complete_step(step.header.step_id, &[51], 0)
+            .unwrap();
+    }
+
+    let d2 = sched_small
+        .submit(RequestInput {
+            req_id: ReqId(12),
+            prompt_tokens: vec![5, 6, 7, 8],
+            max_new_tokens: 8,
+            priority: 1,
+        })
+        .unwrap();
+    let s_d2 = sched_small
+        .schedule_step(6, &mut rec_small)
+        .unwrap()
+        .unwrap();
+    assert_eq!(s_d2.header.step_mode, StepMode::Prefill as u32);
+    sched_small
+        .complete_step(s_d2.header.step_id, &[60], 0)
+        .unwrap();
+
+    assert_eq!(sched_small.request_state(d1), Some(RequestState::Decoding));
+    assert_eq!(sched_small.request_state(d2), Some(RequestState::Decoding));
+    assert_eq!(sched_small.cache().free_page_count(), 5); // 3 pages held (2 by d1, 1 by d2)
+
+    let writes_before = rec_small.write_count();
+    let err_ovf_dec = sched_small.schedule_step(7, &mut rec_small).unwrap_err();
+    assert!(matches!(
+        err_ovf_dec,
+        ScheduleError::LayoutCapacityExceeded("page_deltas")
+    ));
+    // Both newly reserved decode pages must be rolled back cleanly
+    assert_eq!(sched_small.cache().free_page_count(), 5);
+    assert_eq!(sched_small.cache().active_page_count(), 3);
+    assert_eq!(rec_small.write_count(), writes_before);
+    assert_eq!(sched_small.request_state(d1), Some(RequestState::Decoding));
+    assert_eq!(sched_small.request_state(d2), Some(RequestState::Decoding));
+    assert!(sched_small
+        .in_flight_slots()
+        .iter()
+        .all(|s| matches!(s, InFlightSlot::Free)));
 }
 
 #[test]

@@ -90,6 +90,9 @@ pub trait CachePort {
         decode_headroom_pages: u32,
     ) -> Result<StepCachePlan, CacheError>;
 
+    /// Rolls back pages/slots allocated by a prior [`CachePort::reserve_step`] call.
+    fn rollback_step(&mut self, items: &[StepReserveItem], plan: &StepCachePlan);
+
     /// Releases all pages and slots owned by `handle` (idempotent if already released).
     fn release_request(&mut self, handle: SlotHandle);
 }
@@ -330,6 +333,7 @@ struct StepPlan<State> {
     newly_bound: Vec<(SlotHandle, Vec<u32>, u32)>,
     page_deltas: Vec<PageDelta>,
     state_ops: Vec<StateOp>,
+    reserved_plan: StepCachePlan,
     _state: PhantomData<State>,
 }
 
@@ -350,6 +354,7 @@ impl StepPlan<DraftPlan> {
             newly_bound: Vec::new(),
             page_deltas: Vec::new(),
             state_ops: Vec::new(),
+            reserved_plan: StepCachePlan::default(),
             _state: PhantomData,
         }
     }
@@ -463,6 +468,7 @@ impl StepPlan<DraftPlan> {
             newly_bound: self.newly_bound,
             page_deltas: self.page_deltas,
             state_ops: self.state_ops,
+            reserved_plan: self.reserved_plan,
             _state: PhantomData,
         })
     }
@@ -509,16 +515,18 @@ impl StepPlan<CheckedPlan> {
             }
         };
 
-        self.page_deltas.extend(step_plan.page_deltas);
-        self.state_ops.extend(step_plan.state_ops);
+        self.page_deltas.extend_from_slice(&step_plan.page_deltas);
+        self.state_ops.extend_from_slice(&step_plan.state_ops);
 
         if self.page_deltas.len() > config.layout.max_page_updates as usize {
+            cache.rollback_step(&self.reserve_items, &step_plan);
             for h in bound_handles {
                 cache.release_request(h);
             }
             return Err(ScheduleError::LayoutCapacityExceeded("page_deltas"));
         }
         if self.state_ops.len() > config.layout.max_state_ops as usize {
+            cache.rollback_step(&self.reserve_items, &step_plan);
             for h in bound_handles {
                 cache.release_request(h);
             }
@@ -540,14 +548,16 @@ impl StepPlan<CheckedPlan> {
             newly_bound: self.newly_bound,
             page_deltas: self.page_deltas,
             state_ops: self.state_ops,
+            reserved_plan: step_plan,
             _state: PhantomData,
         })
     }
 }
 
 impl StepPlan<ReservedPlan> {
-    fn emit(
+    fn emit<C: CachePort>(
         self,
+        cache: &mut C,
         target: &mut dyn PlanTarget,
         layout: &PlanLayout,
         runtime_generation: u64,
@@ -605,7 +615,14 @@ impl StepPlan<ReservedPlan> {
             state_op_args: &so_args,
         };
 
-        target.write_slot(self.ring_slot, &payload)?;
+        if let Err(err) = target.write_slot(self.ring_slot, &payload) {
+            cache.rollback_step(&self.reserve_items, &self.reserved_plan);
+            for (handle, _, _) in self.newly_bound {
+                cache.release_request(handle);
+            }
+            return Err(ScheduleError::Contract(err));
+        }
+
         let newly_admitted = self
             .newly_bound
             .into_iter()
@@ -1138,6 +1155,7 @@ impl<C: CachePort> Scheduler<C> {
             match checked.reserve(&mut self.cache, &self.config) {
                 Ok(reserved) => {
                     let (scheduled, entries, newly_admitted) = reserved.emit(
+                        &mut self.cache,
                         ring_writer,
                         &self.config.layout,
                         self.config.runtime_generation,
@@ -1159,10 +1177,20 @@ impl<C: CachePort> Scheduler<C> {
                     return Ok(Some(scheduled));
                 }
                 Err(ScheduleError::Cache(CacheError::OutOfMemory { .. })) => {
-                    // Upfront rejection of the packed tail: shrink candidate set if a newly queued
-                    // request caused OOM, preserving already-prefilling requests or trying fewer.
+                    // 1. Drop trailing Queued (unadmitted) candidate first.
                     if candidates.last().is_some_and(|&(_, is_new, _)| is_new) {
                         candidates.pop();
+                        continue;
+                    }
+                    // 2. Shrink packed Prefilling batch so the highest-priority request can retry.
+                    if candidates.len() > 1 {
+                        candidates.pop();
+                        continue;
+                    }
+                    // 3. Remaining Prefilling request still OOMs: preempt a non-in-flight victim
+                    //    (Decoding first, then another Prefilling peer) to break multi-Prefill deadlock.
+                    if let Some(victim) = self.find_preemptable_victim_excluding(&candidates) {
+                        self.preempt(victim)?;
                         continue;
                     }
                     return Ok(None);
@@ -1219,6 +1247,7 @@ impl<C: CachePort> Scheduler<C> {
             match checked.reserve(&mut self.cache, &self.config) {
                 Ok(reserved) => {
                     let (scheduled, entries, _) = reserved.emit(
+                        &mut self.cache,
                         ring_writer,
                         &self.config.layout,
                         self.config.runtime_generation,
@@ -1252,6 +1281,30 @@ impl<C: CachePort> Scheduler<C> {
         }
 
         Ok(None)
+    }
+
+    fn find_preemptable_victim_excluding(&self, keep: &[(usize, bool, u32)]) -> Option<SlotHandle> {
+        let pick = |target_state: RequestState| {
+            self.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    if keep.iter().any(|&(k_idx, _, _)| k_idx == idx) {
+                        return None;
+                    }
+                    let req = slot.request.as_ref()?;
+                    let handle = SlotHandle::new(SlotId(idx as u32), slot.gen);
+                    if req.fsm.state() == target_state && !self.is_handle_in_flight(handle) {
+                        Some((req.priority, Reverse(req.submit_seq), handle))
+                    } else {
+                        None
+                    }
+                })
+                .min_by_key(|&(prio, rev_seq, _)| (prio, rev_seq))
+                .map(|(_, _, handle)| handle)
+        };
+
+        pick(RequestState::Decoding).or_else(|| pick(RequestState::Prefilling))
     }
 
     fn find_preemptable_prefill_victim(&self) -> Option<SlotHandle> {
