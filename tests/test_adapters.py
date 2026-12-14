@@ -182,7 +182,7 @@ def test_flashinfer_vs_torch_ref_parity_and_review_focus_4(
     )
     attn_fi = FlashInferAttentionAdapter(
         max_batch=max_batch,
-        max_pages=num_pages,
+        max_pages=max(num_pages, max_batch * max_pages_per_req),
         num_qo_heads=num_qo_heads,
         num_kv_heads=num_kv_heads,
         head_dim=head_dim,
@@ -342,7 +342,7 @@ def test_flashinfer_vs_torch_ref_parity_and_review_focus_4(
     assert (out_d_fi - out_d_ref).abs().max().item() < 0.05
 
     if batch_invariant:
-        # Check batch invariance: running slot 3 alone produces bit-identical output to batch [1, 3]!
+        # Check batch invariance in Decode: slot 3 alone vs batch [1, 3]
         single_decode_plan = _make_plan_view(
             step_id=6,
             step_mode=StepMode.DECODE,
@@ -356,6 +356,49 @@ def test_flashinfer_vs_torch_ref_parity_and_review_focus_4(
             q_d_fi[1:2], k_d_fi[1:2], v_d_fi[1:2], kv_pool_fi, layer_idx=0, out=out_single
         )
         assert torch.equal(out_single[0], out_d_fi[1])
+
+        # Check batch invariance in variable-length Prefill (batch=1 vs batch=3 at slot index 1)
+        # Re-use already-populated slot 5 (q_len=13, kv_len=32, prefill chunk) & slot 2 (len=32) & slot 0 (len=16)
+        single_prefill_plan = _make_plan_view(
+            step_id=7,
+            step_mode=StepMode.PREFILL,
+            req_slots=[5],
+            q_lens=[13],
+            seq_lens=[32],
+        )
+        attn_fi.prepare(single_prefill_plan, kv_pool_fi)
+        out_p_single = torch.empty_like(q_c_fi)
+        attn_fi.forward(
+            q_c_fi, k_c_fi, v_c_fi, kv_pool_fi, layer_idx=0, out=out_p_single
+        )
+        assert torch.equal(out_p_single, out_c_fi)
+
+        q_b3_pre = torch.randn(16, num_qo_heads, head_dim, dtype=torch.bfloat16, device=device)
+        k_b3_pre = torch.randn(16, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device)
+        v_b3_pre = torch.randn(16, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device)
+        q_b3_post = torch.randn(9, num_qo_heads, head_dim, dtype=torch.bfloat16, device=device)
+        k_b3_post = torch.randn(9, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device)
+        v_b3_post = torch.randn(9, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device)
+        batch3_prefill_plan = _make_plan_view(
+            step_id=8,
+            step_mode=StepMode.PREFILL,
+            req_slots=[0, 5, 2],
+            q_lens=[16, 13, 9],
+            seq_lens=[32, 32, 41],
+            page_delta_req_slots=[0, 2],
+            page_delta_logical_pages=[1, 2],
+            page_delta_physical_pages=[30, 31],
+        )
+        kv_store.apply_page_deltas(batch3_prefill_plan, kv_pool_fi)
+        q_b3 = torch.cat([q_b3_pre, q_c_fi, q_b3_post], dim=0)
+        k_b3 = torch.cat([k_b3_pre, k_c_fi, k_b3_post], dim=0)
+        v_b3 = torch.cat([v_b3_pre, v_c_fi, v_b3_post], dim=0)
+        # Note: q_c_fi/k_c_fi already had RoPE applied and KV already stored at positions 19..31 for slot 5,
+        # so run attention directly with pre-rotated q_b3 over kv_pool_fi (which still holds slot 5's KV).
+        attn_fi.prepare(batch3_prefill_plan, kv_pool_fi)
+        out_p_b3 = torch.empty_like(q_b3)
+        attn_fi.forward(q_b3, k_b3, v_b3, kv_pool_fi, layer_idx=0, out=out_p_b3)
+        assert torch.equal(out_p_single, out_p_b3[16 : 16 + 13])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -659,7 +702,82 @@ def test_flashinfer_lazy_init_and_shared_prefix_capacity() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_sampler_determinism_after_simulated_rollback() -> None:
+def test_flashinfer_rejects_exceeding_fixed_wrapper_capacity() -> None:
+    device = torch.device("cuda")
+    attn = FlashInferAttentionAdapter(
+        max_batch=2,
+        max_pages=4,
+        num_qo_heads=16,
+        num_kv_heads=8,
+        head_dim=128,
+        page_size=16,
+        max_total_num_rows=32,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+
+    # 1. kv_pool.max_batch > attn._max_batch must raise before touching _meta
+    big_batch_pool = KVPool(
+        num_layers=1,
+        num_kv_heads=8,
+        head_dim=128,
+        num_pages=4,
+        page_size=16,
+        max_batch=4,
+        max_pages_per_req=2,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    ok_plan = _make_plan_view(
+        step_id=1,
+        step_mode=StepMode.DECODE,
+        req_slots=[0],
+        q_lens=[1],
+        seq_lens=[16],
+    )
+    with pytest.raises(ValueError, match="max_batch"):
+        attn.prepare(ok_plan, big_batch_pool)
+    assert attn._meta.max_batch == 2
+
+    # 2. total_pages > attn._max_pages must raise before touching _meta
+    small_pool = KVPool(
+        num_layers=1,
+        num_kv_heads=8,
+        head_dim=128,
+        num_pages=8,
+        page_size=16,
+        max_batch=2,
+        max_pages_per_req=4,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    too_many_pages_plan = _make_plan_view(
+        step_id=2,
+        step_mode=StepMode.DECODE,
+        req_slots=[0, 1],
+        q_lens=[1, 1],
+        seq_lens=[48, 33],  # 3 + 3 = 6 pages > attn._max_pages (4)
+    )
+    with pytest.raises(ValueError, match="max_pages"):
+        attn.prepare(too_many_pages_plan, small_pool)
+    assert attn._meta.max_pages == 4
+
+    # 3. prefill num_tokens > max_total_num_rows must raise cleanly
+    too_many_rows_plan = _make_plan_view(
+        step_id=3,
+        step_mode=StepMode.PREFILL,
+        req_slots=[0],
+        q_lens=[40],
+        seq_lens=[40],
+    )
+    with pytest.raises(ValueError, match="max_total_num_rows"):
+        attn.prepare(too_many_rows_plan, small_pool)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_sampler_determinism_after_simulated_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     torch.manual_seed(2026)
     device = torch.device("cuda")
     sampler = SamplerAdapter()
@@ -678,14 +796,48 @@ def test_sampler_determinism_after_simulated_rollback() -> None:
     greedy = sampler.sample(logits_t0, seeds, seq_lens_t0, temperature=0.0, top_k=50, top_p=0.9)
     assert torch.equal(greedy.to(torch.int64), torch.argmax(logits_t0, dim=-1))
 
-    # Stochastic mode: sample at t0, advance to t1, rollback to t0, sample again
+    # Spy on FlashInfer sampling kernel dispatch per mode
+    calls: list[str] = []
+    orig_top_k_top_p = flashinfer.sampling.top_k_top_p_sampling_from_probs
+    orig_top_p = flashinfer.sampling.top_p_sampling_from_probs
+    orig_top_k = flashinfer.sampling.top_k_sampling_from_probs
+    orig_plain = flashinfer.sampling.sampling_from_probs
+
+    def wrap(name: str, fn):
+        def _inner(*args, **kwargs):
+            calls.append(name)
+            return fn(*args, **kwargs)
+        return _inner
+
+    monkeypatch.setattr(
+        flashinfer.sampling,
+        "top_k_top_p_sampling_from_probs",
+        wrap("top_k_top_p", orig_top_k_top_p),
+    )
+    monkeypatch.setattr(
+        flashinfer.sampling,
+        "top_p_sampling_from_probs",
+        wrap("top_p", orig_top_p),
+    )
+    monkeypatch.setattr(
+        flashinfer.sampling,
+        "top_k_sampling_from_probs",
+        wrap("top_k", orig_top_k),
+    )
+    monkeypatch.setattr(
+        flashinfer.sampling,
+        "sampling_from_probs",
+        wrap("plain", orig_plain),
+    )
+
+    # 1. Combined top-k + top-p mode: rollback determinism
+    calls.clear()
     sample_t0_run1 = sampler.sample(
         logits_t0, seeds, seq_lens_t0, temperature=0.8, top_k=50, top_p=0.9
     )
     _ = sampler.sample(
         logits_t1, seeds, seq_lens_t1, temperature=0.8, top_k=50, top_p=0.9
     )
-    # Simulated rollback restores seq_lens_t0 + same seeds
     sample_t0_after_rollback = sampler.sample(
         logits_t0, seeds, seq_lens_t0, temperature=0.8, top_k=50, top_p=0.9
     )
@@ -698,3 +850,25 @@ def test_sampler_determinism_after_simulated_rollback() -> None:
         logits_t0, seeds_cpu, seq_lens_cpu, temperature=0.8, top_k=50, top_p=0.9
     )
     assert torch.equal(sample_t0_run1, sample_cpu_meta)
+    assert calls.count("top_k_top_p") == 4
+
+    # 2. Pure top-p (top_k=-1, top_p=0.9) -> top_p_sampling_from_probs directly
+    calls.clear()
+    p1 = sampler.sample(logits_t0, seeds, seq_lens_t0, temperature=0.8, top_k=-1, top_p=0.9)
+    p2 = sampler.sample(logits_t0, seeds, seq_lens_t0, temperature=0.8, top_k=-1, top_p=0.9)
+    assert torch.equal(p1, p2)
+    assert calls == ["top_p", "top_p"]
+
+    # 3. Pure top-k (top_k=8, top_p=1.0) -> top_k_sampling_from_probs directly
+    calls.clear()
+    k1 = sampler.sample(logits_t0, seeds, seq_lens_t0, temperature=0.8, top_k=8, top_p=1.0)
+    k2 = sampler.sample(logits_t0, seeds, seq_lens_t0, temperature=0.8, top_k=8, top_p=1.0)
+    assert torch.equal(k1, k2)
+    assert calls == ["top_k", "top_k"]
+
+    # 4. Unmasked stochastic (top_k=-1, top_p=1.0) -> sampling_from_probs directly
+    calls.clear()
+    u1 = sampler.sample(logits_t0, seeds, seq_lens_t0, temperature=0.8, top_k=-1, top_p=1.0)
+    u2 = sampler.sample(logits_t0, seeds, seq_lens_t0, temperature=0.8, top_k=-1, top_p=1.0)
+    assert torch.equal(u1, u2)
+    assert calls == ["plain", "plain"]

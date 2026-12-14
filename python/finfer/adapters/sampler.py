@@ -74,13 +74,27 @@ class SamplerAdapter:
         use_top_k = top_k is not None and top_k > 0
         use_top_p = top_p is not None and top_p < 1.0
 
-        if use_top_k or use_top_p:
-            k_val = int(top_k) if use_top_k else -1
-            p_val = float(top_p) if use_top_p else 1.0
+        if use_top_k and use_top_p:
             return flashinfer.sampling.top_k_top_p_sampling_from_probs(
                 probs,
-                top_k=k_val,
-                top_p=p_val,
+                top_k=int(top_k),
+                top_p=float(top_p),
+                deterministic=True,
+                seed=seed_gpu,
+                offset=offset_gpu,
+            )
+        if use_top_p:
+            return flashinfer.sampling.top_p_sampling_from_probs(
+                probs,
+                top_p=float(top_p),
+                deterministic=True,
+                seed=seed_gpu,
+                offset=offset_gpu,
+            )
+        if use_top_k:
+            return flashinfer.sampling.top_k_sampling_from_probs(
+                probs,
+                top_k=int(top_k),
                 deterministic=True,
                 seed=seed_gpu,
                 offset=offset_gpu,

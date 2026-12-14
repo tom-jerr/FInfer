@@ -121,6 +121,7 @@ class FlashInferAttentionAdapter:
             max_pages=self._max_pages,
             max_tokens=max(self.max_total_num_rows, self._max_batch),
             device=self.device,
+            allow_grow=False,
         )
 
         # FlashInfer 0.7.7 native `batch_invariant=True` requires SM100/103/107.
@@ -262,8 +263,38 @@ class FlashInferAttentionAdapter:
             raise ValueError(
                 f"page_size {kv_pool.page_size} unsupported by FlashInferAttentionAdapter"
             )
+        assert self._max_batch is not None and self._max_pages is not None
+        if kv_pool.device != self.device:
+            raise ValueError(
+                f"kv_pool device {kv_pool.device} mismatches adapter device {self.device}"
+            )
+        if kv_pool.max_batch > self._max_batch:
+            raise ValueError(
+                f"kv_pool.max_batch {kv_pool.max_batch} exceeds fixed wrapper max_batch {self._max_batch}"
+            )
+        if int(plan_view.num_requests) > self._max_batch:
+            raise ValueError(
+                f"plan_view.num_requests {plan_view.num_requests} exceeds fixed wrapper max_batch {self._max_batch}"
+            )
 
-        self._is_prefill = bool(plan_view.is_prefill)
+        is_prefill = bool(plan_view.is_prefill)
+        if is_prefill and int(plan_view.num_tokens) > self.max_total_num_rows:
+            raise ValueError(
+                f"plan_view.num_tokens {plan_view.num_tokens} exceeds fixed max_total_num_rows {self.max_total_num_rows}"
+            )
+
+        if int(plan_view.num_requests) > 0:
+            page_size = kv_pool.page_size
+            total_pages_needed = sum(
+                (int(seq_len) + page_size - 1) // page_size
+                for seq_len in plan_view.seq_lens.tolist()
+            )
+            if total_pages_needed > self._max_pages:
+                raise ValueError(
+                    f"total_pages {total_pages_needed} exceeds fixed wrapper max_pages {self._max_pages}"
+                )
+
+        self._is_prefill = is_prefill
         self._last_kv_pool = kv_pool
         active_batch, total_pages, pin_slot = self._meta.prepare_kv_metadata(
             plan_view,

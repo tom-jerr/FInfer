@@ -107,14 +107,17 @@ class PagedMetadataWorkspace:
         max_pages: int,
         max_tokens: int,
         device: str | torch.device,
+        *,
+        allow_grow: bool = True,
     ) -> None:
         self.max_batch = 0
         self.max_pages = 0
         self.max_tokens = 0
         self.device = torch.device(device)
+        self.allow_grow = bool(allow_grow)
         self._pin_cursor = 0
         self._copy_events: list[torch.cuda.Event] = []
-        self.ensure_capacity(max_batch, max_pages, max_tokens, self.device)
+        self._alloc_capacity(max_batch, max_pages, max_tokens, self.device)
 
     def ensure_capacity(
         self,
@@ -123,7 +126,7 @@ class PagedMetadataWorkspace:
         max_tokens: int,
         device: str | torch.device,
     ) -> None:
-        """Allocates or grows static host-pinned ring + GPU scratch buffers if needed."""
+        """Validates or grows static host-pinned ring + GPU scratch buffers."""
         dev = torch.device(device)
         if (
             self.max_batch >= max_batch
@@ -132,7 +135,23 @@ class PagedMetadataWorkspace:
             and self.device == dev
         ):
             return
+        if not self.allow_grow:
+            raise ValueError(
+                f"requested capacity (max_batch={max_batch}, max_pages={max_pages}, "
+                f"max_tokens={max_tokens}, device={dev}) exceeds fixed workspace "
+                f"(max_batch={self.max_batch}, max_pages={self.max_pages}, "
+                f"max_tokens={self.max_tokens}, device={self.device})"
+            )
+        self._alloc_capacity(max_batch, max_pages, max_tokens, dev)
 
+    def _alloc_capacity(
+        self,
+        max_batch: int,
+        max_pages: int,
+        max_tokens: int,
+        dev: torch.device,
+    ) -> None:
+        """Allocates static host-pinned ring + GPU scratch buffers."""
         for ev in self._copy_events:
             ev.synchronize()
 
@@ -234,9 +253,15 @@ class PagedMetadataWorkspace:
             raise ValueError(
                 f"active batch_size {batch_size} exceeds padded capacity {out_batch}"
             )
+        req_pages = (
+            self.max_pages
+            if not self.allow_grow
+            else max(kv_pool.num_pages, kv_pool.max_batch * kv_pool.max_pages_per_req)
+        )
+        req_batch = out_batch if not self.allow_grow else max(out_batch, kv_pool.max_batch)
         self.ensure_capacity(
-            max(out_batch, kv_pool.max_batch),
-            max(kv_pool.num_pages, kv_pool.max_batch * kv_pool.max_pages_per_req),
+            req_batch,
+            req_pages,
             max(int(plan_view.num_tokens), self.max_tokens),
             kv_pool.device,
         )
