@@ -394,7 +394,7 @@ class RuntimeConfigSpec:
     max_prefill_tokens: int
     max_in_flight: int = 1
     decode_headroom_pages: int = 0
-    recompute_cost_per_token: int = 1
+    recompute_cost_per_token: int = 4
     cost_gate_enabled: bool = True
     states: Sequence[StateSpec] = ()
     sync_rule: SyncRule = field(default_factory=SyncRule)

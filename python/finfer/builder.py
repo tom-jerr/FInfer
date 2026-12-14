@@ -183,7 +183,7 @@ class EngineBuilder:
         vram_budget_gb: float = 4.5,
         max_pages: int | None = None,
         decode_headroom_pages: int = 0,
-        recompute_cost_per_token: int = 1,
+        recompute_cost_per_token: int = 4,
         cost_gate_enabled: bool = True,
     ) -> None:
         self.model = model
