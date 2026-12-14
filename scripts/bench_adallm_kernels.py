@@ -24,12 +24,32 @@ from finfer.kernels.adallm import (
     quantize_fp8_e4m3_per_tensor,
 )
 
-QWEN3_LINEAR_SHAPES: list[tuple[str, int, int]] = [
-    ("qkv_proj", 4096, 1024),
-    ("o_proj", 1024, 2048),
-    ("gate_up_proj", 6144, 1024),
-    ("down_proj", 1024, 3072),
-]
+MODEL_PROFILES: dict[str, dict[str, object]] = {
+    "qwen3-4b": {
+        "label": "Qwen3-4B-NVFP4 (hidden=2560, int=9728, QO=32, KV=8, GQA=4)",
+        "num_qo_heads": 32,
+        "num_kv_heads": 8,
+        "head_dim": 128,
+        "linear_shapes": [
+            ("qkv_proj", 6144, 2560),
+            ("o_proj", 2560, 4096),
+            ("gate_up_proj", 19456, 2560),
+            ("down_proj", 2560, 9728),
+        ],
+    },
+    "qwen3-0.6b": {
+        "label": "Qwen3-0.6B (hidden=1024, int=3072, QO=16, KV=8, GQA=2)",
+        "num_qo_heads": 16,
+        "num_kv_heads": 8,
+        "head_dim": 128,
+        "linear_shapes": [
+            ("qkv_proj", 4096, 1024),
+            ("o_proj", 1024, 2048),
+            ("gate_up_proj", 6144, 1024),
+            ("down_proj", 1024, 3072),
+        ],
+    },
+}
 
 
 def _bench_us(
@@ -63,7 +83,6 @@ def _bench_us(
 
 
 def measure_l1_ceilings() -> tuple[float, float, float]:
-    # 50 ms GPU clock stabilization warmup + sustained L1 DRAM BW / BF16 TC / FP8 TC
     x16 = torch.randn(4096, 4096, dtype=torch.bfloat16, device="cuda")
     w16 = torch.randn(4096, 4096, dtype=torch.bfloat16, device="cuda")
     for _ in range(12):
@@ -90,15 +109,21 @@ def measure_l1_ceilings() -> tuple[float, float, float]:
     return dram_bw_gbs, bf16_tc_tflops, fp8_tc_tflops
 
 
-def bench_decode(dram_bw_gbs: float, flush_buf: torch.Tensor | None) -> None:
-    print("\n================ DECODE (Memory-Bandwidth Bound, Qwen3-0.6B Shapes) ================")
+def bench_decode(profile: dict[str, object], dram_bw_gbs: float, flush_buf: torch.Tensor | None) -> None:
+    label = str(profile["label"])
+    linear_shapes: list[tuple[str, int, int]] = profile["linear_shapes"]  # type: ignore[assignment]
+    num_qo_heads = int(profile["num_qo_heads"])  # type: ignore[arg-type]
+    num_kv_heads = int(profile["num_kv_heads"])  # type: ignore[arg-type]
+    head_dim = int(profile["head_dim"])  # type: ignore[arg-type]
+
+    print(f"\n================ DECODE (Memory-Bandwidth Bound, {label}) ================")
     print(f"L1 Sustained DRAM Bandwidth Ceiling: {dram_bw_gbs:.1f} GB/s")
-    print("\n--- [Decode] NVFP4 x FP8 GEMV vs PyTorch BF16 Linear ---")
+    print("\n--- [Decode] NVFP4 x FP8 Linear (M<=4 GEMV, M=8 TC) vs PyTorch BF16 ---")
     print(
         f"{'Op':>12} {'M':>3} {'N':>5} {'K':>5} | {'BF16(us)':>9} {'AdaLLM(us)':>10} {'Speedup':>8} | {'BW(GB/s)':>9} {'%L1_BW':>7}"
     )
     for m in [1, 2, 4, 8]:
-        for name, n, k in QWEN3_LINEAR_SHAPES:
+        for name, n, k in linear_shapes:
             x_bf16 = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") * 0.5
             w_bf16 = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.05
             x_fp8, x_sc = quantize_fp8_e4m3_per_tensor(x_bf16)
@@ -122,7 +147,7 @@ def bench_decode(dram_bw_gbs: float, flush_buf: torch.Tensor | None) -> None:
         f"{'B':>3} {'Ctx':>5} | {'FI_BF16(us)':>11} {'AdaLLM_FP8(us)':>14} {'Speedup':>8} | {'BW(GB/s)':>9} {'%L1_BW':>7} | {'KV_Mem':>15}"
     )
     ws_fi = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
-    page_size, num_qo_heads, num_kv_heads, head_dim = 16, 16, 8, 128
+    page_size = 16
 
     for b, ctx in [(1, 512), (2, 512), (4, 512), (8, 512), (1, 2048), (4, 2048), (8, 4096)]:
         pages_per_req = (ctx + page_size - 1) // page_size
@@ -172,8 +197,16 @@ def bench_decode(dram_bw_gbs: float, flush_buf: torch.Tensor | None) -> None:
         )
 
 
-def bench_prefill(fp8_tc_tflops: float, bf16_tc_tflops: float, flush_buf: torch.Tensor | None) -> None:
-    print("\n================ PREFILL (FP8 Tensor Core Bound, Qwen3-0.6B + Large Shapes) ================")
+def bench_prefill(
+    profile: dict[str, object], fp8_tc_tflops: float, bf16_tc_tflops: float, flush_buf: torch.Tensor | None
+) -> None:
+    label = str(profile["label"])
+    linear_shapes: list[tuple[str, int, int]] = profile["linear_shapes"]  # type: ignore[assignment]
+    num_qo_heads = int(profile["num_qo_heads"])  # type: ignore[arg-type]
+    num_kv_heads = int(profile["num_kv_heads"])  # type: ignore[arg-type]
+    head_dim = int(profile["head_dim"])  # type: ignore[arg-type]
+
+    print(f"\n================ PREFILL (FP8 Tensor Core Bound, {label}) ================")
     print(f"L1 Empirical Tensor Core Ceilings: BF16={bf16_tc_tflops:.1f} TFLOPS | FP8={fp8_tc_tflops:.1f} TFLOPS")
     print("\n--- [Prefill] NVFP4 x FP8 Tensor Core GEMM vs PyTorch BF16 Linear ---")
     print(
@@ -182,7 +215,7 @@ def bench_prefill(fp8_tc_tflops: float, bf16_tc_tflops: float, flush_buf: torch.
 
     prefill_cases: list[tuple[str, int, int, int]] = []
     for m in [64, 256, 512]:
-        for name, n, k in QWEN3_LINEAR_SHAPES:
+        for name, n, k in linear_shapes:
             prefill_cases.append((name, m, n, k))
     prefill_cases.append(("large_4k", 1024, 4096, 4096))
 
@@ -211,7 +244,7 @@ def bench_prefill(fp8_tc_tflops: float, bf16_tc_tflops: float, flush_buf: torch.
         f"{'B':>2} {'Q_len':>6} {'KV_len':>6} | {'FI_BF16(us)':>11} {'AdaLLM_FP8(us)':>14} {'Speedup':>8} | {'TFLOPS':>7} {'%L1_FP8':>8}"
     )
     ws_fi = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
-    page_size, num_qo_heads, num_kv_heads, head_dim = 16, 16, 8, 128
+    page_size = 16
 
     for b, q_len, kv_len in [(1, 256, 512), (1, 512, 512), (1, 512, 2048), (2, 512, 2048), (1, 1024, 4096)]:
         pages_per_req = (kv_len + page_size - 1) // page_size
@@ -274,16 +307,18 @@ def bench_prefill(fp8_tc_tflops: float, bf16_tc_tflops: float, flush_buf: torch.
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Roofline microbenchmark for AdaLLM SM89 kernels.")
+    parser.add_argument("--model", choices=sorted(MODEL_PROFILES), default="qwen3-4b")
     parser.add_argument("--cold-l2", action="store_true", help="Flush a 48 MB buffer before each timed iteration.")
     args = parser.parse_args()
 
+    profile = MODEL_PROFILES[args.model]
     flush_buf = torch.empty(48 * 1024 * 1024, dtype=torch.uint8, device="cuda") if args.cold_l2 else None
     mode = "COLD-L2 (48 MB flush)" if args.cold_l2 else "WARM-L2"
-    print(f"Benchmark Cache Mode: {mode}")
+    print(f"Benchmark Cache Mode: {mode} | Target: {profile['label']}")
 
     dram_bw_gbs, bf16_tc_tflops, fp8_tc_tflops = measure_l1_ceilings()
-    bench_decode(dram_bw_gbs, flush_buf)
-    bench_prefill(fp8_tc_tflops, bf16_tc_tflops, flush_buf)
+    bench_decode(profile, dram_bw_gbs, flush_buf)
+    bench_prefill(profile, fp8_tc_tflops, bf16_tc_tflops, flush_buf)
 
 
 if __name__ == "__main__":

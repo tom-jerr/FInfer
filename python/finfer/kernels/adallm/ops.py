@@ -252,29 +252,62 @@ class AdaLLMNVFP4LinearAdapter(nn.Module):
 
     def __init__(
         self,
-        weight_bf16: torch.Tensor,
+        weight_bf16: torch.Tensor | None = None,
         *,
         bias: torch.Tensor | None = None,
         act_scale: float | None = None,
+        w_packed: torch.Tensor | None = None,
+        w_scale: torch.Tensor | None = None,
+        w_gscale: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
-        w_packed, w_scale, w_gscale = pack_nvfp4_weights(weight_bf16)
-        self.out_features, self.in_features = int(weight_bf16.shape[0]), int(weight_bf16.shape[1])
-        self.register_buffer("w_packed", w_packed, persistent=False)
-        self.register_buffer("w_scale", w_scale, persistent=False)
-        self.register_buffer("w_gscale", w_gscale, persistent=False)
+        if w_packed is not None and w_scale is not None and w_gscale is not None:
+            packed, scale, gscale = w_packed.contiguous(), w_scale.contiguous(), w_gscale.float().reshape(())
+            out_features, in_features = int(packed.shape[0]), int(packed.shape[1]) * 2
+            dev = packed.device
+        elif weight_bf16 is not None:
+            packed, scale, gscale = pack_nvfp4_weights(weight_bf16)
+            out_features, in_features = int(weight_bf16.shape[0]), int(weight_bf16.shape[1])
+            dev = weight_bf16.device
+        else:
+            raise ValueError("Provide either `weight_bf16` or (`w_packed`, `w_scale`, `w_gscale`)")
+
+        self.out_features, self.in_features = out_features, in_features
+        self.register_buffer("w_packed", packed, persistent=False)
+        self.register_buffer("w_scale", scale, persistent=False)
+        self.register_buffer("w_gscale", gscale, persistent=False)
         if bias is not None:
-            self.register_buffer("bias", bias.to(dtype=torch.bfloat16), persistent=False)
+            self.register_buffer("bias", bias.to(dtype=torch.bfloat16, device=dev), persistent=False)
         else:
             self.bias: torch.Tensor | None = None
         if act_scale is not None:
             self.register_buffer(
                 "static_act_scale",
-                torch.tensor(float(act_scale), dtype=torch.float32, device=weight_bf16.device),
+                torch.tensor(float(act_scale), dtype=torch.float32, device=dev),
                 persistent=False,
             )
         else:
             self.static_act_scale: torch.Tensor | None = None
+
+    @classmethod
+    def from_packed(
+        cls,
+        w_packed: torch.Tensor,
+        w_scale: torch.Tensor,
+        w_gscale_mul: torch.Tensor,
+        *,
+        bias: torch.Tensor | None = None,
+        act_scale: float | None = None,
+    ) -> AdaLLMNVFP4LinearAdapter:
+        """Wraps pre-packed NVFP4 tensors using multiplicative global scale (`w ≈ e2m1 * w_scale * w_gscale_mul`)."""
+        return cls(
+            None,
+            bias=bias,
+            act_scale=act_scale,
+            w_packed=w_packed,
+            w_scale=w_scale,
+            w_gscale=w_gscale_mul,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape

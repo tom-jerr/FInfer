@@ -177,8 +177,18 @@ __global__ void __launch_bounds__(WARPS_M * WARPS_N * 32) nvfp4_fp8_gemm_sm89_ke
     const int warp_m = (warp_id / WARPS_N) * WM;
     const int warp_n = (warp_id % WARPS_N) * WN;
 
-    const int cta_m = blockIdx.y * BM;
-    const int cta_n = blockIdx.x * BN;
+    const int pid = blockIdx.x;
+    const int grid_m = (M + BM - 1) / BM;
+    const int grid_n = (N + BN - 1) / BN;
+    constexpr int GROUP_M = 8;
+    const int num_pid_in_group = GROUP_M * grid_n;
+    const int group_id = pid / num_pid_in_group;
+    const int first_pid_m = group_id * GROUP_M;
+    const int group_size_m = min(grid_m - first_pid_m, GROUP_M);
+    const int tile_m = first_pid_m + (pid % group_size_m);
+    const int tile_n = (pid % num_pid_in_group) / group_size_m;
+    const int cta_m = tile_m * BM;
+    const int cta_n = tile_n * BN;
     if (cta_m >= M || cta_n >= N) return;
 
     __shared__ __align__(16) uint8_t sA[2][BM * SA_STRIDE];
@@ -271,7 +281,6 @@ __global__ void __launch_bounds__(WARPS_M * WARPS_N * 32) nvfp4_fp8_gemm_sm89_ke
                     sA[buf] + m1 * SA_STRIDE + k_byte_off + 16 + tid_g * 4);
             }
 
-            uint32_t b_frag[NI][2];
 #pragma unroll
             for (int ni = 0; ni < NI; ++ni) {
                 const int n_idx = warp_n + ni * 8 + group;
@@ -282,14 +291,10 @@ __global__ void __launch_bounds__(WARPS_M * WARPS_N * 32) nvfp4_fp8_gemm_sm89_ke
                 const uint16_t s_pair = *reinterpret_cast<const uint16_t*>(
                     sS[buf] + n_idx * SS_STRIDE + ws_off);
                 const __half2 s01 = __hmul2(fp8x2_e4m3_to_half2(s_pair), kInvSix2);
-                b_frag[ni][0] = decode_4fp4_to_fp8x4_scaled(p0, s01.x);
-                b_frag[ni][1] = decode_4fp4_to_fp8x4_scaled(p1, s01.y);
-            }
-
+                const uint32_t b0 = decode_4fp4_to_fp8x4_scaled(p0, s01.x);
+                const uint32_t b1 = decode_4fp4_to_fp8x4_scaled(p1, s01.y);
 #pragma unroll
-            for (int mi = 0; mi < MI; ++mi) {
-#pragma unroll
-                for (int ni = 0; ni < NI; ++ni) {
+                for (int mi = 0; mi < MI; ++mi) {
                     asm volatile(
                         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -297,7 +302,7 @@ __global__ void __launch_bounds__(WARPS_M * WARPS_N * 32) nvfp4_fp8_gemm_sm89_ke
                           "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
                         : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
                           "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
-                          "r"(b_frag[ni][0]), "r"(b_frag[ni][1])
+                          "r"(b0), "r"(b1)
                     );
                 }
             }
@@ -356,7 +361,7 @@ extern "C" int finfer_adallm_nvfp4_fp8_linear(
     const auto* Wgs = static_cast<const float*>(w_gscale);
     auto* O = static_cast<__nv_bfloat16*>(out_bf16);
 
-    if (M <= 8) {
+    if (M <= 4) {
         constexpr int WARPS = 4;
         const dim3 grid((N + WARPS - 1) / WARPS, 1, 1);
         const dim3 block(WARPS * 32, 1, 1);
@@ -364,25 +369,39 @@ extern "C" int finfer_adallm_nvfp4_fp8_linear(
             nvfp4_fp8_gemv_sm89_kernel<1, WARPS><<<grid, block, 0, stream>>>(A, As, Wp, Ws, Wgs, O, M, N, K);
         } else if (M == 2) {
             nvfp4_fp8_gemv_sm89_kernel<2, WARPS><<<grid, block, 0, stream>>>(A, As, Wp, Ws, Wgs, O, M, N, K);
-        } else if (M <= 4) {
-            nvfp4_fp8_gemv_sm89_kernel<4, WARPS><<<grid, block, 0, stream>>>(A, As, Wp, Ws, Wgs, O, M, N, K);
         } else {
-            nvfp4_fp8_gemv_sm89_kernel<8, WARPS><<<grid, block, 0, stream>>>(A, As, Wp, Ws, Wgs, O, M, N, K);
+            nvfp4_fp8_gemv_sm89_kernel<4, WARPS><<<grid, block, 0, stream>>>(A, As, Wp, Ws, Wgs, O, M, N, K);
         }
-    } else if (M <= 96) {
-        constexpr int BM = 64;
+    } else if (M <= 16) {
+        constexpr int BM = 16;
         constexpr int BN = 128;
         constexpr int BK = 64;
-        const dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM, 1);
-        const dim3 block(4 * 32, 1, 1);
-        nvfp4_fp8_gemm_sm89_kernel<BM, BN, BK, 1, 4><<<grid, block, 0, stream>>>(A, As, Wp, Ws, Wgs, O, M, N, K);
+        const int num_ctas = ((N + BN - 1) / BN) * ((M + BM - 1) / BM);
+        nvfp4_fp8_gemm_sm89_kernel<BM, BN, BK, 1, 4><<<dim3(num_ctas, 1, 1), dim3(4 * 32, 1, 1), 0, stream>>>(
+            A, As, Wp, Ws, Wgs, O, M, N, K);
+    } else if (M <= 96) {
+        if (N <= 2560) {
+            constexpr int BM = 64;
+            constexpr int BN = 64;
+            constexpr int BK = 64;
+            const int num_ctas = ((N + BN - 1) / BN) * ((M + BM - 1) / BM);
+            nvfp4_fp8_gemm_sm89_kernel<BM, BN, BK, 2, 2><<<dim3(num_ctas, 1, 1), dim3(4 * 32, 1, 1), 0, stream>>>(
+                A, As, Wp, Ws, Wgs, O, M, N, K);
+        } else {
+            constexpr int BM = 64;
+            constexpr int BN = 128;
+            constexpr int BK = 64;
+            const int num_ctas = ((N + BN - 1) / BN) * ((M + BM - 1) / BM);
+            nvfp4_fp8_gemm_sm89_kernel<BM, BN, BK, 1, 4><<<dim3(num_ctas, 1, 1), dim3(4 * 32, 1, 1), 0, stream>>>(
+                A, As, Wp, Ws, Wgs, O, M, N, K);
+        }
     } else {
         constexpr int BM = 128;
         constexpr int BN = 128;
         constexpr int BK = 64;
-        const dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM, 1);
-        const dim3 block(8 * 32, 1, 1);
-        nvfp4_fp8_gemm_sm89_kernel<BM, BN, BK, 2, 4><<<grid, block, 0, stream>>>(A, As, Wp, Ws, Wgs, O, M, N, K);
+        const int num_ctas = ((N + BN - 1) / BN) * ((M + BM - 1) / BM);
+        nvfp4_fp8_gemm_sm89_kernel<BM, BN, BK, 2, 4><<<dim3(num_ctas, 1, 1), dim3(8 * 32, 1, 1), 0, stream>>>(
+            A, As, Wp, Ws, Wgs, O, M, N, K);
     }
     return 0;
 }

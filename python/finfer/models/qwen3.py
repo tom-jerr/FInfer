@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 from finfer.adapters.linear_torch import TorchLinearAdapter
 from finfer.adapters.norm import NormAdapter
+from finfer.kernels.adallm import AdaLLMNVFP4LinearAdapter
 from finfer.parallel.single_gpu import SingleGPU
 from finfer.runtime.kv_pool import KVPool
 from finfer.runtime.plan_ring import PlanView
@@ -118,6 +119,8 @@ class Qwen3:
         self.dtype: torch.dtype = dtype if dtype is not None else _DTYPE_MAP[dtype_name.lower()]
         self.device: torch.device = canonical_device(device)
         self.norm_adapter: NormAdapter = norm_adapter if norm_adapter is not None else NormAdapter()
+        qcfg = raw.get("quantization_config") or {}
+        self.is_nvfp4: bool = str(qcfg.get("format", "")).lower() == "nvfp4-pack-quantized"
 
         self._weights_loaded = False
         self.num_qo_heads = self.config.num_attention_heads
@@ -205,13 +208,17 @@ class Qwen3:
         per_layer_rep = 2 * cfg.hidden_size + 2 * cfg.head_dim
         embed_elems = cfg.vocab_size * cfg.hidden_size
         lm_head_elems = 0 if cfg.tie_word_embeddings else embed_elems
-        total_elems = (
+        bf16_elems = (
             embed_elems
             + lm_head_elems
             + cfg.hidden_size
-            + cfg.num_hidden_layers * (per_layer_sharded + per_layer_rep)
+            + cfg.num_hidden_layers * per_layer_rep
         )
-        return total_elems * self.dtype_bytes
+        if self.is_nvfp4:
+            # NVFP4 stores 0.5 B packed weight + 1/16 B FP8 scale per element (9/16 B/elem).
+            quant_bytes = (cfg.num_hidden_layers * per_layer_sharded * 9) // 16
+            return bf16_elems * self.dtype_bytes + quant_bytes
+        return (bf16_elems + cfg.num_hidden_layers * per_layer_sharded) * self.dtype_bytes
 
     def _discover_safetensor_files(self) -> list[Path]:
         index_path = self.model_path / "model.safetensors.index.json"
@@ -256,8 +263,21 @@ class Qwen3:
                 for name in f.keys():
                     if self.config.tie_word_embeddings and name == "lm_head.weight":
                         continue
-                    tensor = f.get_tensor(name).to(device=target_device, dtype=target_dtype)
-                    raw_tensors[name] = strat.shard_weight(name, tensor)
+                    if self.is_nvfp4 and name.endswith(".input_global_scale"):
+                        continue
+                    tensor = f.get_tensor(name)
+                    if self.is_nvfp4 and (
+                        name.endswith(".weight_packed")
+                        or name.endswith(".weight_scale")
+                        or name.endswith(".weight_global_scale")
+                    ):
+                        tensor = tensor.to(device=target_device)
+                        if tp > 1 and (name.endswith(".weight_packed") or name.endswith(".weight_scale")):
+                            tensor = strat.shard_weight(name, tensor)
+                        raw_tensors[name] = tensor
+                    else:
+                        tensor = tensor.to(device=target_device, dtype=target_dtype)
+                        raw_tensors[name] = strat.shard_weight(name, tensor)
 
         self.embed_tokens = raw_tensors.pop("model.embed_tokens.weight")
         self.final_norm_weight = raw_tensors.pop("model.norm.weight")
@@ -269,11 +289,57 @@ class Qwen3:
         self.lm_head = strat.wrap_linear("lm_head", TorchLinearAdapter(lm_weight))
 
         def _linear(prefix: str, role: str) -> nn.Module:
+            if self.is_nvfp4:
+                wp = raw_tensors.pop(f"{prefix}.{role}.weight_packed")
+                ws = raw_tensors.pop(f"{prefix}.{role}.weight_scale")
+                # compressed-tensors stores reciprocal global scale: (448 * 6) / amax
+                wgs_mul = (1.0 / raw_tensors.pop(f"{prefix}.{role}.weight_global_scale").float()).reshape(())
+                b = raw_tensors.pop(f"{prefix}.{role}.bias", None)
+                return strat.wrap_linear(
+                    role, AdaLLMNVFP4LinearAdapter.from_packed(wp, ws, wgs_mul, bias=b)
+                )
             w = raw_tensors.pop(f"{prefix}.{role}.weight")
             b = raw_tensors.pop(f"{prefix}.{role}.bias", None)
             return strat.wrap_linear(role, TorchLinearAdapter(w, bias=b))
 
         def _fused_linear(prefix: str, roles: tuple[str, ...], fused_role: str) -> nn.Module:
+            if self.is_nvfp4:
+                wps = [raw_tensors.pop(f"{prefix}.{r}.weight_packed") for r in roles]
+                wss = [raw_tensors.pop(f"{prefix}.{r}.weight_scale") for r in roles]
+                wgss = [raw_tensors.pop(f"{prefix}.{r}.weight_global_scale") for r in roles]
+                bs = [raw_tensors.pop(f"{prefix}.{r}.bias", None) for r in roles]
+                fused_b = (
+                    torch.cat([b for b in bs if b is not None], dim=0).contiguous()
+                    if all(b is not None for b in bs)
+                    else None
+                )
+                if all(torch.equal(wgss[0], g) for g in wgss[1:]):
+                    fused_wp = torch.cat(wps, dim=0).contiguous()
+                    fused_ws = torch.cat(wss, dim=0).contiguous()
+                    wgs_mul = (1.0 / wgss[0].float()).reshape(())
+                    return strat.wrap_linear(
+                        fused_role,
+                        AdaLLMNVFP4LinearAdapter.from_packed(fused_wp, fused_ws, wgs_mul, bias=fused_b),
+                    )
+                sub_adapters = nn.ModuleList(
+                    [
+                        AdaLLMNVFP4LinearAdapter.from_packed(
+                            wp, ws, (1.0 / gs.float()).reshape(()), bias=b
+                        )
+                        for wp, ws, gs, b in zip(wps, wss, wgss, bs)
+                    ]
+                )
+
+                class _SplitNVFP4Linear(nn.Module):
+                    def __init__(self, parts: nn.ModuleList) -> None:
+                        super().__init__()
+                        self.parts = parts
+
+                    def forward(self, x: torch.Tensor) -> torch.Tensor:
+                        return torch.cat([p(x) for p in self.parts], dim=-1)
+
+                return strat.wrap_linear(fused_role, _SplitNVFP4Linear(sub_adapters))
+
             ws = [raw_tensors.pop(f"{prefix}.{r}.weight") for r in roles]
             bs = [raw_tensors.pop(f"{prefix}.{r}.bias", None) for r in roles]
             fused_w = torch.cat(ws, dim=0).contiguous()

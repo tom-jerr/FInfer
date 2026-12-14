@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 import sys
@@ -345,3 +346,275 @@ def test_fp8_paged_prefill_attention_parity(batch_size: int, q_len: int, kv_len:
     assert cos >= 0.995, f"B={batch_size},q={q_len},kv={kv_len} cos={cos:.6f} < 0.995"
     assert max_abs <= 0.08, f"B={batch_size},q={q_len},kv={kv_len} max_abs={max_abs:.6f} > 0.08"
     assert mean_abs <= 0.02, f"B={batch_size},q={q_len},kv={kv_len} mean_abs={mean_abs:.6f} > 0.02"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("m", [1, 4, 8, 16, 64, 256])
+@pytest.mark.parametrize(
+    "n,k",
+    [
+        (6144, 2560),
+        (2560, 4096),
+        (19456, 2560),
+        (2560, 9728),
+    ],
+)
+def test_nvfp4_fp8_linear_qwen3_4b_shapes(m: int, n: int, k: int) -> None:
+    torch.manual_seed(1000 + m + n + k)
+    x_bf16 = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") * 0.5
+    w_bf16 = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.04
+    w_packed, w_scale, w_gscale = pack_nvfp4_weights(w_bf16)
+    x_fp8, x_scale = quantize_fp8_e4m3_per_tensor(x_bf16)
+
+    out = nvfp4_fp8_linear(x_fp8, x_scale, w_packed, w_scale, w_gscale)
+    torch.cuda.synchronize()
+    w_deq = dequant_nvfp4_ref(w_packed, w_scale, w_gscale, dtype=torch.float32)
+    ref = (x_fp8.float() * x_scale.float()) @ w_deq.t()
+    assert _cos_sim(out, ref) >= 0.998
+    assert _rel_l2(out, ref) <= 0.03
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_adallm_nvfp4_from_packed_compressed_tensors_convention() -> None:
+    torch.manual_seed(777)
+    w_bf16 = torch.randn(512, 1024, dtype=torch.bfloat16, device="cuda") * 0.05
+    w_packed, w_scale, w_gscale_mul = pack_nvfp4_weights(w_bf16)
+    # compressed-tensors stores reciprocal global scale: (448 * 6) / amax == 1 / w_gscale_mul
+    ct_global_scale = (1.0 / w_gscale_mul.float()).reshape(1)
+    adapter = AdaLLMNVFP4LinearAdapter.from_packed(
+        w_packed, w_scale, (1.0 / ct_global_scale).reshape(())
+    )
+    x = torch.randn(4, 1024, dtype=torch.bfloat16, device="cuda")
+    out = adapter(x)
+    w_deq = dequant_nvfp4_ref(w_packed, w_scale, w_gscale_mul, dtype=torch.bfloat16)
+    ref = F.linear(x, w_deq)
+    torch.cuda.synchronize()
+    assert _cos_sim(out, ref) >= 0.998
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("batch_size,seq_len", [(1, 512), (4, 2048), (8, 2048)])
+def test_fp8_paged_decode_attention_gqa4_parity(batch_size: int, seq_len: int) -> None:
+    torch.manual_seed(555 + batch_size + seq_len)
+    num_qo_heads, num_kv_heads, head_dim, page_size = 32, 8, 128, 16
+    pages_per_req = (seq_len + page_size - 1) // page_size
+    total_pages = batch_size * pages_per_req
+    kv_cache_fp8 = torch.zeros(
+        (total_pages + 2, 2, page_size, num_kv_heads, head_dim),
+        dtype=torch.float8_e4m3fn,
+        device="cuda",
+    )
+    perm_pages = torch.randperm(total_pages + 2, dtype=torch.int32, device="cuda")[:total_pages]
+    kv_indptr = torch.arange(0, total_pages + 1, pages_per_req, dtype=torch.int32, device="cuda")
+    kv_last_page_len = torch.full(
+        (batch_size,), ((seq_len - 1) % page_size) + 1, dtype=torch.int32, device="cuda"
+    )
+    k_scale, v_scale = 0.08, 0.08
+    k_bf16 = torch.randn((batch_size, seq_len, num_kv_heads, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    v_bf16 = torch.randn((batch_size, seq_len, num_kv_heads, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    for b in range(batch_size):
+        pids = perm_pages[b * pages_per_req : (b + 1) * pages_per_req].to(torch.int64)
+        k_q = (k_bf16[b].float() / k_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        v_q = (v_bf16[b].float() / v_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        kv_cache_fp8[pids, 0] = k_q.view(pages_per_req, page_size, num_kv_heads, head_dim)
+        kv_cache_fp8[pids, 1] = v_q.view(pages_per_req, page_size, num_kv_heads, head_dim)
+
+    q = torch.randn((batch_size, num_qo_heads, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    ws = FP8KVAttentionWorkspace(batch_size, num_qo_heads, num_kv_heads, head_dim=head_dim)
+    out = fp8_paged_decode_attention(
+        q, kv_cache_fp8, kv_indptr, perm_pages, kv_last_page_len, k_scale=k_scale, v_scale=v_scale, workspace=ws
+    )
+    torch.cuda.synchronize()
+    sm_scale = 1.0 / math.sqrt(head_dim)
+    refs = []
+    for b in range(batch_size):
+        pids = perm_pages[b * pages_per_req : (b + 1) * pages_per_req].to(torch.int64)
+        k_seq = (kv_cache_fp8[pids, 0].reshape(-1, num_kv_heads, head_dim)[:seq_len].float() * k_scale).repeat_interleave(4, dim=1)
+        v_seq = (kv_cache_fp8[pids, 1].reshape(-1, num_kv_heads, head_dim)[:seq_len].float() * v_scale).repeat_interleave(4, dim=1)
+        scores = torch.einsum("hd,khd->hk", q[b].float(), k_seq) * sm_scale
+        refs.append(torch.einsum("hk,khd->hd", torch.softmax(scores, dim=-1), v_seq))
+    ref = torch.stack(refs, dim=0)
+    assert _cos_sim(out, ref) >= 0.998
+    assert float((out.float() - ref).abs().max().item()) <= 0.03
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("batch_size,q_len,kv_len", [(1, 256, 512), (1, 512, 2048)])
+def test_fp8_paged_prefill_attention_gqa4_parity(batch_size: int, q_len: int, kv_len: int) -> None:
+    torch.manual_seed(666 + batch_size + q_len + kv_len)
+    num_qo_heads, num_kv_heads, head_dim, page_size = 32, 8, 128, 16
+    pages_per_req = (kv_len + page_size - 1) // page_size
+    total_pages = batch_size * pages_per_req
+    kv_cache_fp8 = torch.zeros(
+        (total_pages + 2, 2, page_size, num_kv_heads, head_dim),
+        dtype=torch.float8_e4m3fn,
+        device="cuda",
+    )
+    perm_pages = torch.randperm(total_pages + 2, dtype=torch.int32, device="cuda")[:total_pages]
+    kv_indptr = torch.arange(0, total_pages + 1, pages_per_req, dtype=torch.int32, device="cuda")
+    kv_last_page_len = torch.full(
+        (batch_size,), ((kv_len - 1) % page_size) + 1, dtype=torch.int32, device="cuda"
+    )
+    qo_indptr = torch.arange(0, batch_size * q_len + 1, q_len, dtype=torch.int32, device="cuda")
+    k_scale, v_scale = 0.08, 0.08
+    k_bf16 = torch.randn((batch_size, kv_len, num_kv_heads, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    v_bf16 = torch.randn((batch_size, kv_len, num_kv_heads, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    for b in range(batch_size):
+        pids = perm_pages[b * pages_per_req : (b + 1) * pages_per_req].to(torch.int64)
+        k_q = (k_bf16[b].float() / k_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        v_q = (v_bf16[b].float() / v_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        kv_cache_fp8[pids, 0] = k_q.view(pages_per_req, page_size, num_kv_heads, head_dim)
+        kv_cache_fp8[pids, 1] = v_q.view(pages_per_req, page_size, num_kv_heads, head_dim)
+
+    q = torch.randn((batch_size * q_len, num_qo_heads, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    out = fp8_paged_prefill_attention(
+        q, kv_cache_fp8, qo_indptr, kv_indptr, perm_pages, kv_last_page_len, k_scale=k_scale, v_scale=v_scale, max_q_len=q_len
+    )
+    torch.cuda.synchronize()
+    sm_scale = 1.0 / math.sqrt(head_dim)
+    causal_offset = kv_len - q_len
+    causal_mask = torch.arange(kv_len, device="cuda")[None, :] <= (causal_offset + torch.arange(q_len, device="cuda")[:, None])
+    refs = []
+    for b in range(batch_size):
+        pids = perm_pages[b * pages_per_req : (b + 1) * pages_per_req].to(torch.int64)
+        k_seq = (kv_cache_fp8[pids, 0].reshape(-1, num_kv_heads, head_dim)[:kv_len].float() * k_scale).repeat_interleave(4, dim=1)
+        v_seq = (kv_cache_fp8[pids, 1].reshape(-1, num_kv_heads, head_dim)[:kv_len].float() * v_scale).repeat_interleave(4, dim=1)
+        scores = (torch.einsum("qhd,khd->hqk", q[b * q_len : (b + 1) * q_len].float(), k_seq) * sm_scale).masked_fill(~causal_mask[None, :, :], float("-inf"))
+        refs.append(torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v_seq))
+    ref = torch.cat(refs, dim=0)
+    assert _cos_sim(out, ref) >= 0.995
+    assert float((out.float() - ref).abs().max().item()) <= 0.08
+    assert float((out.float() - ref).abs().mean().item()) <= 0.02
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_qwen3_compressed_tensors_nvfp4_e2e_parity(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+    from finfer import EngineBuilder
+    from finfer.models.qwen3 import Qwen3
+
+    torch.manual_seed(2027)
+    cfg = {
+        "architectures": ["Qwen3ForCausalLM"],
+        "attention_bias": False,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "head_dim": 128,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "max_position_embeddings": 1024,
+        "model_type": "qwen3",
+        "num_attention_heads": 2,
+        "num_hidden_layers": 2,
+        "num_key_value_heads": 1,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "tie_word_embeddings": False,
+        "torch_dtype": "bfloat16",
+        "vocab_size": 128,
+        "quantization_config": {
+            "format": "nvfp4-pack-quantized",
+            "ignore": ["lm_head"],
+            "quant_method": "compressed-tensors",
+        },
+    }
+
+    nvfp4_dir = tmp_path / "qwen3_nvfp4"
+    bf16_dir = tmp_path / "qwen3_bf16"
+    nvfp4_dir.mkdir()
+    bf16_dir.mkdir()
+
+    nvfp4_tensors: dict[str, torch.Tensor] = {}
+    bf16_tensors: dict[str, torch.Tensor] = {}
+
+    embed = (torch.randn(128, 256, dtype=torch.bfloat16, device="cuda") * 0.04).contiguous()
+    lm_head = (torch.randn(128, 256, dtype=torch.bfloat16, device="cuda") * 0.04).contiguous()
+    final_norm = torch.ones(256, dtype=torch.bfloat16, device="cuda")
+    for name, t in [
+        ("model.embed_tokens.weight", embed),
+        ("lm_head.weight", lm_head),
+        ("model.norm.weight", final_norm),
+    ]:
+        nvfp4_tensors[name] = t.cpu()
+        bf16_tensors[name] = t.cpu()
+
+    def _store_quant_proj(key_prefix: str, wp: torch.Tensor, ws: torch.Tensor, gs: torch.Tensor) -> None:
+        # Exact reciprocal compressed-tensors storage convention: weight_global_scale = 1 / gs_mul
+        nvfp4_tensors[f"{key_prefix}.weight_packed"] = wp.contiguous().cpu()
+        nvfp4_tensors[f"{key_prefix}.weight_scale"] = ws.contiguous().cpu()
+        nvfp4_tensors[f"{key_prefix}.weight_global_scale"] = (1.0 / gs.float()).reshape(1).cpu()
+        nvfp4_tensors[f"{key_prefix}.input_global_scale"] = torch.tensor([100.0], dtype=torch.float32)
+        bf16_tensors[f"{key_prefix}.weight"] = dequant_nvfp4_ref(wp.contiguous(), ws.contiguous(), gs, dtype=torch.bfloat16).cpu()
+
+    for layer_idx in range(2):
+        lp = f"model.layers.{layer_idx}"
+        for norm_key, dim in [
+            (f"{lp}.input_layernorm.weight", 256),
+            (f"{lp}.post_attention_layernorm.weight", 256),
+            (f"{lp}.self_attn.q_norm.weight", 128),
+            (f"{lp}.self_attn.k_norm.weight", 128),
+        ]:
+            t = torch.ones(dim, dtype=torch.bfloat16)
+            nvfp4_tensors[norm_key] = t
+            bf16_tensors[norm_key] = t
+
+        # Shared global scales per fused group matching real compressed-tensors checkpoint
+        qkv_w = torch.randn(512, 256, dtype=torch.bfloat16, device="cuda") * 0.04
+        wp_qkv, ws_qkv, gs_qkv = pack_nvfp4_weights(qkv_w)
+        _store_quant_proj(f"{lp}.self_attn.q_proj", wp_qkv[:256], ws_qkv[:256], gs_qkv)
+        _store_quant_proj(f"{lp}.self_attn.k_proj", wp_qkv[256:384], ws_qkv[256:384], gs_qkv)
+        _store_quant_proj(f"{lp}.self_attn.v_proj", wp_qkv[384:512], ws_qkv[384:512], gs_qkv)
+
+        o_w = torch.randn(256, 256, dtype=torch.bfloat16, device="cuda") * 0.04
+        wp_o, ws_o, gs_o = pack_nvfp4_weights(o_w)
+        _store_quant_proj(f"{lp}.self_attn.o_proj", wp_o, ws_o, gs_o)
+
+        gu_w = torch.randn(1024, 256, dtype=torch.bfloat16, device="cuda") * 0.04
+        wp_gu, ws_gu, gs_gu = pack_nvfp4_weights(gu_w)
+        _store_quant_proj(f"{lp}.mlp.gate_proj", wp_gu[:512], ws_gu[:512], gs_gu)
+        _store_quant_proj(f"{lp}.mlp.up_proj", wp_gu[512:1024], ws_gu[512:1024], gs_gu)
+
+        d_w = torch.randn(256, 512, dtype=torch.bfloat16, device="cuda") * 0.04
+        wp_d, ws_d, gs_d = pack_nvfp4_weights(d_w)
+        _store_quant_proj(f"{lp}.mlp.down_proj", wp_d, ws_d, gs_d)
+
+    (nvfp4_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    save_file(nvfp4_tensors, str(nvfp4_dir / "model.safetensors"))
+
+    cfg_bf16 = dict(cfg)
+    cfg_bf16.pop("quantization_config")
+    (bf16_dir / "config.json").write_text(json.dumps(cfg_bf16), encoding="utf-8")
+    save_file(bf16_tensors, str(bf16_dir / "model.safetensors"))
+
+    m_nv = Qwen3(nvfp4_dir)
+    m_bf = Qwen3(bf16_dir)
+    assert m_nv.is_nvfp4 and not m_bf.is_nvfp4
+    assert m_nv.estimate_weight_bytes() < m_bf.estimate_weight_bytes()
+
+    e_nv = EngineBuilder(
+        m_nv, max_batch=2, max_seq_len=64, max_pages=16, cuda_graph_buckets=(1,), enable_cuda_graph=True
+    ).build()
+    e_bf = EngineBuilder(
+        m_bf, max_batch=2, max_seq_len=64, max_pages=16, cuda_graph_buckets=(1,)
+    ).build()
+    e_nv_eager = None
+    try:
+        prompt = [5, 17, 42, 99, 12]
+        logits_nv = e_nv.forward_first_logits(prompt)
+        logits_bf = e_bf.forward_first_logits(prompt)
+        assert _cos_sim(logits_nv, logits_bf) >= 0.99
+
+        out_nv = e_nv.generate([prompt], max_new_tokens=6, temperature=0.0)[0]
+        assert len(out_nv.token_ids) == 6
+        assert out_nv.token_ids[0] == int(logits_nv.argmax().item())
+
+        e_nv_eager = EngineBuilder(
+            Qwen3(nvfp4_dir), max_batch=2, max_seq_len=64, max_pages=16, enable_cuda_graph=False
+        ).build()
+        out_nv_eager = e_nv_eager.generate([prompt], max_new_tokens=6, temperature=0.0)[0]
+        assert out_nv.token_ids == out_nv_eager.token_ids
+    finally:
+        e_nv.close()
+        e_bf.close()
+        if e_nv_eager is not None:
+            e_nv_eager.close()

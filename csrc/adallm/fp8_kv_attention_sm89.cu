@@ -16,23 +16,6 @@ constexpr int kDecodeSubWarpsPerBlock = kDecodeWarpsPerBlock * kDecodeSubWarpsPe
 constexpr int kHeadDim = 128;
 constexpr float kLog2e = 1.4426950408889634f;
 
-__device__ __forceinline__ void fp8x16_to_float16(uint4 packed, float out[16]) {
-    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const __half2_raw h01 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(words[i] & 0xFFFFu), __NV_E4M3);
-        const __half2_raw h23 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(words[i] >> 16), __NV_E4M3);
-        const __half2* p01 = reinterpret_cast<const __half2*>(&h01);
-        const __half2* p23 = reinterpret_cast<const __half2*>(&h23);
-        const float2 f01 = __half22float2(*p01);
-        const float2 f23 = __half22float2(*p23);
-        out[i * 4 + 0] = f01.x;
-        out[i * 4 + 1] = f01.y;
-        out[i * 4 + 2] = f23.x;
-        out[i * 4 + 3] = f23.y;
-    }
-}
-
 // ============================================================================
 // Decode Attention: 8-thread subwarp x 128-bit uint4 loads, page-outer loop,
 // log2/exp2f online softmax, register-level cross-subwarp merge, and fused
@@ -74,7 +57,7 @@ __global__ void __launch_bounds__(kDecodeWarpsPerBlock * 32) fp8_paged_decode_sp
     const int lp_start = SINGLE_SPLIT ? 0 : (split_id * pages_per_split);
     const int lp_end = SINGLE_SPLIT ? num_pages : min(num_pages, lp_start + pages_per_split);
 
-    float q_reg[GQA_GROUP][16];
+    __nv_bfloat162 q_bf2[GQA_GROUP][8];
     float o_reg[GQA_GROUP][16];
     float m_reg[GQA_GROUP];
     float d_reg[GQA_GROUP];
@@ -90,11 +73,17 @@ __global__ void __launch_bounds__(kDecodeWarpsPerBlock * 32) fp8_paged_decode_sp
         const __nv_bfloat16* qh0 = reinterpret_cast<const __nv_bfloat16*>(&q_u4_0);
         const __nv_bfloat16* qh1 = reinterpret_cast<const __nv_bfloat16*>(&q_u4_1);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            q_reg[g][i] = __bfloat162float(qh0[i]) * qk_log2_scale;
-            q_reg[g][i + 8] = __bfloat162float(qh1[i]) * qk_log2_scale;
+        for (int i = 0; i < 4; ++i) {
+            q_bf2[g][i] = __floats2bfloat162_rn(
+                __bfloat162float(qh0[i * 2]) * qk_log2_scale,
+                __bfloat162float(qh0[i * 2 + 1]) * qk_log2_scale);
+            q_bf2[g][i + 4] = __floats2bfloat162_rn(
+                __bfloat162float(qh1[i * 2]) * qk_log2_scale,
+                __bfloat162float(qh1[i * 2 + 1]) * qk_log2_scale);
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
             o_reg[g][i] = 0.0f;
-            o_reg[g][i + 8] = 0.0f;
         }
         m_reg[g] = -INFINITY;
         d_reg[g] = 0.0f;
@@ -115,18 +104,33 @@ __global__ void __launch_bounds__(kDecodeWarpsPerBlock * 32) fp8_paged_decode_sp
             const uint4 k_u4 = __ldg(reinterpret_cast<const uint4*>(page_ptr + in_half_off));
             const uint4 v_u4 = __ldg(reinterpret_cast<const uint4*>(page_ptr + kv_half_stride + in_half_off));
 
-            float kf[16], vf[16];
-            fp8x16_to_float16(k_u4, kf);
-            fp8x16_to_float16(v_u4, vf);
+            float dots[GQA_GROUP];
+#pragma unroll
+            for (int g = 0; g < GQA_GROUP; ++g) dots[g] = 0.0f;
 
+            const uint32_t k_words[4] = {k_u4.x, k_u4.y, k_u4.z, k_u4.w};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const __half2_raw kh01 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(k_words[w] & 0xFFFFu), __NV_E4M3);
+                const __half2_raw kh23 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(k_words[w] >> 16), __NV_E4M3);
+                const float2 kf01 = __half22float2(*reinterpret_cast<const __half2*>(&kh01));
+                const float2 kf23 = __half22float2(*reinterpret_cast<const __half2*>(&kh23));
+#pragma unroll
+                for (int g = 0; g < GQA_GROUP; ++g) {
+                    const float2 qf01 = __bfloat1622float2(q_bf2[g][w * 2]);
+                    const float2 qf23 = __bfloat1622float2(q_bf2[g][w * 2 + 1]);
+                    dots[g] = fmaf(qf01.x, kf01.x, dots[g]);
+                    dots[g] = fmaf(qf01.y, kf01.y, dots[g]);
+                    dots[g] = fmaf(qf23.x, kf23.x, dots[g]);
+                    dots[g] = fmaf(qf23.y, kf23.y, dots[g]);
+                }
+            }
+
+            float p_arr[GQA_GROUP];
+            float alpha_arr[GQA_GROUP];
 #pragma unroll
             for (int g = 0; g < GQA_GROUP; ++g) {
-                float dot = 0.0f;
-#pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    dot = fmaf(q_reg[g][i], kf[i], dot);
-                }
-                // Reduce across the 8 lanes of this subwarp
+                float dot = dots[g];
 #pragma unroll
                 for (int off = 4; off > 0; off >>= 1) {
                     dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
@@ -136,9 +140,26 @@ __global__ void __launch_bounds__(kDecodeWarpsPerBlock * 32) fp8_paged_decode_sp
                 const float p = exp2f(dot - m_new);
                 d_reg[g] = d_reg[g] * alpha + p;
                 m_reg[g] = m_new;
+                alpha_arr[g] = alpha;
+                p_arr[g] = p;
+            }
+
+            const uint32_t v_words[4] = {v_u4.x, v_u4.y, v_u4.z, v_u4.w};
 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    o_reg[g][i] = fmaf(p, vf[i], o_reg[g][i] * alpha);
+            for (int w = 0; w < 4; ++w) {
+                const __half2_raw vh01 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(v_words[w] & 0xFFFFu), __NV_E4M3);
+                const __half2_raw vh23 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(v_words[w] >> 16), __NV_E4M3);
+                const float2 vf01 = __half22float2(*reinterpret_cast<const __half2*>(&vh01));
+                const float2 vf23 = __half22float2(*reinterpret_cast<const __half2*>(&vh23));
+                const int base = w * 4;
+#pragma unroll
+                for (int g = 0; g < GQA_GROUP; ++g) {
+                    const float a = alpha_arr[g];
+                    const float p = p_arr[g];
+                    o_reg[g][base + 0] = fmaf(p, vf01.x, o_reg[g][base + 0] * a);
+                    o_reg[g][base + 1] = fmaf(p, vf01.y, o_reg[g][base + 1] * a);
+                    o_reg[g][base + 2] = fmaf(p, vf23.x, o_reg[g][base + 2] * a);
+                    o_reg[g][base + 3] = fmaf(p, vf23.y, o_reg[g][base + 3] * a);
                 }
             }
         }
@@ -286,8 +307,8 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     int num_kv_heads,
     int gqa_group,
     int page_size) {
-    const int q_blk = blockIdx.x;
-    const int qo_h = blockIdx.y;
+    const int qo_h = blockIdx.x;
+    const int q_blk = blockIdx.y;
     const int b = blockIdx.z;
 
     const int q_begin = qo_indptr[b];
@@ -329,6 +350,7 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     __shared__ __align__(16) uint8_t sP[kPreBr * kPreSpStride];   // 5,120 B
     __shared__ __align__(16) uint8_t sVt[kHeadDim * kPreSvtStride]; // 10,240 B
     __shared__ float sQMax[kPreWarps];
+    __shared__ int sTilePages[16];
 
     // Step 1: Load Q_bf16[Br=64, 128] into registers, compute block-wide absmax, quantize -> sQ
     // 64 * 128 BF16 elements = 512 chunks of 16 elements? Use 4 chunks of 16 BF16 per thread (64*8=512 uint4*2=1024 uint4 -> 8 uint4 per thread).
@@ -427,6 +449,12 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
 
     for (int kt = 0; kt < num_kv_tiles; ++kt) {
         const int kv_tile_start = kt * kPreBc;
+        const int first_page = kv_tile_start / page_size;
+        if (tid < 16) {
+            const int p_idx = first_page + tid;
+            sTilePages[tid] = (p_idx < num_pages) ? __ldg(kv_indices + p_begin + p_idx) : 0;
+        }
+        __syncthreads();
 
         // Step 2: Load K[Bc=64, 128] into sK and V[Bc=64, 128] transposed into sVt
 #pragma unroll
@@ -438,9 +466,11 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
             uint4 k_u4 = make_uint4(0, 0, 0, 0);
             uint4 v_u4 = make_uint4(0, 0, 0, 0);
             if (kv_pos < kv_end_limit) {
-                const int page_slot = kv_pos / page_size;
-                const int page_off = kv_pos % page_size;
-                const int phys_page = __ldg(kv_indices + p_begin + page_slot);
+                const int page_slot = (page_size == 16) ? (kv_pos >> 4) : (kv_pos / page_size);
+                const int page_off = (page_size == 16) ? (kv_pos & 15) : (kv_pos % page_size);
+                const int rel_slot = page_slot - first_page;
+                const int phys_page =
+                    (rel_slot >= 0 && rel_slot < 16) ? sTilePages[rel_slot] : __ldg(kv_indices + p_begin + page_slot);
                 const uint8_t* page_ptr = KV_cache + static_cast<size_t>(phys_page) * kv_page_stride;
                 const size_t off =
                     static_cast<size_t>(page_off) * kv_tok_stride + static_cast<size_t>(kv_h) * kHeadDim + d_base;
@@ -720,7 +750,7 @@ extern "C" int finfer_adallm_fp8_paged_prefill_attention(
         return -1;
     }
     const int gqa_group = num_qo_heads / num_kv_heads;
-    const dim3 grid((max_q_len + kPreBr - 1) / kPreBr, num_qo_heads, B);
+    const dim3 grid(num_qo_heads, (max_q_len + kPreBr - 1) / kPreBr, B);
     const dim3 block(kPreWarps * 32, 1, 1);
     fp8_paged_prefill_sm89_kernel<<<grid, block, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q_bf16),
