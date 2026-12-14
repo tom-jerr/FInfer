@@ -1,0 +1,15 @@
+[package]
+name = "finfer-sim"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+# Optional hook for binding upstream NVIDIA AISim (`third_party/aisim`: `aisim_core::replay` & `aisim_core::perfmodel`).
+upstream-aisim = []
+
+[dependencies]
+finfer-core = { path = "../finfer-core" }
+finfer-control = { path = "../finfer-control" }
+serde = { workspace = true }
+serde_json = { workspace = true }

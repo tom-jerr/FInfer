@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/finfer-core",
     "crates/finfer-control",
+    "crates/finfer-sim",
 ]
 
 [workspace.dependencies]

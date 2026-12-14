@@ -6,3 +6,6 @@ edition = "2021"
 [dependencies]
 finfer-core = { path = "../finfer-core" }
 bytemuck = { workspace = true }
+
+[dev-dependencies]
+proptest = "1.11"
