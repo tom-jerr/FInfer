@@ -6,6 +6,7 @@ from finfer.parallel.base import (
     EPCollectiveLinear,
     ParallelStrategy,
     RowParallelLinear,
+    ensure_process_groups,
     local_rank_sync_rule,
     validate_sync_rule,
 )
@@ -23,6 +24,7 @@ __all__ = [
     "RowParallelLinear",
     "SingleGPU",
     "TensorParallel",
+    "ensure_process_groups",
     "local_rank_sync_rule",
     "validate_sync_rule",
 ]

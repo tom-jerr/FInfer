@@ -214,23 +214,31 @@ class EPCollectiveLinear(nn.Module):
         return combined
 
 
+def ensure_process_groups(
+    mesh: DeviceMesh,
+    process_groups: dict[int, Any] | None = None,
+) -> dict[int, Any]:
+    """Deterministically initializes all mesh subgroups in `group_id` order across all ranks."""
+    pg_map = process_groups if process_groups is not None else {}
+    if not (dist.is_available() and dist.is_initialized()):
+        return pg_map
+    for group in sorted(mesh.groups, key=lambda g: g.group_id):
+        if group.group_id in pg_map or len(group.ranks) <= 1:
+            continue
+        pg_map[group.group_id] = dist.new_group(list(group.ranks))
+    return pg_map
+
+
 def resolve_process_group(
     mesh: DeviceMesh,
     group_id: int,
     process_groups: dict[int, Any],
 ) -> tuple[Any | None, tuple[int, ...]]:
-    """Resolves or lazily binds the `ProcessGroup` for `group_id` without falling back to global."""
+    """Resolves `group_id`'s `ProcessGroup` from deterministically initialized mesh groups."""
+    ensure_process_groups(mesh, process_groups)
     group = mesh.group_for_id(group_id)
     ranks = group.ranks if group is not None else ()
-    if group_id in process_groups:
-        return process_groups[group_id], ranks
-    if dist.is_available() and dist.is_initialized() and group is not None:
-        if len(ranks) == dist.get_world_size():
-            return None, ranks
-        pg = dist.new_group(list(ranks))
-        process_groups[group_id] = pg
-        return pg, ranks
-    return None, ranks
+    return process_groups.get(group_id), ranks
 
 
 @runtime_checkable

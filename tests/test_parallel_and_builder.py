@@ -272,6 +272,52 @@ def test_subgroup_process_group_isolation_for_tp_and_ep(
     assert all([p.group_id for p in s.phases] == [1, 2, 2, 1] for s in projected.schedules)
 
 
+def test_resolve_process_group_initializes_all_subgroups_in_deterministic_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch.distributed as dist
+
+    calls_by_rank: dict[int, list[list[int]]] = {0: [], 2: []}
+    created_by_rank: dict[int, dict[tuple[int, ...], object]] = {0: {}, 2: {}}
+    active_rank = {"val": 0}
+
+    def fake_new_group(ranks: list[int]) -> object:
+        r = active_rank["val"]
+        calls_by_rank[r].append(list(ranks))
+        pg = (r, tuple(ranks))
+        created_by_rank[r][tuple(ranks)] = pg
+        return pg
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(dist, "new_group", fake_new_group)
+
+    lin = TorchLinearAdapter(torch.eye(4, dtype=torch.float32))
+
+    # Rank 0 omits process_groups and wraps o_proj then experts
+    active_rank["val"] = 0
+    strat0 = AttentionDP(dp=2, attention_tp=2, moe_ep=4, rank=0)
+    o0 = strat0.wrap_linear("o_proj", lin)
+    ep0 = strat0.wrap_linear("experts", lin)
+
+    # Rank 2 omits process_groups and wraps in opposite order (experts then o_proj)
+    active_rank["val"] = 2
+    strat2 = AttentionDP(dp=2, attention_tp=2, moe_ep=4, rank=2)
+    ep2 = strat2.wrap_linear("experts", lin)
+    o2 = strat2.wrap_linear("o_proj", lin)
+
+    # Both ranks must invoke dist.new_group for ALL mesh subgroups in exact group_id order
+    expected_order = [[0, 1], [2, 3], [0, 1, 2, 3]]
+    assert calls_by_rank[0] == expected_order
+    assert calls_by_rank[2] == expected_order
+
+    assert o0.process_group == created_by_rank[0][(0, 1)]
+    assert ep0.process_group == created_by_rank[0][(0, 1, 2, 3)]
+    assert o2.process_group == created_by_rank[2][(2, 3)]
+    assert ep2.process_group == created_by_rank[2][(0, 1, 2, 3)]
+
+
 def test_sync_rule_validation_detects_phase_order_deadlock() -> None:
     r0 = CollectiveSchedule(
         schedule_id=0,
