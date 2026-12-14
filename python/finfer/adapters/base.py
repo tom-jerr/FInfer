@@ -9,6 +9,7 @@ import torch
 
 from finfer.runtime.kv_pool import KVPool
 from finfer.runtime.plan_ring import PlanView
+from finfer.specs import canonical_device
 
 
 @runtime_checkable
@@ -113,7 +114,7 @@ class PagedMetadataWorkspace:
         self.max_batch = 0
         self.max_pages = 0
         self.max_tokens = 0
-        self.device = torch.device(device)
+        self.device = canonical_device(device)
         self.allow_grow = bool(allow_grow)
         self._pin_cursor = 0
         self._copy_events: list[torch.cuda.Event] = []
@@ -127,7 +128,7 @@ class PagedMetadataWorkspace:
         device: str | torch.device,
     ) -> None:
         """Validates or grows static host-pinned ring + GPU scratch buffers."""
-        dev = torch.device(device)
+        dev = canonical_device(device)
         if (
             self.max_batch >= max_batch
             and self.max_pages >= max_pages

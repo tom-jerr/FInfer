@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from finfer.specs import canonical_device
+
 
 class KVPool:
     """Pre-allocated static GPU paged KV cache and resident request page table.
@@ -44,7 +46,7 @@ class KVPool:
         self.max_batch = int(max_batch)
         self.max_pages_per_req = int(max_pages_per_req)
         self.dtype = dtype
-        self.device = torch.device(device)
+        self.device = canonical_device(device)
 
         # Static 6-D paged KV pool; layer_kv(layer_idx) yields a contiguous 5-D view.
         self.kv_cache = torch.zeros(

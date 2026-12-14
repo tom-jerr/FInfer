@@ -5,6 +5,8 @@ from __future__ import annotations
 import flashinfer
 import torch
 
+from finfer.specs import canonical_device
+
 
 class SamplerAdapter:
     """Token sampling backend using FlashInfer Philox RNG and greedy argmax."""
@@ -15,14 +17,15 @@ class SamplerAdapter:
         device: str | torch.device = "cuda",
     ) -> None:
         self._max_batch = 0
-        self._device = torch.device(device)
+        self._device = canonical_device(device)
         self._ensure_capacity(max_batch, self._device)
 
-    def _ensure_capacity(self, batch_size: int, device: torch.device) -> None:
-        if self._max_batch >= batch_size and self._device == device:
+    def _ensure_capacity(self, batch_size: int, device: str | torch.device) -> None:
+        dev = canonical_device(device)
+        if self._max_batch >= batch_size and self._device == dev:
             return
         self._max_batch = max(self._max_batch, int(batch_size))
-        self._device = device
+        self._device = dev
         self._seed_buf = torch.zeros(
             self._max_batch, dtype=torch.int64, device=self._device
         )

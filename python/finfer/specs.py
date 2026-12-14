@@ -7,10 +7,20 @@ from enum import Enum, IntEnum, IntFlag
 import json
 from typing import Any, Sequence
 
+import torch
+
 ABI_VERSION: int = 0x4649_0002
 PLAN_RING_SLOTS: int = 4
 PLAN_FIELD_ALIGN: int = 128
 PLAN_HEADER_BYTES: int = 64
+
+
+def canonical_device(device: str | torch.device) -> torch.device:
+    """Normalizes ``cuda`` to ``cuda:<current_device>`` so device equality checks match."""
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
 
 
 class StepMode(IntEnum):

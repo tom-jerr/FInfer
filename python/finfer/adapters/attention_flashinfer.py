@@ -9,6 +9,7 @@ import torch
 from finfer.adapters.base import PagedMetadataWorkspace
 from finfer.runtime.kv_pool import KVPool
 from finfer.runtime.plan_ring import PlanView
+from finfer.specs import canonical_device
 
 _BI_SUPPORTED_ARCHS = ((10, 0), (10, 3), (10, 7))
 
@@ -42,7 +43,7 @@ class FlashInferAttentionAdapter:
         self.workspace_bytes = int(workspace_bytes)
         self.max_total_num_rows = int(max_total_num_rows)
         self.dtype = dtype
-        self.device = torch.device(device)
+        self.device = canonical_device(device)
 
         self._max_batch: int | None = max_batch
         self._max_pages: int | None = max_pages
@@ -114,7 +115,7 @@ class FlashInferAttentionAdapter:
         if dtype is not None:
             self.dtype = dtype
         if device is not None:
-            self.device = torch.device(device)
+            self.device = canonical_device(device)
 
         self._meta = PagedMetadataWorkspace(
             max_batch=self._max_batch,

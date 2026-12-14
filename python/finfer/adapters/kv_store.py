@@ -8,6 +8,7 @@ import torch
 from finfer.adapters.base import PagedMetadataWorkspace
 from finfer.runtime.kv_pool import KVPool
 from finfer.runtime.plan_ring import PlanView
+from finfer.specs import canonical_device
 
 
 class KVStoreAdapter:
@@ -32,7 +33,7 @@ class KVStoreAdapter:
             max_batch=max_batch,
             max_pages=max_batch * max_pages_per_req,
             max_tokens=max_tokens,
-            device=device,
+            device=canonical_device(device),
         )
 
     def apply_page_deltas(self, plan_view: PlanView, kv_pool: KVPool) -> None:

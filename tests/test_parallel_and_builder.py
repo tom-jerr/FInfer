@@ -534,6 +534,49 @@ def test_engine_builder_configures_flashinfer_and_runs_preemption_recovery() -> 
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pre_initialized_flashinfer_cuda_device_canonicalization() -> None:
+    """Pre-initialized FlashInferAttention(device='cuda') matches EngineBuilder cuda:0."""
+    model = Qwen3(_MODEL_DIR, device="cuda")
+    attn = FlashInferAttention(
+        max_batch=4,
+        max_pages=32,
+        num_qo_heads=16,
+        num_kv_heads=8,
+        head_dim=128,
+        page_size=16,
+        max_total_num_rows=64,
+        device="cuda",
+    )
+    engine = EngineBuilder(
+        model=model,
+        parallel=SingleGPU(),
+        attention=attn,
+        max_batch=4,
+        max_seq_len=128,
+        max_prefill_tokens=64,
+        page_size=16,
+        max_pages=32,
+        vram_budget_gb=4.5,
+    ).build()
+    try:
+        expected_dev = torch.device("cuda", torch.cuda.current_device())
+        assert model.device == expected_dev
+        assert attn.device == expected_dev
+        assert attn._meta.device == expected_dev
+        assert engine.executor.kv_pool.device == expected_dev
+        assert engine.executor.kv_store._meta.device == expected_dev
+        assert engine.executor.sampler._device == expected_dev
+
+        req_id, _, _ = engine.submit([10, 20, 30, 40], max_new_tokens=2)
+        assert engine.step()
+        engine.run_until_done()
+        out = engine.outputs(req_id)
+        assert out.finished and len(out.token_ids) >= 1
+    finally:
+        engine.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_executor_recompute_preemption_recovery_under_tight_kv_budget() -> None:
     """Forces Rust recompute preemption (Preempted -> Queued) mid-decode on a tiny synthetic model."""
     from finfer.runtime.executor import Executor

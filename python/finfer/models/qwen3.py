@@ -23,6 +23,7 @@ from finfer.specs import (
     RollbackPolicy,
     StateKind,
     StateSpec,
+    canonical_device,
 )
 
 if TYPE_CHECKING:
@@ -37,14 +38,6 @@ _DTYPE_MAP: dict[str, torch.dtype] = {
     "float32": torch.float32,
     "fp32": torch.float32,
 }
-
-
-def canonical_device(device: str | torch.device) -> torch.device:
-    """Normalizes ``cuda`` to ``cuda:<current_device>`` so device equality checks match."""
-    dev = torch.device(device)
-    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
-        return torch.device("cuda", torch.cuda.current_device())
-    return dev
 
 
 class _Qwen3Layer(nn.Module):
