@@ -121,14 +121,32 @@ class _UnixIpcServer:
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
-        p = Path(self.socket_path)
-        if p.exists():
-            p.unlink()
-        ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        ls.bind(self.socket_path)
-        ls.listen(4)
-        ls.settimeout(0.05)
-        self._listen_sock = ls
+        if self.socket_path.startswith("tcp://"):
+            addr = self.socket_path[len("tcp://") :]
+            host, port_s = addr.rsplit(":", 1)
+            ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            ls.bind((host, int(port_s)))
+            ls.listen(4)
+            ls.settimeout(0.05)
+            self._listen_sock = ls
+            self._is_unix = False
+        else:
+            unix_path = (
+                self.socket_path[len("unix://") :]
+                if self.socket_path.startswith("unix://")
+                else self.socket_path
+            )
+            p = Path(unix_path)
+            if p.exists():
+                p.unlink()
+            ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            ls.bind(unix_path)
+            ls.listen(4)
+            ls.settimeout(0.05)
+            self._listen_sock = ls
+            self._unix_path = p
+            self._is_unix = True
         self._thread = threading.Thread(target=self._serve_loop, daemon=True)
         self._thread.start()
 
@@ -155,10 +173,10 @@ class _UnixIpcServer:
                 self._client_sock = None
         if self._thread is not None:
             self._thread.join(timeout=2.0)
-        p = Path(self.socket_path)
-        if p.exists():
+        unix_path = getattr(self, "_unix_path", None)
+        if unix_path is not None and unix_path.exists():
             try:
-                p.unlink()
+                unix_path.unlink()
             except OSError:
                 pass
 
@@ -171,6 +189,11 @@ class _UnixIpcServer:
                 continue
             except OSError:
                 break
+            if not getattr(self, "_is_unix", True):
+                try:
+                    cfd.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
             with self._client_mu:
                 self._client_sock = cfd
             try:
