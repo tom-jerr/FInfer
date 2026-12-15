@@ -1,0 +1,25 @@
+# Minimal DSH overlay: route the headless profile to `finfer serve` (Qwen3-4B-NVFP4).
+# Usage: FINFER_API_KEY=finfer dsh --profile headless --patch scripts/dsh-finfer.patch.yml "..."
+- id: llm-pi-ai
+  config:
+    providers:
+      finfer:
+        apiKeyEnv: FINFER_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:30000/v1
+        compat:
+          supportsDeveloperRole: false
+          maxTokensField: max_tokens
+          thinkingFormat: qwen-chat-template
+        models:
+          - id: qwen3-4b-nvfp4
+            contextWindow: 12288
+            maxTokens: 1024
+            reasoningEfforts:
+              off:
+              high: high
+- id: agent-default-model
+  config:
+    provider: finfer
+    model: qwen3-4b-nvfp4
+    reasoningEffort: high
