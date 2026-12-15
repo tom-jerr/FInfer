@@ -167,6 +167,13 @@ impl TokenizerClient {
 const ENGINE_MSG_GENERATE: u8 = 1;
 const ENGINE_MSG_ABORT: u8 = 2;
 const ENGINE_MSG_TOKEN_OUTPUT: u8 = 3;
+const ENGINE_MSG_REQUEST_USAGE: u8 = 4;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PromptUsage {
+    pub prompt_tokens: u32,
+    pub cached_tokens: u32,
+}
 
 #[derive(Debug, Clone)]
 pub struct TokenOutput {
@@ -177,10 +184,12 @@ pub struct TokenOutput {
 }
 
 type ActiveEngineRequests = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<TokenOutput>>>>;
+type PromptUsageMap = Arc<Mutex<HashMap<u64, PromptUsage>>>;
 
 pub struct EngineIpcClient {
     next_req_id: AtomicU64,
     active: ActiveEngineRequests,
+    usage: PromptUsageMap,
     tx: mpsc::UnboundedSender<Vec<u8>>,
 }
 
@@ -193,6 +202,7 @@ impl EngineIpcClient {
         let mut writer = BufWriter::new(w);
 
         let active: ActiveEngineRequests = Arc::new(Mutex::new(HashMap::new()));
+        let usage: PromptUsageMap = Arc::new(Mutex::new(HashMap::new()));
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
         tokio::spawn(async move {
@@ -204,6 +214,7 @@ impl EngineIpcClient {
         });
 
         let active_reader = Arc::clone(&active);
+        let usage_reader = Arc::clone(&usage);
         tokio::spawn(async move {
             while let Ok(Some((msg_type, payload))) = read_engine_frame(&mut reader).await {
                 if msg_type == ENGINE_MSG_TOKEN_OUTPUT {
@@ -218,6 +229,10 @@ impl EngineIpcClient {
                             map.remove(&req_id);
                         }
                     }
+                } else if msg_type == ENGINE_MSG_REQUEST_USAGE {
+                    if let Some((req_id, prompt_usage)) = decode_prompt_usage(&payload) {
+                        usage_reader.lock().unwrap().insert(req_id, prompt_usage);
+                    }
                 }
             }
             active_reader.lock().unwrap().clear();
@@ -226,6 +241,7 @@ impl EngineIpcClient {
         Ok(Self {
             next_req_id: AtomicU64::new(1),
             active,
+            usage,
             tx,
         })
     }
@@ -269,6 +285,11 @@ impl EngineIpcClient {
 
     pub fn finish_local(&self, req_id: u64) {
         self.active.lock().unwrap().remove(&req_id);
+        self.usage.lock().unwrap().remove(&req_id);
+    }
+
+    pub fn take_prompt_usage(&self, req_id: u64) -> Option<PromptUsage> {
+        self.usage.lock().unwrap().remove(&req_id)
     }
 }
 
@@ -323,6 +344,22 @@ async fn read_engine_frame<R: AsyncRead + Unpin>(
         reader.read_exact(&mut payload).await?;
     }
     Ok(Some((msg_type[0], payload)))
+}
+
+fn decode_prompt_usage(payload: &[u8]) -> Option<(u64, PromptUsage)> {
+    if payload.len() < 16 {
+        return None;
+    }
+    let req_id = u64::from_le_bytes(payload[0..8].try_into().ok()?);
+    let prompt_tokens = u32::from_le_bytes(payload[8..12].try_into().ok()?);
+    let cached_tokens = u32::from_le_bytes(payload[12..16].try_into().ok()?);
+    Some((
+        req_id,
+        PromptUsage {
+            prompt_tokens,
+            cached_tokens,
+        },
+    ))
 }
 
 fn decode_engine_token_output(payload: &[u8]) -> Option<TokenOutput> {

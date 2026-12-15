@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use clap::Parser;
+use finfer_log::{log_debug, log_error, log_info, log_warn};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use tokio::net::TcpListener;
 use tokio::net::UnixListener;
@@ -64,6 +66,7 @@ async fn handle_client<R, W>(
                                 .await
                         }
                         Err(err) => {
+                            log_warn!("tokenize failed req={req_id}: {err}");
                             write_frame(&mut writer, MsgType::Error, &encode_error(req_id, &err))
                                 .await
                         }
@@ -97,7 +100,11 @@ async fn handle_client<R, W>(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    finfer_log::init("finfer-tokenizer");
     let args = Args::parse();
+    log_debug!("tokenizer args: listen={} model_dir={:?} tokenizer_json={:?} eos_override={}", args.listen, args.model_dir, args.tokenizer_json, args.eos_token_id);
+    let load_started = Instant::now();
+    finfer_log::set_activity(file!(), line!(), "loading tokenizer model", true);
     let svc = if let Some(dir) = &args.model_dir {
         TokenizerService::from_model_dir(dir)?
     } else if let Some(tok_path) = &args.tokenizer_json {
@@ -112,6 +119,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("provide --model-dir or --tokenizer-json".into());
     };
 
+    finfer_log::clear_activity();
+    log_info!(
+        "tokenizer loaded in {:.1}ms: vocab={} eos={}",
+        load_started.elapsed().as_secs_f64() * 1000.0,
+        svc.vocab_pieces_raw().len(),
+        svc.eos_id()
+    );
     let vocab_payload = Arc::new(svc.encode_vocab_payload());
     let svc = Arc::new(svc);
     let endpoint = Endpoint::parse(&args.listen);
@@ -122,8 +136,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = std::fs::remove_file(&path);
             }
             let listener = UnixListener::bind(&path)?;
-            println!(
-                "[finfer-tokenizer] listening on unix://{} (vocab={}, eos={})",
+            log_info!(
+                "tokenizer listening on unix://{} (vocab={}, eos={})",
                 path.display(),
                 svc.vocab_pieces_raw().len(),
                 svc.eos_id()
@@ -142,7 +156,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 });
                             }
                             Err(e) => {
-                                eprintln!("[finfer-tokenizer] accept error: {e}");
+                                log_error!("tokenizer accept error: {e}");
                                 break;
                             }
                         }
@@ -154,8 +168,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Endpoint::Tcp(addr) => {
             let listener = TcpListener::bind(&addr).await?;
             let bound = listener.local_addr()?;
-            println!(
-                "[finfer-tokenizer] listening on tcp://{bound} (vocab={}, eos={})",
+            log_info!(
+                "tokenizer listening on tcp://{bound} (vocab={}, eos={})",
                 svc.vocab_pieces_raw().len(),
                 svc.eos_id()
             );
@@ -174,7 +188,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 });
                             }
                             Err(e) => {
-                                eprintln!("[finfer-tokenizer] accept error: {e}");
+                                log_error!("tokenizer accept error: {e}");
                                 break;
                             }
                         }

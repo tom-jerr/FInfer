@@ -1,0 +1,1201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>FInfer Chat</title>
+<style>
+  :root {
+    --bg: #121212;
+    --bg-soft: #171717;
+    --panel: #1b1b1b;
+    --panel-2: #202020;
+    --border: #2b2b2b;
+    --border-strong: #3a3a3a;
+    --text: #e8e8e8;
+    --muted: #9a9a9a;
+    --dim: #6f6f6f;
+    --accent: #8ab4f8;
+    --accent-soft: rgba(138, 180, 248, 0.12);
+    --ok: #74c69d;
+    --warn: #f6c177;
+    --danger: #f38ba8;
+    --mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+
+  .app { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+
+  header.topbar {
+    flex: 0 0 auto;
+    height: 54px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 0 20px;
+    background: rgba(18, 18, 18, 0.92);
+    border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(12px);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand-mark {
+    width: 24px; height: 24px; border-radius: 7px;
+    display: grid; place-items: center;
+    background: var(--panel-2); border: 1px solid var(--border-strong);
+    color: var(--text); font-size: 13px; font-weight: 700;
+  }
+  .brand-title { font-weight: 650; letter-spacing: 0.01em; }
+  .model-pill {
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px;
+    background: var(--panel); white-space: nowrap;
+  }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .toggle {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel);
+    color: var(--muted); font-size: 12px; user-select: none; cursor: pointer;
+    transition: border-color .15s, color .15s, background .15s;
+  }
+  .toggle:hover { border-color: var(--border-strong); color: var(--text); }
+  .toggle input { position: absolute; opacity: 0; pointer-events: none; }
+  .toggle .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--dim);
+    transition: background .15s, box-shadow .15s;
+  }
+  .toggle.on { color: var(--text); border-color: rgba(138, 180, 248, 0.45); background: var(--accent-soft); }
+  .toggle.on .dot { background: var(--accent); box-shadow: 0 0 8px rgba(138, 180, 248, 0.65); }
+  .icon-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 30px; padding: 0 11px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel);
+    color: var(--muted); font-size: 12px;
+  }
+  .icon-btn:hover { color: var(--text); border-color: var(--border-strong); }
+
+  main.chat {
+    flex: 1 1 auto; min-height: 0; overflow-y: auto;
+    padding: 28px 20px 18px;
+    scrollbar-width: thin; scrollbar-color: #3a3a3a transparent;
+  }
+  .chat-inner { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; }
+
+  .empty {
+    margin: 12vh auto 0; max-width: 560px; text-align: center; color: var(--muted);
+  }
+  .empty h1 { font-size: 22px; font-weight: 600; color: var(--text); margin: 0 0 10px; letter-spacing: 0.01em; }
+  .empty p { margin: 0 0 22px; font-size: 13px; color: var(--muted); }
+  .empty-hints { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; text-align: left; }
+  .hint {
+    padding: 11px 12px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--panel); color: var(--muted); font-size: 12px; line-height: 1.5;
+  }
+  .hint b { color: var(--text); font-weight: 600; display: block; margin-bottom: 2px; }
+
+  .msg { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .msg.user { align-items: flex-end; }
+  .msg.user .bubble {
+    max-width: min(680px, 88%); padding: 10px 14px; border-radius: 14px 14px 4px 14px;
+    background: #242424; border: 1px solid var(--border);
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.assistant { align-items: stretch; }
+  .msg-head {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 11px; color: var(--dim); font-family: var(--mono);
+  }
+  .msg-head .role { color: var(--muted); letter-spacing: 0.06em; text-transform: uppercase; font-size: 10px; }
+  .msg-head .meta { margin-left: auto; color: var(--dim); font-size: 10.5px; }
+  .msg-body {
+    padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px;
+    background: var(--bg-soft); min-width: 0;
+  }
+  .reasoning {
+    margin: 0 0 10px; border: 1px solid var(--border); border-radius: 9px;
+    background: #151515; overflow: hidden;
+  }
+  .reasoning summary {
+    cursor: pointer; padding: 6px 10px; font-size: 11.5px; color: var(--muted);
+    user-select: none; list-style: none; display: flex; align-items: center; gap: 6px;
+  }
+  .reasoning summary::-webkit-details-marker { display: none; }
+  .reasoning summary::before { content: "▸"; font-size: 10px; color: var(--dim); transition: transform .15s; }
+  .reasoning[open] summary::before { transform: rotate(90deg); }
+  .reasoning-body {
+    padding: 0 10px 9px; color: #b7b7b7; font-size: 12.5px;
+    white-space: pre-wrap; word-break: break-word; line-height: 1.6;
+    max-height: 260px; overflow-y: auto; font-family: var(--mono);
+  }
+  .content { min-width: 0; overflow-wrap: anywhere; }
+  .content p { margin: 0 0 8px; }
+  .content p:last-child { margin-bottom: 0; }
+  .content pre {
+    margin: 8px 0; padding: 10px 12px; border-radius: 8px; overflow-x: auto;
+    background: #101010; border: 1px solid var(--border);
+    font-family: var(--mono); font-size: 12px; line-height: 1.55;
+  }
+  .content code {
+    font-family: var(--mono); font-size: 0.92em;
+    background: #1e1e1e; border: 1px solid var(--border); border-radius: 4px; padding: 0 4px;
+  }
+  .content pre code { background: transparent; border: 0; padding: 0; }
+  .content a { color: var(--accent); text-decoration: none; }
+  .content a:hover { text-decoration: underline; }
+  .content .cursor::after { content: "▍"; color: var(--accent); animation: blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .toolcalls { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .toolcard {
+    border: 1px solid var(--border); border-radius: 9px; background: #161616; overflow: hidden;
+  }
+  .toolcard-head {
+    display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+    font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+    border-bottom: 1px solid var(--border);
+  }
+  .toolcard-head .tname { color: var(--text); }
+  .toolcard-head .tstatus { margin-left: auto; font-size: 10.5px; }
+  .toolcard-head .tstatus.running { color: var(--warn); }
+  .toolcard-head .tstatus.done { color: var(--ok); }
+  .toolcard-head .tstatus.error { color: var(--danger); }
+  .toolcard pre {
+    margin: 0; padding: 8px 10px; font-family: var(--mono); font-size: 11.5px;
+    color: #c9c9c9; white-space: pre-wrap; word-break: break-word; line-height: 1.5;
+    border-bottom: 1px solid var(--border);
+  }
+  .toolcard pre:last-child { border-bottom: 0; }
+  .toolcard pre.result { color: #d7e6d9; background: #131a15; max-height: 260px; overflow-y: auto; }
+  .toolcard .tlabel { color: var(--dim); font-family: var(--mono); font-size: 10px; padding: 6px 10px 0; display: block; }
+  .msg-error { color: var(--danger); font-size: 12.5px; padding: 8px 10px; border: 1px solid rgba(243, 139, 168, .35); border-radius: 8px; background: rgba(243, 139, 168, .06); }
+
+  footer.composer {
+    flex: 0 0 auto; border-top: 1px solid var(--border); background: rgba(18, 18, 18, 0.96);
+    padding: 10px 20px 8px;
+  }
+  .composer-inner { max-width: 860px; margin: 0 auto; position: relative; }
+  .input-row {
+    display: flex; align-items: flex-end; gap: 8px;
+    border: 1px solid var(--border); border-radius: 12px; background: var(--panel);
+    padding: 8px 8px 8px 12px; transition: border-color .15s;
+  }
+  .input-row:focus-within { border-color: var(--border-strong); }
+  textarea#input {
+    flex: 1 1 auto; resize: none; border: 0; outline: 0; background: transparent;
+    min-height: 22px; max-height: 160px; padding: 2px 0; line-height: 1.55;
+  }
+  textarea#input::placeholder { color: var(--dim); }
+  .send-btn {
+    height: 30px; min-width: 58px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--border-strong);
+    background: #2a2a2a; color: var(--text); font-size: 12px; font-weight: 550;
+  }
+  .send-btn:hover { background: #333; }
+  .send-btn:disabled { opacity: .45; cursor: default; }
+  .send-btn.stop { border-color: rgba(243, 139, 168, .4); color: var(--danger); }
+
+  .statusbar {
+    display: flex; align-items: center; justify-content: center; gap: 2px;
+    margin-top: 6px; min-height: 30px; flex-wrap: wrap;
+  }
+  .stat-item {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 0; background: transparent; color: var(--muted);
+    padding: 5px 10px; border-radius: 7px; font-size: 12px;
+    font-family: var(--mono); letter-spacing: -0.01em; white-space: nowrap;
+  }
+  .stat-item:hover { background: var(--panel); color: var(--text); }
+  .stat-item.active { background: var(--panel-2); color: var(--text); }
+  .stat-item svg { width: 14px; height: 14px; color: var(--dim); flex: 0 0 auto; }
+  .stat-sep { width: 1px; height: 13px; background: var(--border); margin: 0 4px; }
+
+  .stats-popover {
+    position: absolute; right: 0; bottom: 82px; width: min(360px, calc(100vw - 32px));
+    background: var(--panel); border: 1px solid var(--border-strong); border-radius: 14px;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+    padding: 12px 14px 10px; z-index: 30; display: none;
+  }
+  .stats-popover.open { display: block; }
+  .pop-head { display: flex; align-items: center; gap: 8px; padding-bottom: 9px; border-bottom: 1px solid var(--border); margin-bottom: 4px; }
+  .pop-head .pop-title { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+  .pop-head .pop-title svg { width: 15px; height: 15px; color: var(--muted); }
+  .pop-head .pop-right { margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .pop-tabs { display: flex; gap: 4px; margin: 8px 0 4px; }
+  .pop-tab {
+    border: 1px solid var(--border); background: transparent; color: var(--muted);
+    font-size: 11px; padding: 3px 8px; border-radius: 6px;
+  }
+  .pop-tab:hover { color: var(--text); }
+  .pop-tab.active { color: var(--text); background: var(--panel-2); border-color: var(--border-strong); }
+  .pop-section { display: none; padding: 4px 0 2px; }
+  .pop-section.active { display: block; }
+  .stat-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 5px 2px; font-size: 12.5px; }
+  .stat-row .label { color: var(--muted); }
+  .stat-row .value { font-family: var(--mono); font-size: 12px; color: var(--text); text-align: right; white-space: pre-wrap; }
+  .stat-note { color: var(--dim); font-size: 10.5px; padding: 5px 2px 0; line-height: 1.45; }
+  .ctxbar { height: 6px; border-radius: 999px; background: #111; border: 1px solid var(--border); overflow: hidden; margin: 6px 2px 4px; }
+  .ctxbar > div { height: 100%; background: linear-gradient(90deg, #6ea8fe, #9ece6a); transition: width .2s; }
+  .hidden { display: none !important; }
+  @media (max-width: 640px) {
+    .brand-title { display: none; }
+    .toggle { padding: 4px 8px; }
+    header.topbar { padding: 0 12px; }
+    main.chat { padding: 18px 12px 12px; }
+    footer.composer { padding: 8px 12px 6px; }
+    .stat-item { padding: 4px 6px; font-size: 11px; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">F</div>
+      <div class="brand-title">FInfer Chat</div>
+      <div class="model-pill" id="modelPill">连接中…</div>
+    </div>
+    <div class="controls">
+      <label class="toggle" id="thinkingToggleLabel" title="发送 chat_template_kwargs.enable_thinking">
+        <input type="checkbox" id="thinkingToggle" />
+        <span class="dot"></span><span>Thinking</span>
+      </label>
+      <label class="toggle" id="toolsToggleLabel" title="启用本地工具（get_current_time / calculate）">
+        <input type="checkbox" id="toolsToggle" checked />
+        <span class="dot"></span><span>Tool call</span>
+      </label>
+      <button class="icon-btn" id="keyBtn" title="设置 API Key">API Key</button>
+      <button class="icon-btn" id="newChatBtn" title="清空当前会话与统计">新会话</button>
+    </div>
+  </header>
+
+  <main class="chat" id="chatScroll">
+    <div class="chat-inner" id="chatInner">
+      <div class="empty" id="emptyState">
+        <h1>FInfer Harness Chat</h1>
+        <p>OpenAI 兼容的本地推理界面 · Thinking / Tool call 可切换</p>
+        <div class="empty-hints">
+          <div class="hint"><b>Thinking</b>开启后模型先输出思考过程，可折叠查看 reasoning。</div>
+          <div class="hint"><b>Tool call</b>自动执行工具（时间、四则运算、web_search、arxiv_search、fetch_url），可查网页/论文/文档。</div>
+          <div class="hint"><b>底部统计</b>点击查看 token 用量、prefix cache 命中率、上下文占用与会话统计。</div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <div class="composer-inner" id="composerInner">
+    <div class="stats-popover" id="statsPopover">
+      <div class="pop-head">
+        <div class="pop-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8v4l3 2"/><circle cx="12" cy="12" r="9"/></svg>
+          <span id="popTitle">会话统计</span>
+        </div>
+        <div class="pop-right" id="popRight">0 轮 0 步</div>
+      </div>
+      <div class="pop-tabs">
+        <button class="pop-tab active" data-tab="session">会话统计</button>
+        <button class="pop-tab" data-tab="tokens">Token 用量</button>
+        <button class="pop-tab" data-tab="cache">Prefix 缓存</button>
+        <button class="pop-tab" data-tab="context">上下文</button>
+      </div>
+      <div class="pop-section active" id="sec-session">
+        <div class="stat-row"><span class="label">模型用时</span><span class="value" id="vModelTime">0.0秒</span></div>
+        <div class="stat-row"><span class="label">工具调用用时</span><span class="value" id="vToolTime">0.0秒</span></div>
+        <div class="stat-row"><span class="label">首 token 平均 (TTFT)</span><span class="value" id="vTTFT">—</span></div>
+        <div class="stat-row"><span class="label">输出速度 (TPS)</span><span class="value" id="vTPS">0 tok/s</span></div>
+        <div class="stat-row"><span class="label">Wall time</span><span class="value" id="vWallTime">0.0秒</span></div>
+        <div class="stat-row"><span class="label">轮次 / 步数</span><span class="value" id="vTurnsSteps">0 轮 0 步</span></div>
+        <div class="stat-row"><span class="label">请求数</span><span class="value" id="vRequests">0</span></div>
+      </div>
+      <div class="pop-section" id="sec-tokens">
+        <div class="stat-row"><span class="label">Prompt tokens</span><span class="value" id="vPromptTokens">0</span></div>
+        <div class="stat-row"><span class="label">Completion tokens</span><span class="value" id="vCompletionTokens">0</span></div>
+        <div class="stat-row"><span class="label">Total tokens</span><span class="value" id="vTotalTokens">0</span></div>
+        <div class="stat-row"><span class="label">最近一次（P / C）</span><span class="value" id="vLastTokens">0 / 0</span></div>
+        <div class="stat-note">Prompt tokens 包含命中的 prefix cache 部分；统计累加所有模型步骤（含工具调用轮）。</div>
+      </div>
+      <div class="pop-section" id="sec-cache">
+        <div class="stat-row"><span class="label">Prefix cache 命中 tokens</span><span class="value" id="vCachedTokens">0</span></div>
+        <div class="stat-row"><span class="label">Prompt tokens 合计</span><span class="value" id="vCachePromptTotal">0</span></div>
+        <div class="stat-row"><span class="label">缓存命中率</span><span class="value" id="vCacheRate">0.0%</span></div>
+        <div class="stat-row"><span class="label">最近一次缓存命中</span><span class="value" id="vLastCache">—</span></div>
+        <div class="stat-note">命中率 = 引擎调度复用的 cached prompt tokens / prompt tokens（usage.prompt_tokens_details.cached_tokens）。</div>
+      </div>
+      <div class="pop-section" id="sec-context">
+        <div class="stat-row"><span class="label">上下文使用</span><span class="value" id="vContext">0 / 8192 (0.0%)</span></div>
+        <div class="ctxbar"><div id="vContextBar" style="width:0%"></div></div>
+        <div class="stat-row"><span class="label">上下文上限</span><span class="value" id="vContextLimit">8192</span></div>
+        <div class="stat-row"><span class="label">最近一次 prompt + completion</span><span class="value" id="vContextLast">0</span></div>
+        <div class="stat-note">上下文占用取最近一次请求的 prompt_tokens + completion_tokens，与服务端 --context-length 比较。</div>
+      </div>
+    </div>
+
+    <div class="input-row">
+      <textarea id="input" rows="1" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"></textarea>
+      <button class="send-btn" id="sendBtn">发送</button>
+    </div>
+    <div class="statusbar" id="statusbar">
+      <button class="stat-item" data-panel="session" title="点击查看会话统计">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-9-9"/><path d="M12 7v5l3 2"/></svg>
+        <span id="barSession">0 轮 0 步 · 0 tok/s</span>
+      </button>
+      <span class="stat-sep"></span>
+      <button class="stat-item" data-panel="tokens" title="点击查看 token 用量 / prefix cache">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>
+        <span id="barTokens">0 tok · 缓存命中 0.0%</span>
+      </button>
+      <span class="stat-sep"></span>
+      <button class="stat-item" data-panel="context" title="点击查看上下文使用比例">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9" stroke-opacity=".25"/><circle id="barRing" cx="12" cy="12" r="9" stroke-dasharray="56.55" stroke-dashoffset="56.55" transform="rotate(-90 12 12)"/></svg>
+        <span id="barContext">0%</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const CHAT_INNER = $('chatInner');
+  const INPUT = $('input');
+  const SEND_BTN = $('sendBtn');
+  const THINKING_TOGGLE = $('thinkingToggle');
+  const TOOLS_TOGGLE = $('toolsToggle');
+  const THINKING_LABEL = $('thinkingToggleLabel');
+  const TOOLS_LABEL = $('toolsToggleLabel');
+  const POPOVER = $('statsPopover');
+
+  const DEFAULT_SYSTEM_PROMPT = 'You are a helpful AI assistant. You have free online tools available: web_search (general web search), arxiv_search (search arXiv papers), and fetch_url (read web pages, arXiv PDFs, and documents). For questions about papers, recent events, or external facts, call the appropriate tool, answer strictly from the retrieved content with source URLs, and do not claim you cannot access the internet or invent details not supported by the tool results. Answer ordinary questions directly in your own words. Tools are optional and should be used when they help.';
+  const TOOL_ENDPOINTS = { web_search: '/v1/tools/web_search', arxiv_search: '/v1/tools/arxiv_search', fetch_url: '/v1/tools/fetch_url' };
+
+  const TOOLS = [
+    {
+      type: 'function',
+      function: {
+        name: 'get_current_time',
+        description: 'Get the current local date and time.',
+        parameters: { type: 'object', properties: {}, required: [] }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'calculate',
+        description: 'Evaluate a basic arithmetic expression (supports + - * / % ^ and parentheses).',
+        parameters: {
+          type: 'object',
+          properties: {
+            expression: { type: 'string', description: 'Arithmetic expression, e.g. (12 + 8) * 3' }
+          },
+          required: ['expression']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'web_search',
+        description: 'Search the public web (free, no API key) for current information, news, web pages, and facts. Use this before answering questions about recent or external information.',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'Search query' },
+            max_results: { type: 'integer', description: '1-8 results, default 5' }
+          },
+          required: ['query']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'arxiv_search',
+        description: 'Search arXiv papers by title, topic, author, or arXiv ID. Returns paper title, authors, date, abstract, and abs/pdf URLs.',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'Title, topic, author, or arXiv ID (e.g. 2604.01621)' },
+            max_results: { type: 'integer', description: '1-5 results, default 3' }
+          },
+          required: ['query']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'fetch_url',
+        description: 'Download and read a public URL or document: HTML web pages, arXiv PDFs, PDF, DOCX, PPTX, TXT/Markdown/JSON. Returns title and extracted text.',
+        parameters: {
+          type: 'object',
+          properties: {
+            url: { type: 'string', description: 'http(s) URL to read' },
+            max_chars: { type: 'integer', description: 'Max characters to return, default 4000 (500-12000)' }
+          },
+          required: ['url']
+        }
+      }
+    }
+  ];
+
+  const state = {
+    model: 'qwen3-4b-nvfp4',
+    contextLength: 8192,
+    thinkingTemplate: false,
+    apiMessages: [{ role: 'system', content: DEFAULT_SYSTEM_PROMPT }],
+    turns: 0,
+    steps: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    cachedTokens: 0,
+    lastCachedTokens: 0,
+    modelTimeMs: 0,
+    toolTimeMs: 0,
+    ttftSumMs: 0,
+    ttftCount: 0,
+    sessionStartMs: null,
+    lastPromptTokens: 0,
+    lastCompletionTokens: 0,
+    lastContextTokens: 0,
+    busy: false,
+    abortController: null,
+    popoverOpen: false,
+    activePanel: 'session',
+    apiKey: ''
+  };
+
+  function loadApiKey() {
+    try {
+      const url = new URL(location.href);
+      const fromUrl = url.searchParams.get('key');
+      if (fromUrl) {
+        state.apiKey = fromUrl.trim();
+        localStorage.setItem('finfer_api_key', state.apiKey);
+        url.searchParams.delete('key');
+        history.replaceState(null, '', url.pathname + url.search + url.hash);
+      }
+    } catch (_) {}
+    if (!state.apiKey) state.apiKey = localStorage.getItem('finfer_api_key') || '';
+  }
+  function authHeaders(extra) {
+    const headers = Object.assign({}, extra || {});
+    if (state.apiKey) headers.Authorization = 'Bearer ' + state.apiKey;
+    return headers;
+  }
+  function promptApiKey(message) {
+    const key = (window.prompt(message || '此服务需要 API Key，请输入：', state.apiKey || '') || '').trim();
+    if (key) {
+      state.apiKey = key;
+      localStorage.setItem('finfer_api_key', key);
+    }
+    return key;
+  }
+  async function fetchWithAuthRetry(url, options) {
+    let response = await fetch(url, options);
+    if (response.status === 401) {
+      let msg = '此服务需要 API Key，请输入：';
+      try { const j = await response.json(); if (j && j.error && j.error.message) msg += '\n' + j.error.message; } catch (_) {}
+      const key = promptApiKey(msg);
+      if (!key) return response;
+      const opts = Object.assign({}, options);
+      opts.headers = authHeaders((options && options.headers) || {});
+      response = await fetch(url, opts);
+    }
+    return response;
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function renderInline(s) {
+    let e = escapeHtml(s);
+    e = e.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    e = e.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    e = e.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noreferrer">$1</a>');
+    e = e.replace(/\n/g, '<br>');
+    return e;
+  }
+  function renderMarkdown(src) {
+    const text = String(src || '');
+    const re = /```([\w+-]*)\n([\s\S]*?)```/g;
+    let html = '';
+    let last = 0;
+    let m;
+    while ((m = re.exec(text))) {
+      html += renderInline(text.slice(last, m.index));
+      html += `<pre><code>${escapeHtml(m[2].replace(/\n$/, ''))}</code></pre>`;
+      last = re.lastIndex;
+    }
+    html += renderInline(text.slice(last));
+    return html;
+  }
+  function formatDuration(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return '0.0秒';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    const s = ms / 1000;
+    if (s < 60) return `${s.toFixed(1)}秒`;
+    const m = Math.floor(s / 60);
+    const rem = Math.floor(s - m * 60);
+    if (m < 60) return `${m}分${String(rem).padStart(2, '0')}秒`;
+    const h = Math.floor(m / 60);
+    return `${h}时${String(m % 60).padStart(2, '0')}分`;
+  }
+  function formatTokens(n) {
+    n = Number(n) || 0;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+    if (n >= 1e4) return `${(n / 1000).toFixed(1)}k`;
+    if (n >= 1000) return `${(n / 1000).toFixed(2)}k`;
+    return String(Math.round(n));
+  }
+  function cacheRate() {
+    return state.promptTokens > 0 ? (state.cachedTokens / state.promptTokens) * 100 : 0;
+  }
+  function tps() {
+    return state.modelTimeMs > 0 ? state.completionTokens / (state.modelTimeMs / 1000) : 0;
+  }
+  function currentWallMs() {
+    return state.sessionStartMs === null ? 0 : (Date.now() - state.sessionStartMs);
+  }
+  function contextPct() {
+    return state.contextLength > 0 ? Math.min(100, (state.lastContextTokens / state.contextLength) * 100) : 0;
+  }
+
+  function updateStats() {
+    const tpsVal = tps();
+    const rate = cacheRate();
+    const ctxPct = contextPct();
+    $('barSession').textContent = `${state.turns} 轮 ${state.steps} 步 · ${Math.round(tpsVal)} tok/s`;
+    $('barTokens').textContent = `${formatTokens(state.promptTokens + state.completionTokens)} tok · 缓存命中 ${rate.toFixed(1)}%`;
+    $('barContext').textContent = `${ctxPct.toFixed(0)}%`;
+    const ring = $('barRing');
+    if (ring) {
+      const circ = 2 * Math.PI * 9;
+      ring.setAttribute('stroke-dasharray', String(circ));
+      ring.setAttribute('stroke-dashoffset', String(circ * (1 - ctxPct / 100)));
+    }
+    $('popRight').textContent = `${state.turns} 轮 ${state.steps} 步`;
+    $('vModelTime').textContent = formatDuration(state.modelTimeMs);
+    $('vToolTime').textContent = formatDuration(state.toolTimeMs);
+    $('vTTFT').textContent = state.ttftCount > 0 ? `${(state.ttftSumMs / state.ttftCount / 1000).toFixed(1)}秒` : '—';
+    $('vTPS').textContent = `${Math.round(tpsVal)} tok/s`;
+    $('vWallTime').textContent = formatDuration(currentWallMs());
+    $('vTurnsSteps').textContent = `${state.turns} 轮 ${state.steps} 步`;
+    $('vRequests').textContent = String(state.steps);
+    $('vPromptTokens').textContent = String(state.promptTokens);
+    $('vCompletionTokens').textContent = String(state.completionTokens);
+    $('vTotalTokens').textContent = String(state.promptTokens + state.completionTokens);
+    $('vLastTokens').textContent = `${state.lastPromptTokens} / ${state.lastCompletionTokens}`;
+    $('vCachedTokens').textContent = String(state.cachedTokens);
+    $('vCachePromptTotal').textContent = String(state.promptTokens);
+    $('vCacheRate').textContent = `${rate.toFixed(1)}%`;
+    $('vLastCache').textContent = state.lastPromptTokens > 0
+      ? `${state.lastCachedTokens} / ${state.lastPromptTokens} (${(state.lastCachedTokens / state.lastPromptTokens * 100).toFixed(1)}%)`
+      : '—';
+    $('vContext').textContent = `${state.lastContextTokens} / ${state.contextLength} (${ctxPct.toFixed(1)}%)`;
+    $('vContextBar').style.width = `${ctxPct}%`;
+    $('vContextLimit').textContent = String(state.contextLength);
+    $('vContextLast').textContent = String(state.lastContextTokens);
+    document.querySelectorAll('.stat-item').forEach((el) => {
+      el.classList.toggle('active', state.popoverOpen && el.dataset.panel === state.activePanel);
+    });
+  }
+
+  function setPopoverPanel(panel) {
+    state.activePanel = panel;
+    const titles = { session: '会话统计', tokens: 'Token 用量', cache: 'Prefix 缓存', context: '上下文使用' };
+    $('popTitle').textContent = titles[panel] || '会话统计';
+    document.querySelectorAll('.pop-tab').forEach((el) => el.classList.toggle('active', el.dataset.tab === panel));
+    document.querySelectorAll('.pop-section').forEach((el) => el.classList.toggle('active', el.id === `sec-${panel}`));
+    updateStats();
+  }
+  function togglePopover(panel) {
+    if (state.popoverOpen && state.activePanel === panel) {
+      state.popoverOpen = false;
+      POPOVER.classList.remove('open');
+    } else {
+      state.popoverOpen = true;
+      setPopoverPanel(panel);
+      POPOVER.classList.add('open');
+    }
+    updateStats();
+  }
+  POPOVER.querySelectorAll('.pop-tab').forEach((tab) => {
+    tab.addEventListener('click', () => setPopoverPanel(tab.dataset.tab));
+  });
+  document.querySelectorAll('.stat-item').forEach((item) => {
+    item.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      togglePopover(item.dataset.panel);
+    });
+  });
+  document.addEventListener('click', (ev) => {
+    if (state.popoverOpen && !POPOVER.contains(ev.target) && !ev.target.closest('.stat-item')) {
+      state.popoverOpen = false;
+      POPOVER.classList.remove('open');
+      updateStats();
+    }
+  });
+
+  function updateToggleClasses() {
+    THINKING_LABEL.classList.toggle('on', THINKING_TOGGLE.checked);
+    TOOLS_LABEL.classList.toggle('on', TOOLS_TOGGLE.checked);
+  }
+  THINKING_TOGGLE.addEventListener('change', () => {
+    updateToggleClasses();
+    localStorage.setItem('finfer_thinking', THINKING_TOGGLE.checked ? '1' : '0');
+  });
+  TOOLS_TOGGLE.addEventListener('change', () => {
+    updateToggleClasses();
+    localStorage.setItem('finfer_tools', TOOLS_TOGGLE.checked ? '1' : '0');
+  });
+
+  function scrollToBottom(force = false) {
+    const el = $('chatScroll');
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+    if (force || nearBottom) el.scrollTop = el.scrollHeight;
+  }
+  function removeEmptyState() {
+    const empty = $('emptyState');
+    if (empty) empty.remove();
+  }
+  function addUserMessage(text) {
+    removeEmptyState();
+    const el = document.createElement('div');
+    el.className = 'msg user';
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    bubble.textContent = text;
+    el.appendChild(bubble);
+    CHAT_INNER.appendChild(el);
+    scrollToBottom(true);
+  }
+  function addAssistantMessage() {
+    removeEmptyState();
+    const root = document.createElement('div');
+    root.className = 'msg assistant';
+    const head = document.createElement('div');
+    head.className = 'msg-head';
+    const role = document.createElement('span');
+    role.className = 'role';
+    role.textContent = 'assistant';
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    head.append(role, meta);
+    const body = document.createElement('div');
+    body.className = 'msg-body';
+    const reasoning = document.createElement('details');
+    reasoning.className = 'reasoning hidden';
+    const summary = document.createElement('summary');
+    summary.innerHTML = '思考过程 <span class="rlen"></span>';
+    const rbody = document.createElement('div');
+    rbody.className = 'reasoning-body';
+    reasoning.append(summary, rbody);
+    const content = document.createElement('div');
+    content.className = 'content';
+    const toolcalls = document.createElement('div');
+    toolcalls.className = 'toolcalls';
+    const error = document.createElement('div');
+    error.className = 'msg-error hidden';
+    body.append(reasoning, content, toolcalls, error);
+    root.append(head, body);
+    CHAT_INNER.appendChild(root);
+    scrollToBottom(true);
+    return { root, meta, body, reasoning, rbody, content, toolcalls, error };
+  }
+  function renderToolCard(container, call, result) {
+    const card = document.createElement('div');
+    card.className = 'toolcard';
+    const head = document.createElement('div');
+    head.className = 'toolcard-head';
+    const name = document.createElement('span');
+    name.className = 'tname';
+    name.textContent = call.name || 'tool';
+    const status = document.createElement('span');
+    status.className = 'tstatus running';
+    status.textContent = result ? 'done' : 'running';
+    if (result) status.classList.replace('running', result.startsWith('Error:') ? 'error' : 'done');
+    head.append(name, status);
+    const labelArgs = document.createElement('span');
+    labelArgs.className = 'tlabel';
+    labelArgs.textContent = 'arguments';
+    const argsPre = document.createElement('pre');
+    argsPre.textContent = call.arguments || '{}';
+    card.append(head, labelArgs, argsPre);
+    let resultPre = null;
+    if (result !== undefined) {
+      const labelRes = document.createElement('span');
+      labelRes.className = 'tlabel';
+      labelRes.textContent = 'result';
+      resultPre = document.createElement('pre');
+      resultPre.className = 'result';
+      resultPre.textContent = result;
+      card.append(labelRes, resultPre);
+    }
+    container.appendChild(card);
+    return { card, status, resultPre };
+  }
+
+  function evaluateExpression(expr) {
+    const raw = String(expr || '');
+    if (raw.replace(/[\s0-9.+\-*/%^()]/g, '') !== '') throw new Error('unsupported expression');
+    const tokens = raw.match(/\d+(?:\.\d+)?|[()+\-*/%^]/g) || [];
+    let i = 0;
+    const peek = () => tokens[i];
+    function parseExpr() {
+      let v = parseTerm();
+      while (peek() === '+' || peek() === '-') {
+        const op = tokens[i++];
+        const r = parseTerm();
+        v = op === '+' ? v + r : v - r;
+      }
+      return v;
+    }
+    function parseTerm() {
+      let v = parsePower();
+      while (peek() === '*' || peek() === '/' || peek() === '%') {
+        const op = tokens[i++];
+        const r = parsePower();
+        if ((op === '/' || op === '%') && r === 0) throw new Error('division by zero');
+        v = op === '*' ? v * r : op === '/' ? v / r : v % r;
+      }
+      return v;
+    }
+    function parsePower() {
+      const base = parseFactor();
+      if (peek() === '^') {
+        i++;
+        return Math.pow(base, parsePower());
+      }
+      return base;
+    }
+    function parseFactor() {
+      const t = peek();
+      if (t === '+') { i++; return parseFactor(); }
+      if (t === '-') { i++; return -parseFactor(); }
+      if (t === '(') {
+        i++;
+        const v = parseExpr();
+        if (tokens[i++] !== ')') throw new Error('missing )');
+        return v;
+      }
+      if (t === undefined || Number.isNaN(Number(t))) throw new Error('invalid expression');
+      i++;
+      return Number(t);
+    }
+    const value = parseExpr();
+    if (i !== tokens.length) throw new Error('unexpected token');
+    if (!Number.isFinite(value)) throw new Error('non-finite result');
+    return value;
+  }
+
+  async function executeTool(name, argsText) {
+    const started = performance.now();
+    let result;
+    try {
+      const args = argsText ? JSON.parse(argsText) : {};
+      if (name === 'get_current_time') {
+        result = new Date().toLocaleString();
+      } else if (name === 'calculate') {
+        result = String(evaluateExpression(args.expression));
+      } else if (TOOL_ENDPOINTS[name]) {
+        const res = await fetchWithAuthRetry(TOOL_ENDPOINTS[name], {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify(args)
+        });
+        let data;
+        try {
+          data = await res.json();
+        } catch (_) {
+          data = { error: `HTTP ${res.status}` };
+        }
+        if (!res.ok || data.error) {
+          result = `Error: ${data.error || ('HTTP ' + res.status)}`;
+        } else if (name === 'fetch_url') {
+          result = `URL: ${data.final_url || data.url || args.url}\nTitle: ${data.title || ''}\nFormat: ${data.format || ''}\n${data.truncated ? '[Content truncated]\n' : ''}Content:\n${data.text || ''}`;
+        } else if (name === 'web_search') {
+          const items = data.results || [];
+          const body = items.length
+            ? items.map((r, i) => `${i + 1}. ${r.title}\n${r.url}\n${r.snippet || ''}`).join('\n\n')
+            : 'No search results found.';
+          result = `Search results for "${data.query || args.query}":\n${body}`;
+        } else if (name === 'arxiv_search') {
+          const items = data.results || [];
+          const body = items.length
+            ? items.map((r, i) => `${i + 1}. ${r.title}\narXiv: ${r.id}\nAuthors: ${(r.authors || []).join(', ')}\nPublished: ${r.published}\nLinks: ${r.abs_url} | ${r.pdf_url}\nAbstract: ${r.summary}`).join('\n\n')
+            : 'No arXiv results found.';
+          result = `arXiv results for "${data.query || args.query}":\n${body}`;
+        } else {
+          result = JSON.stringify(data);
+        }
+        result = String(result || '').slice(0, 7000);
+      } else {
+        result = `Error: unknown tool ${name}`;
+      }
+    } catch (err) {
+      result = `Error: ${err && err.message ? err.message : String(err)}`;
+    }
+    state.toolTimeMs += performance.now() - started;
+    return result;
+  }
+
+  async function streamChat(messages, callbacks) {
+    const body = {
+      model: state.model,
+      messages,
+      stream: true,
+      stream_options: { include_usage: true },
+      max_tokens: 2048,
+      temperature: 0,
+      chat_template_kwargs: { enable_thinking: THINKING_TOGGLE.checked }
+    };
+    if (TOOLS_TOGGLE.checked) body.tools = TOOLS;
+    const controller = new AbortController();
+    state.abortController = controller;
+    const started = performance.now();
+    let firstTokenAt = null;
+    let reasoning = '';
+    let content = '';
+    let usage = null;
+    let finishReason = null;
+    const toolMap = new Map();
+    const response = await fetchWithAuthRetry('/v1/chat/completions', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      let msg = `HTTP ${response.status}`;
+      try {
+        const j = await response.json();
+        if (j && j.error && j.error.message) msg = j.error.message;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finished = false;
+    while (!finished) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line.startsWith('data:')) continue;
+        const dataStr = line.slice(5).trim();
+        if (dataStr === '[DONE]') { finished = true; break; }
+        let payload;
+        try { payload = JSON.parse(dataStr); } catch (_) { continue; }
+        if (payload.usage) usage = payload.usage;
+        const choice = payload.choices && payload.choices[0];
+        if (!choice) continue;
+        if (choice.finish_reason) finishReason = choice.finish_reason;
+        const delta = choice.delta || {};
+        if (delta.reasoning_content) {
+          if (firstTokenAt === null) firstTokenAt = performance.now();
+          reasoning += delta.reasoning_content;
+          callbacks.onReasoning && callbacks.onReasoning(reasoning);
+        }
+        if (typeof delta.content === 'string' && delta.content.length > 0) {
+          if (firstTokenAt === null) firstTokenAt = performance.now();
+          content += delta.content;
+          callbacks.onContent && callbacks.onContent(content);
+        }
+        if (Array.isArray(delta.tool_calls)) {
+          if (firstTokenAt === null) firstTokenAt = performance.now();
+          for (const tc of delta.tool_calls) {
+            const idxKey = typeof tc.index === 'number' ? tc.index : 0;
+            if (!toolMap.has(idxKey)) toolMap.set(idxKey, { id: '', name: '', arguments: '' });
+            const item = toolMap.get(idxKey);
+            if (tc.id) item.id = tc.id;
+            if (tc.function) {
+              if (tc.function.name) item.name += tc.function.name;
+              if (tc.function.arguments) item.arguments += tc.function.arguments;
+            }
+          }
+          callbacks.onToolCalls && callbacks.onToolCalls(Array.from(toolMap.entries()).sort((a, b) => a[0] - b[0]).map((x) => x[1]));
+        }
+      }
+    }
+    const ended = performance.now();
+    state.modelTimeMs += ended - started;
+    const ttftMs = firstTokenAt !== null ? firstTokenAt - started : null;
+    if (ttftMs !== null) {
+      state.ttftSumMs += ttftMs;
+      state.ttftCount += 1;
+    }
+    const toolCalls = Array.from(toolMap.entries()).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+    return { reasoning, content, toolCalls, usage, finishReason, ttftMs, durationMs: ended - started };
+  }
+
+  function setBusyUI(busy) {
+    state.busy = busy;
+    SEND_BTN.textContent = busy ? '停止' : '发送';
+    SEND_BTN.classList.toggle('stop', busy);
+    SEND_BTN.disabled = false;
+  }
+
+  async function runTurn() {
+    state.busy = true;
+    setBusyUI(true);
+    try {
+      let toolRounds = 0;
+      while (true) {
+        state.steps += 1;
+        updateStats();
+        const ui = addAssistantMessage();
+        const callbacks = {
+          onReasoning(text) {
+            ui.reasoning.classList.remove('hidden');
+            ui.reasoning.open = true;
+            ui.rbody.textContent = text;
+            ui.reasoning.querySelector('.rlen').textContent = `· ${text.length} 字`;
+            scrollToBottom();
+          },
+          onContent(text) {
+            ui.content.innerHTML = renderMarkdown(text) + '<span class="cursor"></span>';
+            scrollToBottom();
+          },
+          onToolCalls(calls) {
+            ui.content.innerHTML = '';
+            ui.toolcalls.innerHTML = '';
+            for (const call of calls) renderToolCard(ui.toolcalls, call, undefined);
+            scrollToBottom();
+          }
+        };
+        let result;
+        try {
+          result = await streamChat(state.apiMessages.slice(), callbacks);
+        } catch (err) {
+          if (err && err.name === 'AbortError') {
+            ui.content.innerHTML += '<div class="msg-error">已停止生成</div>';
+          } else {
+            ui.error.classList.remove('hidden');
+            ui.error.textContent = err && err.message ? err.message : String(err);
+          }
+          ui.meta.textContent = '';
+          break;
+        }
+        // Finalize reasoning/content UI
+        if (result.reasoning) {
+          ui.reasoning.classList.remove('hidden');
+          ui.rbody.textContent = result.reasoning;
+          ui.reasoning.querySelector('.rlen').textContent = `· ${result.reasoning.length} 字`;
+        }
+        if (result.content) {
+          ui.content.innerHTML = renderMarkdown(result.content);
+        } else if (!result.toolCalls.length) {
+          ui.content.innerHTML = '';
+        } else {
+          ui.content.innerHTML = '';
+        }
+        ui.toolcalls.innerHTML = '';
+        for (const call of result.toolCalls) renderToolCard(ui.toolcalls, call, undefined);
+
+        // Usage stats
+        if (result.usage) {
+          const pt = Number(result.usage.prompt_tokens) || 0;
+          const ct = Number(result.usage.completion_tokens) || 0;
+          const cached = result.usage.prompt_tokens_details && Number(result.usage.prompt_tokens_details.cached_tokens) || 0;
+          state.promptTokens += pt;
+          state.completionTokens += ct;
+          state.cachedTokens += cached;
+          state.lastPromptTokens = pt;
+          state.lastCompletionTokens = ct;
+          state.lastCachedTokens = cached;
+          state.lastContextTokens = pt + ct;
+        }
+        const durMs = result.durationMs;
+        const tpsMsg = durMs > 0 && result.usage && result.usage.completion_tokens
+          ? (result.usage.completion_tokens / (durMs / 1000)) : null;
+        const metaParts = [];
+        if (result.ttftMs !== null) metaParts.push(`TTFT ${result.ttftMs < 1000 ? Math.round(result.ttftMs) + 'ms' : (result.ttftMs / 1000).toFixed(2) + 's'}`);
+        if (tpsMsg !== null) metaParts.push(`${tpsMsg.toFixed(1)} tok/s`);
+        if (result.usage && result.usage.completion_tokens != null) metaParts.push(`${result.usage.completion_tokens} tok`);
+        if (result.finishReason) metaParts.push(result.finishReason);
+        ui.meta.textContent = metaParts.join(' · ');
+
+        // Build assistant history entry
+        const assistantEntry = { role: 'assistant', content: result.content || null };
+        if (result.reasoning) assistantEntry.reasoning_content = result.reasoning;
+        if (result.toolCalls.length) {
+          assistantEntry.tool_calls = result.toolCalls.map((tc) => ({
+            id: tc.id || `call_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            type: 'function',
+            function: { name: tc.name, arguments: tc.arguments }
+          }));
+        }
+        state.apiMessages.push(assistantEntry);
+        updateStats();
+        scrollToBottom();
+
+        if (result.toolCalls.length && TOOLS_TOGGLE.checked) {
+          toolRounds += 1;
+          if (toolRounds > 5) {
+            const note = document.createElement('div');
+            note.className = 'msg-error';
+            note.textContent = '工具调用轮数超过上限（5），已停止。';
+            ui.body.appendChild(note);
+            break;
+          }
+          for (let i = 0; i < result.toolCalls.length; i++) {
+            const call = result.toolCalls[i];
+            const callId = assistantEntry.tool_calls[i].id;
+            const toolResult = await executeTool(call.name, call.arguments);
+            const cards = ui.toolcalls.querySelectorAll('.toolcard');
+            const card = cards[i];
+            if (card) {
+              const status = card.querySelector('.tstatus');
+              if (status) {
+                status.textContent = 'done';
+                status.className = 'tstatus ' + (toolResult.startsWith('Error:') ? 'error' : 'done');
+              }
+              const labelRes = document.createElement('span');
+              labelRes.className = 'tlabel';
+              labelRes.textContent = 'result';
+              const pre = document.createElement('pre');
+              pre.className = 'result';
+              pre.textContent = toolResult;
+              card.append(labelRes, pre);
+            }
+            state.apiMessages.push({ role: 'tool', tool_call_id: callId, content: toolResult });
+          }
+          updateStats();
+          scrollToBottom();
+          continue;
+        }
+        break;
+      }
+    } finally {
+      state.busy = false;
+      setBusyUI(false);
+      updateStats();
+    }
+  }
+
+  async function sendMessage() {
+    if (state.busy) return;
+    const text = INPUT.value.trim();
+    if (!text) return;
+    INPUT.value = '';
+    autoResize();
+    if (state.sessionStartMs === null) state.sessionStartMs = Date.now();
+    state.turns += 1;
+    addUserMessage(text);
+    state.apiMessages.push({ role: 'user', content: text });
+    updateStats();
+    await runTurn();
+  }
+
+  SEND_BTN.addEventListener('click', () => {
+    if (state.busy) {
+      if (state.abortController) state.abortController.abort();
+      return;
+    }
+    sendMessage();
+  });
+  INPUT.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      if (!state.busy) sendMessage();
+    }
+  });
+  function autoResize() {
+    INPUT.style.height = 'auto';
+    INPUT.style.height = `${Math.min(INPUT.scrollHeight, 160)}px`;
+  }
+  INPUT.addEventListener('input', autoResize);
+
+  function resetChat() {
+    if (state.abortController) state.abortController.abort();
+    state.apiMessages = [{ role: 'system', content: DEFAULT_SYSTEM_PROMPT }];
+    state.turns = 0;
+    state.steps = 0;
+    state.promptTokens = 0;
+    state.completionTokens = 0;
+    state.cachedTokens = 0;
+    state.lastCachedTokens = 0;
+    state.modelTimeMs = 0;
+    state.toolTimeMs = 0;
+    state.ttftSumMs = 0;
+    state.ttftCount = 0;
+    state.sessionStartMs = null;
+    state.lastPromptTokens = 0;
+    state.lastCompletionTokens = 0;
+    state.lastContextTokens = 0;
+    state.popoverOpen = false;
+    POPOVER.classList.remove('open');
+    CHAT_INNER.innerHTML = '';
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.id = 'emptyState';
+    empty.innerHTML = `<h1>FInfer Harness Chat</h1>
+      <p>OpenAI 兼容的本地推理界面 · Thinking / Tool call 可切换</p>
+      <div class="empty-hints">
+        <div class="hint"><b>Thinking</b>开启后模型先输出思考过程，可折叠查看 reasoning。</div>
+        <div class="hint"><b>Tool call</b>自动执行工具（时间、四则运算、web_search、arxiv_search、fetch_url），可查网页/论文/文档。</div>
+        <div class="hint"><b>底部统计</b>点击查看 token 用量、prefix cache 命中率、上下文占用与会话统计。</div>
+      </div>`;
+    CHAT_INNER.appendChild(empty);
+    updateStats();
+  }
+  $('newChatBtn').addEventListener('click', resetChat);
+  $('keyBtn').addEventListener('click', () => {
+    const key = promptApiKey('设置 API Key（保存在浏览器本地）：');
+    if (key) {
+      const pill = $('modelPill');
+      pill.title = 'API Key 已设置';
+    }
+  });
+
+  async function init() {
+    loadApiKey();
+    try {
+      let res = await fetchWithAuthRetry('/v1/models', { headers: authHeaders() });
+      if (!res.ok) throw new Error('models ' + res.status);
+      const data = await res.json();
+      const model = data.data && data.data[0];
+      if (model) {
+        state.model = model.id;
+        state.contextLength = Number(model.context_length || model.max_model_len || 8192);
+        state.thinkingTemplate = Boolean(model.thinking_template);
+      }
+    } catch (_) {}
+    $('modelPill').textContent = state.model;
+    const storedThinking = localStorage.getItem('finfer_thinking');
+    if (storedThinking !== null) {
+      THINKING_TOGGLE.checked = storedThinking === '1';
+    } else {
+      THINKING_TOGGLE.checked = state.thinkingTemplate;
+    }
+    const storedTools = localStorage.getItem('finfer_tools');
+    if (storedTools !== null) TOOLS_TOGGLE.checked = storedTools === '1';
+    updateToggleClasses();
+    updateStats();
+    setInterval(() => {
+      if (state.sessionStartMs !== null) {
+        $('vWallTime').textContent = formatDuration(currentWallMs());
+      }
+    }, 500);
+  }
+  init();
+})();
+</script>
+</body>
+</html>

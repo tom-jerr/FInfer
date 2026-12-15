@@ -15,16 +15,31 @@ import time
 
 import torch
 
-from finfer import EngineBuilder, FlashInferAttention, Qwen3, SingleGPU
+from finfer import EngineBuilder, Qwen3, SingleGPU
+from finfer.logging_utils import (
+    clear_activity,
+    cuda_memory,
+    format_bytes,
+    format_vram,
+    get_logger,
+    log_vram,
+    phase,
+    set_activity,
+    setup_logging,
+)
+
+log = get_logger(__name__)
 
 _MSG_GENERATE = 1
 _MSG_ABORT = 2
 _MSG_TOKEN_OUTPUT = 3
+_MSG_REQUEST_USAGE = 4
 
 _HDR_STRUCT = struct.Struct("<IB")
 _GEN_HEAD_STRUCT = struct.Struct("<QQifB")
 _U32_STRUCT = struct.Struct("<I")
 _OUT_HEAD_STRUCT = struct.Struct("<QiBI")
+_USAGE_STRUCT = struct.Struct("<QII")
 
 
 @dataclass
@@ -102,6 +117,14 @@ def _encode_token_output(req_id: int, token_id: int, finished: bool, reason: str
             int(req_id), int(token_id), 1 if finished else 0, len(reason_bytes)
         )
         + reason_bytes
+    )
+
+
+def _encode_request_usage(req_id: int, prompt_tokens: int, cached_tokens: int) -> bytes:
+    payload_len = 1 + _USAGE_STRUCT.size
+    return (
+        _HDR_STRUCT.pack(payload_len, _MSG_REQUEST_USAGE)
+        + _USAGE_STRUCT.pack(int(req_id), int(prompt_tokens), int(cached_tokens))
     )
 
 
@@ -196,6 +219,7 @@ class _UnixIpcServer:
                     pass
             with self._client_mu:
                 self._client_sock = cfd
+            log.info("ipc client connected")
             try:
                 while not self._stop:
                     frame = _recv_frame(cfd)
@@ -223,6 +247,7 @@ class _UnixIpcServer:
                         except OSError:
                             pass
                         self._client_sock = None
+                        log.info("ipc client disconnected")
 
     def drain_requests(self, wait_ms: int = 0) -> list[_IpcGenerateRequest]:
         with self._in_cv:
@@ -249,6 +274,17 @@ class _UnixIpcServer:
             except OSError:
                 pass
 
+    def push_usage(self, req_id: int, prompt_tokens: int, cached_tokens: int) -> None:
+        frame = _encode_request_usage(req_id, prompt_tokens, cached_tokens)
+        with self._client_mu:
+            cfd = self._client_sock
+            if cfd is None:
+                return
+            try:
+                cfd.sendall(frame)
+            except OSError:
+                pass
+
 
 def _warmup_engine(engine, max_prefill_tokens: int, max_context_len: int) -> None:
     # Brief decode + prefill warmup so FlashInfer JIT/cuBLAS paths are hot before serving.
@@ -263,6 +299,76 @@ def _warmup_engine(engine, max_prefill_tokens: int, max_context_len: int) -> Non
         if (s1, g1) in engine.executor._active_by_slot:
             engine.cancel(s1, g1)
     torch.cuda.synchronize()
+
+
+def _log_scheduler_state(
+    engine,
+    pending: deque,
+    fe_to_eng: dict,
+    eng_to_fe: dict,
+    *,
+    reason: str,
+    level: str = "info",
+) -> None:
+    """Prints a concise scheduler + engine snapshot for crash/post-mortem inference."""
+    try:
+        state = engine.debug_state()
+        kv = state.get("kv", {})
+        eng = state.get("engine", {})
+        reqs = state.get("requests", [])
+        req_txt = ",".join(
+            f"#{r['req_id']}:{r['generated_tokens']}/{r['max_new_tokens']}tok"
+            for r in reqs[:6]
+        ) or "-"
+        total_pages = max(1, int(kv.get("total_pages", 1)))
+        active_pages = int(kv.get("active_pages", 0))
+        log_fn = getattr(log, level, log.info)
+        log_fn(
+            "scheduler[%s]: live=%d active_slots=%d queued=%d map_fe=%d map_eng=%d "
+            "pending_decode=%s kv=%d/%d pages (%.1f%%) reqs=[%s] | engine: capacity=%d tokens %s/token | VRAM %s",
+            reason,
+            int(state.get("live_requests", 0)),
+            int(state.get("active_slots", 0)),
+            len(pending),
+            len(fe_to_eng),
+            len(eng_to_fe),
+            "yes" if state.get("pending_decode") is not None else "no",
+            active_pages,
+            total_pages,
+            100.0 * active_pages / total_pages,
+            req_txt,
+            int(eng.get("kv_capacity_tokens", 0)),
+            format_bytes(int(eng.get("kv_per_token_bytes", 0))),
+            format_vram(cuda_memory(engine.executor.kv_pool.device)),
+        )
+    except Exception as exc:
+        log.warning("scheduler debug snapshot failed: %s", exc)
+
+
+def _stats_loop(engine, stop_event: threading.Event, interval: float) -> None:
+    while not stop_event.wait(interval):
+        try:
+            kv_pool = engine.executor.kv_pool
+            active_pages = int(engine.active_pages())
+            free_pages = int(engine.free_pages())
+            evictable_pages = int(engine.evictable_pages())
+            total_pages = max(1, int(kv_pool.num_pages))
+            max_tokens = int(kv_pool.num_pages * kv_pool.page_size)
+            active_tokens = int(active_pages * kv_pool.page_size)
+            log.info(
+                "KV/VRAM: VRAM %s | KV %d/%d pages (%.1f%%), %d/%d tokens (%.1f%%), evictable=%d | live=%d",
+                format_vram(cuda_memory(kv_pool.device)),
+                active_pages,
+                total_pages,
+                100.0 * active_pages / total_pages,
+                active_tokens,
+                max_tokens,
+                100.0 * active_tokens / max(1, max_tokens),
+                evictable_pages,
+                int(engine.live_requests()),
+            )
+        except Exception as exc:
+            log.warning("runtime stats failed: %s", exc)
 
 
 def main() -> None:
@@ -280,18 +386,44 @@ def main() -> None:
     ap.add_argument("--prefill-graph-buckets", nargs="+", type=int, default=())
     ap.add_argument("--no-overlap", action="store_true")
     args = ap.parse_args()
+    setup_logging("finfer-worker")
+    log.debug(
+        "worker args: model=%s socket=%s gpu=%d max_num_seqs=%d max_context_len=%d "
+        "max_prefill_tokens=%d page_size=%d dtype=%s gpu_mem_util=%.2f cuda_graph=%s overlap=%s",
+        args.model,
+        args.socket,
+        args.gpu,
+        args.max_num_seqs,
+        args.max_context_len,
+        args.max_prefill_tokens,
+        args.page_size,
+        args.dtype,
+        args.gpu_memory_utilization,
+        not args.no_cuda_graph,
+        not args.no_overlap,
+    )
 
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", str(args.gpu))
     dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "auto": None}
 
-    total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    if not torch.cuda.is_available():
+        log.error("CUDA is not available; worker cannot start")
+        raise SystemExit(1)
+    props = torch.cuda.get_device_properties(0)
+    total_vram_gb = props.total_memory / (1024**3)
     vram_budget_gb = min(5.5, max(2.5, total_vram_gb * float(args.gpu_memory_utilization)))
+    log.info(
+        "CUDA context: %s (sm%d.%d) | VRAM %s",
+        props.name,
+        props.major,
+        props.minor,
+        format_vram(cuda_memory(0)),
+    )
 
     model = Qwen3(args.model, dtype=dtype_map[args.dtype], device="cuda")
     engine = EngineBuilder(
         model=model,
         parallel=SingleGPU(),
-        attention=FlashInferAttention(),
         max_batch=int(args.max_num_seqs),
         max_seq_len=int(args.max_context_len),
         max_prefill_tokens=int(args.max_prefill_tokens),
@@ -302,23 +434,65 @@ def main() -> None:
         enable_overlap=not args.no_overlap,
     ).build()
 
+    warmup_started = time.perf_counter()
     _warmup_engine(engine, int(args.max_prefill_tokens), int(args.max_context_len))
+    log.info(
+        "Warmup: %.2fs | VRAM %s",
+        time.perf_counter() - warmup_started,
+        format_vram(cuda_memory(0)),
+    )
 
     stop = False
+    debug_requested = False
 
     def _on_sig(_sig, _frame) -> None:
         nonlocal stop
         stop = True
 
+    def _on_sigusr1(_sig, _frame) -> None:
+        nonlocal debug_requested
+        debug_requested = True
+
     signal.signal(signal.SIGINT, _on_sig)
     signal.signal(signal.SIGTERM, _on_sig)
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _on_sigusr1)
 
     ipc = _UnixIpcServer(args.socket)
     ipc.start()
+    log.info("IPC ready: %s", args.socket)
+
+    stats_stop = threading.Event()
+    try:
+        stats_interval = float(os.environ.get("FINFER_LOG_STATS_INTERVAL", "30"))
+    except ValueError:
+        stats_interval = 30.0
+    if stats_interval > 0:
+        threading.Thread(
+            target=_stats_loop,
+            args=(engine, stats_stop, stats_interval),
+            name="finfer-stats",
+            daemon=True,
+        ).start()
+        log.debug("periodic runtime stats interval=%.1fs", stats_interval)
 
     pending: deque[_IpcGenerateRequest] = deque()
     fe_to_eng: dict[int, tuple[int, int, int]] = {}  # fe_req_id -> (eng_req_id, slot, gen)
     eng_to_fe: dict[int, tuple[int, int]] = {}  # eng_req_id -> (fe_req_id, max_tokens)
+    req_started: dict[int, float] = {}
+    req_first_token: dict[int, bool] = {}
+    was_idle_state = True
+    try:
+        scheduler_debug_interval = float(os.environ.get("FINFER_SCHEDULER_DEBUG_INTERVAL", "0"))
+    except ValueError:
+        scheduler_debug_interval = 0.0
+    scheduler_debug_steps = os.environ.get("FINFER_SCHEDULER_DEBUG", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    last_scheduler_debug = time.monotonic()
 
     try:
         while not stop:
@@ -334,6 +508,10 @@ def main() -> None:
                     reqs.extend(more)
             pending.extend(reqs)
 
+            if was_idle and not reqs and engine.live_requests() == 0 and was_idle_state:
+                set_activity("idle: waiting for requests", watch=False)
+            was_idle_state = not reqs and engine.live_requests() == 0
+
             for fe_rid in ipc.drain_aborts():
                 pending = deque(r for r in pending if r.req_id != fe_rid)
                 entry = fe_to_eng.pop(fe_rid, None)
@@ -344,10 +522,16 @@ def main() -> None:
                         engine.cancel(slot, gen)
                     except Exception:
                         pass
+                    log.debug("abort request: fe_req=%d eng_req=%d", fe_rid, eng_rid)
+                else:
+                    log.debug("abort request: fe_req=%d (dropped before submit)", fe_rid)
+                req_started.pop(fe_rid, None)
+                req_first_token.pop(fe_rid, None)
 
             while pending and engine.live_requests() < int(args.max_num_seqs):
                 r = pending.popleft()
                 if not r.prompt_token_ids:
+                    log.error("reject request %d: empty prompt_token_ids", r.req_id)
                     ipc.push_output(r.req_id, -1, True, "error: empty prompt_token_ids")
                     continue
                 try:
@@ -358,14 +542,57 @@ def main() -> None:
                         ignore_eos=bool(r.ignore_eos),
                     )
                 except Exception as exc:
+                    log.exception("engine.submit failed for request %d", r.req_id)
                     ipc.push_output(r.req_id, -1, True, f"error: {exc}")
                     continue
                 fe_to_eng[r.req_id] = (eng_rid, slot, gen)
                 eng_to_fe[eng_rid] = (r.req_id, r.max_tokens)
+                req_started[r.req_id] = time.perf_counter()
+                req_first_token[r.req_id] = False
+                log.debug(
+                    "generate request: fe_req=%d eng_req=%d slot=%d gen=%d prompt_tokens=%d "
+                    "max_new_tokens=%d temperature=%.2f ignore_eos=%s live_requests=%d "
+                    "KV active_pages=%d free_pages=%d",
+                    r.req_id,
+                    eng_rid,
+                    slot,
+                    gen,
+                    len(r.prompt_token_ids),
+                    r.max_tokens,
+                    r.temperature,
+                    r.ignore_eos,
+                    engine.live_requests(),
+                    engine.active_pages(),
+                    engine.free_pages(),
+                )
+
+            now = time.monotonic()
+            if scheduler_debug_steps and engine.live_requests() > 0:
+                _log_scheduler_state(
+                    engine, pending, fe_to_eng, eng_to_fe, reason="step", level="debug"
+                )
+            if debug_requested or (
+                scheduler_debug_interval > 0
+                and now - last_scheduler_debug >= scheduler_debug_interval
+            ):
+                _log_scheduler_state(
+                    engine,
+                    pending,
+                    fe_to_eng,
+                    eng_to_fe,
+                    reason="signal" if debug_requested else "periodic",
+                    level="info",
+                )
+                debug_requested = False
+                last_scheduler_debug = now
 
             if engine.live_requests() == 0:
                 continue
 
+            set_activity(
+                f"engine step (live_requests={engine.live_requests()}, pending={len(pending)})",
+                watch=True,
+            )
             if args.no_overlap:
                 emitted = engine.step_with_outputs()
             else:
@@ -377,13 +604,63 @@ def main() -> None:
                         continue
                     fe_rid, _max_toks = info
                     reason = "stop" if fin else ""
+                    if not req_first_token.get(fe_rid, False):
+                        req_first_token[fe_rid] = True
+                        started = req_started.get(fe_rid, time.perf_counter())
+                        log.debug(
+                            "first token: fe_req=%d eng_req=%d token=%d ttft=%.1fms",
+                            fe_rid,
+                            eng_rid,
+                            tok_id,
+                            (time.perf_counter() - started) * 1000.0,
+                        )
+                    if fin:
+                        prompt_tokens = 0
+                        cached_tokens = 0
+                        out_tokens = 0
+                        try:
+                            out_info = engine.outputs(eng_rid)
+                            prompt_tokens = int(out_info.prompt_tokens)
+                            cached_tokens = int(out_info.cached_tokens)
+                            out_tokens = len(out_info.token_ids)
+                        except Exception:
+                            pass
+                        elapsed_s = max(time.perf_counter() - req_started.get(fe_rid, time.perf_counter()), 1e-9)
+                        log.debug(
+                            "finish request: fe_req=%d eng_req=%d reason=%s generated_tokens=%d "
+                            "elapsed=%.2fs tps=%.1f prompt_tokens=%d cached_tokens=%d "
+                            "KV active_pages=%d free_pages=%d",
+                            fe_rid,
+                            eng_rid,
+                            reason or "stop",
+                            out_tokens,
+                            elapsed_s,
+                            out_tokens / elapsed_s,
+                            prompt_tokens,
+                            cached_tokens,
+                            engine.active_pages(),
+                            engine.free_pages(),
+                        )
+                        ipc.push_usage(fe_rid, prompt_tokens, cached_tokens)
+                        req_started.pop(fe_rid, None)
+                        req_first_token.pop(fe_rid, None)
                     ipc.push_output(fe_rid, tok_id, fin, reason)
                     if fin:
                         eng_to_fe.pop(eng_rid, None)
                         fe_to_eng.pop(fe_rid, None)
+    except Exception:
+        log.exception("worker main loop crashed")
+        _log_scheduler_state(
+            engine, pending, fe_to_eng, eng_to_fe, reason="crash", level="error"
+        )
+        raise
     finally:
+        _log_scheduler_state(engine, pending, fe_to_eng, eng_to_fe, reason="shutdown", level="debug")
+        stats_stop.set()
+        clear_activity()
         ipc.stop()
         engine.close()
+        log.debug("worker stopped")
 
 
 if __name__ == "__main__":

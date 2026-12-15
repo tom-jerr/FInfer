@@ -17,6 +17,7 @@ async fn spawn_mock_tokenizer_tcp() -> (String, tokio::task::JoinHandle<()>) {
 
     let zhong = "中".as_bytes().to_vec();
     // 0: "hi", 1: "!", 2: first 2 bytes of "中", 3: last 1 byte of "中", 4: "<|im_end|>" (EOS), 5: "END"
+    // 6: "<thi", 7: "nk>plan", 8: "</think>answer ", 9: tool_call block
     let vocab_payload = encode_vocab(
         &[
             b"hi".to_vec(),
@@ -25,6 +26,10 @@ async fn spawn_mock_tokenizer_tcp() -> (String, tokio::task::JoinHandle<()>) {
             zhong[2..].to_vec(),
             b"<|im_end|>".to_vec(),
             b"END".to_vec(),
+            b"<thi".to_vec(),
+            b"nk>plan".to_vec(),
+            b"</think>answer ".to_vec(),
+            b"<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>".to_vec(),
         ],
         &[4],
         4,
@@ -116,7 +121,10 @@ async fn spawn_mock_engine_unix(sock_path: &std::path::Path) -> mpsc::UnboundedR
                     let _ = w.flush().await;
                     continue;
                 }
-                let seq: Vec<i32> = if prompt_first == 777 {
+                let seq: Vec<i32> = if max_tokens == 55 {
+                    // Reasoning + content + tool call, with tags split across tokens.
+                    vec![6, 7, 8, 9, 4]
+                } else if prompt_first == 777 {
                     // Split UTF-8 "中" + "END" stop string
                     vec![0, 2, 3, 5]
                 } else {
@@ -192,6 +200,11 @@ async fn frontend_handles_tcp_tokenizer_and_uds_engine_e2e() {
         None,
         Arc::new(tok_client),
         Arc::new(eng_client),
+        8192,
+        false,
+        String::new(),
+        String::new(),
+        String::new(),
     );
     let app = build_router(state);
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -205,6 +218,11 @@ async fn frontend_handles_tcp_tokenizer_and_uds_engine_e2e() {
     assert!(h.contains("\"status\":\"ok\""), "bad health: {h}");
     let m = http_get(port, "/v1/models").await;
     assert!(m.contains("\"id\":\"test-qwen3\""), "bad models: {m}");
+    assert!(m.contains("\"context_length\":8192"), "bad models: {m}");
+    let ui = http_get(port, "/").await;
+    assert!(ui.contains("FInfer Chat"), "bad ui: {ui}");
+    let ui2 = http_get(port, "/chat").await;
+    assert!(ui2.contains("FInfer Chat"), "bad ui: {ui2}");
 
     // 2. Non-streaming chat completion with split UTF-8 Chinese token
     let chat_resp = http_post(
@@ -267,4 +285,81 @@ async fn frontend_handles_tcp_tokenizer_and_uds_engine_e2e() {
     assert!(aborted_id >= 3);
 
     let _ = std::fs::remove_file(&tmp_sock);
+}
+
+#[tokio::test]
+async fn frontend_streams_reasoning_and_tool_calls() {
+    let (tok_addr, _tok_task) = spawn_mock_tokenizer_tcp().await;
+    let tmp_sock = std::env::temp_dir().join(format!(
+        "finfer-fe-test-{}-{}.sock",
+        std::process::id(),
+        902
+    ));
+    let _abort_rx = spawn_mock_engine_unix(&tmp_sock).await;
+
+    let tok_client = TokenizerClient::connect(&Endpoint::parse(&tok_addr), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let eng_client =
+        EngineIpcClient::connect(&Endpoint::Unix(tmp_sock.clone()), Duration::from_secs(5))
+            .await
+            .unwrap();
+    let state = AppState::new(
+        "test-qwen3".to_string(),
+        None,
+        Arc::new(tok_client),
+        Arc::new(eng_client),
+        8192,
+        false,
+        String::new(),
+        String::new(),
+        String::new(),
+    );
+    let app = build_router(state);
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = http_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app).await;
+    });
+
+    let sse = http_post(
+        port,
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"weather?"}],"tools":[{"type":"function","function":{"name":"get_weather","description":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"max_tokens":55,"stream":true,"stream_options":{"include_usage":true}}"#,
+    )
+    .await;
+    assert!(
+        sse.contains(r#""reasoning_content":"plan""#),
+        "sse={sse}"
+    );
+    assert!(sse.contains(r#""content":"answer ""#), "sse={sse}");
+    assert!(sse.contains(r#""tool_calls""#), "sse={sse}");
+    assert!(sse.contains(r#""name":"get_weather""#), "sse={sse}");
+    assert!(sse.contains("Paris"), "sse={sse}");
+    assert!(
+        sse.contains(r#""finish_reason":"tool_calls""#),
+        "sse={sse}"
+    );
+    assert!(sse.contains(r#""completion_tokens":5"#), "sse={sse}");
+    assert!(sse.contains("data: [DONE]"), "sse={sse}");
+
+    let non_stream = http_post(
+        port,
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"weather?"}],"max_tokens":55,"stream":false}"#,
+    )
+    .await;
+    assert!(
+        non_stream.contains(r#""reasoning_content":"plan""#),
+        "resp={non_stream}"
+    );
+    assert!(
+        non_stream.contains(r#""content":"answer ""#),
+        "resp={non_stream}"
+    );
+    assert!(non_stream.contains(r#""tool_calls""#), "resp={non_stream}");
+    assert!(
+        non_stream.contains(r#""finish_reason":"tool_calls""#),
+        "resp={non_stream}"
+    );
 }

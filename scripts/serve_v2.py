@@ -10,14 +10,24 @@ All three run as isolated OS processes communicating over Unix Domain Sockets or
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "python"))
+
+from finfer.logging_utils import get_logger, phase, setup_logging  # noqa: E402
+
+log = get_logger(__name__)
 
 
 def _find_rust_bin(repo_root: Path, name: str) -> Path:
@@ -51,15 +61,58 @@ def _probe_endpoint(addr: str) -> bool:
 
 
 def _wait_ready(addrs: list[str], procs: list[subprocess.Popen], timeout_s: float = 300.0) -> None:
-    deadline = time.monotonic() + timeout_s
+    started = time.monotonic()
+    deadline = started + timeout_s
+    last_log = started
     while time.monotonic() < deadline:
-        if all(_probe_endpoint(a) for a in addrs):
+        ready = [_probe_endpoint(a) for a in addrs]
+        if all(ready):
+            log.info(
+                "IPC endpoints ready in %.1fs: %s",
+                time.monotonic() - started,
+                ", ".join(f"{a}={'OK' if r else 'WAIT'}" for a, r in zip(addrs, ready)),
+            )
             return
         for p in procs:
             if p.poll() is not None:
                 raise RuntimeError(f"process pid={p.pid} exited during startup (code {p.returncode})")
+        now = time.monotonic()
+        if now - last_log >= 5.0:
+            log.info(
+                "waiting for IPC endpoints (%.1fs/%.0fs): %s",
+                now - started,
+                timeout_s,
+                ", ".join(f"{a}={'OK' if r else 'WAIT'}" for a, r in zip(addrs, ready)),
+            )
+            last_log = now
         time.sleep(0.1)
     raise TimeoutError(f"IPC endpoints not ready after {timeout_s:.0f}s: {addrs}")
+
+
+def _detect_thinking_template(model_dir: Path) -> bool:
+    """True when the checkpoint's chat template prefills `<think>` (Qwen3 Thinking)."""
+    jinja = model_dir / "chat_template.jinja"
+    if jinja.is_file():
+        text = jinja.read_text(encoding="utf-8", errors="replace")
+        return "<|im_start|>assistant\\n<think>" in text or "assistant\\n<think>" in text
+    cfg_path = model_dir / "tokenizer_config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        text = cfg.get("chat_template") or ""
+        # Qwen3 Thinking templates prefilled the generation prompt with <think>\n
+        return "\\n<think>" in text and "reasoning_content" in text
+    return False
+
+def _fmt_bytes(n: float) -> str:
+    n = float(n)
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f} GiB"
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:.2f} MiB"
+    return f"{n / 1024:.1f} KiB"
 
 
 def main() -> None:
@@ -84,7 +137,30 @@ def main() -> None:
     ap.add_argument("--prefill-graph-buckets", nargs="+", type=int, default=(),
                     help="Capture breakable prefill graphs at the listed token counts")
     ap.add_argument("--no-overlap", action="store_true")
+    ap.add_argument("--api-key", default=os.environ.get("FINFER_API_KEY", ""),
+                    help="require this API key for /v1/* (or set FINFER_API_KEY)")
     args = ap.parse_args()
+    setup_logging("finfer-serve")
+    log.debug(
+        "serve config: model=%s name=%s host=%s port=%d transport=%s gpu=%d max_seqs=%d "
+        "context=%d prefill=%d page=%d dtype=%s mem_util=%.2f graph=%s buckets=%s overlap=%s api_key=%s",
+        args.model,
+        args.served_model_name,
+        args.host,
+        args.port,
+        args.transport,
+        args.gpu,
+        args.max_num_seqs,
+        args.max_context_len,
+        args.max_prefill_tokens,
+        args.page_size,
+        args.dtype,
+        args.gpu_memory_utilization,
+        not args.no_cuda_graph,
+        args.prefill_graph_buckets,
+        not args.no_overlap,
+        "enabled" if args.api_key else "disabled",
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     tok_bin = _find_rust_bin(repo_root, "finfer-tokenizer-server")
@@ -95,9 +171,30 @@ def main() -> None:
 
     model_dir = Path(args.model)
     model_name = args.served_model_name or model_dir.name
+    thinking_template = _detect_thinking_template(model_dir)
+    log.info(
+        "model=%s served_name=%s thinking_template=%s host=%s port=%d context=%d page_size=%d api_key=%s",
+        model_dir,
+        model_name,
+        thinking_template,
+        args.host,
+        args.port,
+        args.max_context_len,
+        args.page_size,
+        "enabled" if args.api_key else "disabled",
+    )
+    log.debug(
+        "binaries: tokenizer=%s frontend=%s worker_python=%s",
+        tok_bin,
+        fe_bin,
+        worker_python,
+    )
+    for sf in sorted(model_dir.glob("*.safetensors")):
+        log.debug("  safetensors: %s (%s)", sf.name, _fmt_bytes(sf.stat().st_size))
 
     env_worker = os.environ.copy()
     env_worker["PYTHONPATH"] = str(repo_root / "python")
+    env_worker.setdefault("PYTHONWARNINGS", "ignore")
 
     stop = False
 
@@ -132,6 +229,7 @@ def main() -> None:
                 str(model_dir),
             ]
         )
+        log.info("spawned tokenizer pid=%d (%s)", tok_proc.pid, tok_addr)
 
         worker_cmd = [
             str(worker_python),
@@ -163,42 +261,65 @@ def main() -> None:
         if args.no_overlap:
             worker_cmd.append("--no-overlap")
         eng_proc = subprocess.Popen(worker_cmd, env=env_worker)
+        log.info("spawned worker pid=%d (%s)", eng_proc.pid, eng_addr)
 
-        _wait_ready([tok_addr, eng_addr], [tok_proc, eng_proc])
+        with phase("load model + KV cache + graphs + warmup", logger=log):
+            _wait_ready([tok_addr, eng_addr], [tok_proc, eng_proc])
 
-        fe_proc = subprocess.Popen(
-            [
-                str(fe_bin),
-                "--host",
-                str(args.host),
-                "--port",
-                str(args.port),
-                "--served-model-name",
-                model_name,
-                "--tokenizer-addr",
-                tok_addr,
-                "--engine-addr",
-                eng_addr,
-            ]
+        fe_cmd = [
+            str(fe_bin),
+            "--host",
+            str(args.host),
+            "--port",
+            str(args.port),
+            "--served-model-name",
+            model_name,
+            "--tokenizer-addr",
+            tok_addr,
+            "--engine-addr",
+            eng_addr,
+            "--context-length",
+            str(args.max_context_len),
+            "--tools-python",
+            str(worker_python),
+            "--tools-script",
+            str(repo_root / "scripts" / "finfer_tools.py"),
+        ]
+        if args.api_key:
+            fe_cmd.extend(["--api-key", args.api_key])
+        if thinking_template:
+            fe_cmd.append("--thinking-template")
+        fe_proc = subprocess.Popen(fe_cmd)
+        log.info(
+            "server ready: http://%s:%d model=%s (frontend pid=%d, context=%d)",
+            args.host,
+            args.port,
+            model_name,
+            fe_proc.pid,
+            args.max_context_len,
         )
 
         while not stop:
             for name, p in (("tokenizer", tok_proc), ("engine", eng_proc), ("frontend", fe_proc)):
                 if p.poll() is not None:
+                    log.error("child %s pid=%d exited unexpectedly with code %d", name, p.pid, p.returncode)
                     raise RuntimeError(f"{name} exited unexpectedly with code {p.returncode}")
             time.sleep(0.2)
     finally:
-        for p in (fe_proc, eng_proc, tok_proc):
-            if p is not None and p.poll() is None:
-                p.terminate()
-        for p in (fe_proc, eng_proc, tok_proc):
-            if p is not None:
-                try:
-                    p.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait()
+        with phase("shutdown child processes", logger=log):
+            for p in (fe_proc, eng_proc, tok_proc):
+                if p is not None and p.poll() is None:
+                    p.terminate()
+            for p in (fe_proc, eng_proc, tok_proc):
+                if p is not None:
+                    try:
+                        p.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        log.warning("child pid=%d did not exit in 15s, killing", p.pid)
+                        p.kill()
+                        p.wait()
         shutil.rmtree(tmpdir, ignore_errors=True)
+        log.info("serve supervisor stopped")
 
 
 if __name__ == "__main__":
