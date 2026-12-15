@@ -7,6 +7,7 @@ members = [
     "crates/finfer-py",
     "crates/finfer-tokenizer",
     "crates/finfer-frontend",
+    "crates/finfer-log",
 ]
 
 [workspace.dependencies]
@@ -20,3 +21,4 @@ axum = "0.8"
 futures = "0.3"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"

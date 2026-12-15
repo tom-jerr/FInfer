@@ -438,12 +438,20 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "finfer-log",
  "finfer-tokenizer",
  "futures",
  "serde",
  "serde_json",
  "tokio",
  "tokio-stream",
+]
+
+[[package]]
+name = "finfer-log"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -472,6 +480,7 @@ name = "finfer-tokenizer"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "finfer-log",
  "serde",
  "serde_json",
  "tokenizers",

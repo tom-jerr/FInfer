@@ -17,3 +17,7 @@ docs
 .hmz
 *pytest*
 .superpowers
+reports
+.finfer_api_key
+.public_url
+.tunnel.log
