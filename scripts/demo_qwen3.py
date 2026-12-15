@@ -44,8 +44,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--attention",
-        choices=("flashinfer", "torchref"),
-        default="flashinfer",
+        choices=("auto", "flashinfer", "torchref"),
+        default="auto",
         help="Attention backend implementation.",
     )
     return parser.parse_args(argv)
@@ -68,9 +68,11 @@ def main(argv: list[str] | None = None) -> int:
         rendered = args.prompt
     prompt_ids = [int(t) for t in tokenizer.encode(rendered, add_special_tokens=False)]
 
-    attention = (
-        FlashInferAttention() if args.attention == "flashinfer" else TorchRefAttention()
-    )
+    attention = None
+    if args.attention == "flashinfer":
+        attention = FlashInferAttention()
+    elif args.attention == "torchref":
+        attention = TorchRefAttention()
     max_seq_len = max(512, len(prompt_ids) + args.max_new_tokens + 16)
     engine = EngineBuilder(
         model=Qwen3(args.model, device="cuda"),
@@ -103,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
         tok_per_s = generated_tokens / elapsed_s if elapsed_s > 0 else 0.0
         step_per_s = steps / elapsed_s if elapsed_s > 0 else 0.0
 
-        print(f"Model: {args.model} | Attention: {args.attention}")
+        print(f"Model: {args.model} | Attention: {type(engine.executor.attention).__name__}")
         print(f"Prompt ({len(prompt_ids)} tokens): {args.prompt}")
         print("--- Output ---")
         print(text)

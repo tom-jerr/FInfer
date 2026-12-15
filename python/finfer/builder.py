@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections import deque
+import time
 from typing import Any
 
 import torch
 
+from finfer.adapters.attention_adallm import AdaLLMFP8AttentionAdapter
 from finfer.adapters.attention_flashinfer import FlashInferAttentionAdapter
 from finfer.adapters.base import AttentionAdapter
 from finfer.adapters.kv_store import KVStoreAdapter
@@ -20,7 +22,17 @@ from finfer.parallel.single_gpu import SingleGPU
 from finfer.runtime.executor import Executor, GenerateOutput
 from finfer.runtime.kv_pool import KVPool
 from finfer.runtime.plan_ring import PlanRing
+from finfer.logging_utils import (
+    clear_activity,
+    cuda_memory,
+    format_bytes,
+    format_vram,
+    get_logger,
+    set_activity,
+)
 from finfer.specs import PlanLayoutSpec, RuntimeConfigSpec
+
+log = get_logger(__name__)
 
 _GIB: int = 1024 ** 3
 _SAFE_4060_TOTAL_BUDGET_GB: float = 5.5
@@ -100,6 +112,22 @@ class Engine:
 
     def total_pages(self, state_id: int = 0) -> int:
         return self.executor.total_pages(state_id)
+
+    def debug_state(self) -> dict:
+        """Returns scheduler/KV state plus engine geometry for debug logging."""
+        state = self.executor.debug_state()
+        kv_pool = self.executor.kv_pool
+        kv_dtype_bytes = torch.empty((), dtype=kv_pool.dtype).element_size()
+        per_token = (
+            kv_pool.num_layers * 2 * kv_pool.num_kv_heads * kv_pool.head_dim * kv_dtype_bytes
+        )
+        state["engine"] = {
+            "kv_per_token_bytes": int(per_token),
+            "kv_capacity_tokens": int(kv_pool.num_pages * kv_pool.page_size),
+            "kv_page_size": int(kv_pool.page_size),
+            "kv_pool_bytes": int(kv_pool.vram_bytes),
+        }
+        return state
 
     def live_requests(self) -> int:
         return self.executor.live_requests()
@@ -204,9 +232,12 @@ class EngineBuilder:
     ) -> None:
         self.model = model
         self.parallel: ParallelStrategy = parallel if parallel is not None else SingleGPU()
-        self.attention: AttentionAdapter = (
-            attention if attention is not None else FlashInferAttentionAdapter()
-        )
+        if attention is None:
+            attention = (
+                AdaLLMFP8AttentionAdapter() if getattr(model, "is_nvfp4", False)
+                else FlashInferAttentionAdapter()
+            )
+        self.attention = attention
         self.cache = cache
         self.max_batch = int(max_batch)
         self.max_seq_len = int(max_seq_len)
@@ -269,6 +300,21 @@ class EngineBuilder:
 
     def build(self) -> Engine:
         """Validates contracts & VRAM budget, freezes `RuntimeConfig`, and builds `Engine`."""
+        build_started = time.perf_counter()
+        log.debug(
+            "builder start: model=%s device=%s dtype=%s max_batch=%d max_seq_len=%d "
+            "page_size=%d max_prefill_tokens=%d vram_budget=%.2f GiB enable_cuda_graph=%s enable_overlap=%s",
+            getattr(self.model, "model_path", "?"),
+            getattr(self.model, "device", "?"),
+            getattr(self.model, "dtype", "?"),
+            self.max_batch,
+            self.max_seq_len,
+            self.page_size,
+            self.max_prefill_tokens,
+            self.vram_budget_gb,
+            self.enable_cuda_graph,
+            self.enable_overlap,
+        )
         # 1. Scalar & adapter capability checks
         if self.max_batch < 1 or self.max_seq_len < 1 or self.max_prefill_tokens < 1:
             raise ValueError("max_batch, max_seq_len, and max_prefill_tokens must be >= 1")
@@ -320,6 +366,9 @@ class EngineBuilder:
         local_qo_heads = cfg.num_attention_heads // tp_size
         local_kv_heads = cfg.num_key_value_heads // tp_size
         max_pages_per_req = (self.max_seq_len + self.page_size - 1) // self.page_size
+        ada_attention = self.attention if isinstance(self.attention, AdaLLMFP8AttentionAdapter) else None
+        kv_dtype = ada_attention.kv_dtype if ada_attention is not None else self.model.dtype
+        kv_dtype_bytes = torch.empty((), dtype=kv_dtype).element_size()
 
         bytes_per_page = (
             cfg.num_hidden_layers
@@ -327,10 +376,13 @@ class EngineBuilder:
             * self.page_size
             * local_kv_heads
             * cfg.head_dim
-            * self.model.dtype_bytes
+            * kv_dtype_bytes
         )
         weight_bytes = int(self.model.estimate_weight_bytes(self.parallel))
-        attn_ws_bytes = int(getattr(self.attention, "workspace_bytes", 0))
+        attn_ws_bytes = (
+            ada_attention.estimate_workspace_bytes(self.max_batch, local_qo_heads, cfg.head_dim)
+            if ada_attention is not None else int(getattr(self.attention, "workspace_bytes", 0))
+        )
         ws_bytes = attn_ws_bytes + _EXTRA_WORKSPACE_OVERHEAD_BYTES
 
         total_budget_bytes = int(self.vram_budget_gb * _GIB)
@@ -356,6 +408,48 @@ class EngineBuilder:
             num_pages = self.max_pages
 
         est_kv_bytes = num_pages * bytes_per_page
+        kv_bytes_per_token = bytes_per_page // self.page_size
+        kv_capacity_tokens = num_pages * self.page_size
+        padded_req_tokens = max_pages_per_req * self.page_size
+        log.debug(
+            "KV cache geometry: layers=%d kv_heads=%d(local) head_dim=%d dtype=%s (%d B/elem) "
+            "page_size=%d -> bytes_per_token=%s (%d B), bytes_per_page=%s (%d B)",
+            cfg.num_hidden_layers,
+            local_kv_heads,
+            cfg.head_dim,
+            kv_dtype,
+            kv_dtype_bytes,
+            self.page_size,
+            format_bytes(kv_bytes_per_token),
+            kv_bytes_per_token,
+            format_bytes(bytes_per_page),
+            bytes_per_page,
+        )
+        log.debug(
+            "KV cache capacity: pages=%d -> max_tokens=%d (%d tokens/page); "
+            "per_request_limit=%d tokens (padded=%d, %d pages); "
+            "max_affordable_pages=%d (~%d tokens under budget=%s); "
+            "max_concurrent_full_context_requests=%d",
+            num_pages,
+            kv_capacity_tokens,
+            self.page_size,
+            self.max_seq_len,
+            padded_req_tokens,
+            max_pages_per_req,
+            max_affordable_pages,
+            max_affordable_pages * self.page_size,
+            format_bytes(total_budget_bytes),
+            num_pages // max_pages_per_req,
+        )
+        log.debug(
+            "VRAM plan: total_budget=%s weights=%s workspace=%s kv_pool=%s sum=%s headroom=%s",
+            format_bytes(total_budget_bytes),
+            format_bytes(weight_bytes),
+            format_bytes(ws_bytes),
+            format_bytes(est_kv_bytes),
+            format_bytes(weight_bytes + est_kv_bytes + ws_bytes),
+            format_bytes(total_budget_bytes - weight_bytes - est_kv_bytes - ws_bytes),
+        )
         if est_kv_bytes + ws_bytes > _SAFE_KV_WORKSPACE_CEILING_BYTES:
             raise ValueError(
                 f"estimated KV + workspace ({(est_kv_bytes + ws_bytes) / _GIB:.2f} GiB) "
@@ -380,6 +474,7 @@ class EngineBuilder:
             page_size=self.page_size,
             num_pages=num_pages,
             parallel=self.parallel,
+            **({"kv_dtype": kv_dtype} if ada_attention is not None else {}),
         )
         runtime_config = RuntimeConfigSpec(
             layout=layout,
@@ -394,7 +489,8 @@ class EngineBuilder:
         )
         plan_ring = PlanRing(layout)
 
-        # 5. Allocate GPU KVPool, configure adapters, verify exact KVPool.vram_bytes, load weights
+        # 5. Load weights first, then allocate the proportional KV cache, configure
+        # adapters, and finally capture CUDA graphs.
         required_attn_max_pages = max(num_pages, self.max_batch * max_pages_per_req)
         self._validate_pre_initialized_attention(
             required_max_pages=required_attn_max_pages,
@@ -402,8 +498,16 @@ class EngineBuilder:
             num_kv_heads=local_kv_heads,
             head_dim=cfg.head_dim,
         )
-
         device = self.model.device
+
+        set_activity("loading model weights", watch=True)
+        weight_load_started = time.perf_counter()
+        self.model.load_weights(self.parallel, device=device, dtype=self.model.dtype)
+        weight_load_elapsed = time.perf_counter() - weight_load_started
+        clear_activity()
+        if hasattr(self.model, "allocate_scratch"):
+            self.model.allocate_scratch(max_tokens)
+
         kv_pool = KVPool(
             num_layers=cfg.num_hidden_layers,
             num_kv_heads=local_kv_heads,
@@ -412,10 +516,9 @@ class EngineBuilder:
             page_size=self.page_size,
             max_batch=self.max_batch,
             max_pages_per_req=max_pages_per_req,
-            dtype=self.model.dtype,
+            dtype=kv_dtype,
             device=device,
         )
-
         if kv_pool.vram_bytes + ws_bytes > _SAFE_KV_WORKSPACE_CEILING_BYTES:
             raise ValueError(
                 f"KVPool + workspace ({(kv_pool.vram_bytes + ws_bytes) / _GIB:.2f} GiB) "
@@ -426,6 +529,23 @@ class EngineBuilder:
                 f"weights + KVPool + workspace ({(weight_bytes + kv_pool.vram_bytes + ws_bytes) / _GIB:.2f} GiB) "
                 f"exceeds vram_budget_gb={self.vram_budget_gb}"
             )
+        info_kv = cuda_memory(device)
+        total_vram = int(info_kv["total"]) if info_kv else total_budget_bytes
+        kv_pct = 100.0 * kv_pool.vram_bytes / max(1, total_vram)
+        log.info(
+            "KV cache: %s (%.1f%% of GPU VRAM) | %d pages x %d = %d tokens (%s/token) | "
+            "max %d tokens/request | budget max %d pages (%d tokens) | VRAM %s",
+            format_bytes(kv_pool.vram_bytes),
+            kv_pct,
+            num_pages,
+            self.page_size,
+            kv_capacity_tokens,
+            format_bytes(kv_bytes_per_token),
+            self.max_seq_len,
+            max_affordable_pages,
+            max_affordable_pages * self.page_size,
+            format_vram(info_kv),
+        )
 
         if hasattr(self.attention, "configure") and not getattr(
             self.attention, "_initialized", False
@@ -449,16 +569,15 @@ class EngineBuilder:
             max_tokens=max_tokens,
             max_pages_per_req=max_pages_per_req,
             device=device,
+            kv_dtype=kv_dtype,
         )
+        if ada_attention is not None:
+            ada_attention.bind_kv_metadata(kv_store.metadata)
         sampler = SamplerAdapter(max_batch=self.max_batch, device=device)
 
-        self.model.load_weights(self.parallel, device=device, dtype=self.model.dtype)
-        if hasattr(self.model, "allocate_scratch"):
-            self.model.allocate_scratch(max_tokens)
-
-        if prefill_graph_buckets:
+        if device.type == "cuda":
             torch.cuda.empty_cache()
-            reserved_before_capture = torch.cuda.memory_reserved(device)
+        reserved_before_capture = torch.cuda.memory_reserved(device)
         executor = Executor(
             runtime_config=runtime_config,
             plan_ring=plan_ring,
@@ -473,9 +592,11 @@ class EngineBuilder:
             enable_mixed_batch=self.enable_mixed_batch and self.parallel.mesh.world_size == 1,
             enable_overlap=self.enable_overlap,
         )
+        reserved_after_capture = torch.cuda.memory_reserved(device)
+        capture_bytes = max(0, reserved_after_capture - reserved_before_capture)
         if prefill_graph_buckets:
             torch.cuda.empty_cache()
-            capture_bytes = max(0, torch.cuda.memory_reserved(device) - reserved_before_capture)
+        if prefill_graph_buckets:
             graph_workspace = kv_pool.vram_bytes + ws_bytes + capture_bytes
             if (
                 graph_workspace > _SAFE_KV_WORKSPACE_CEILING_BYTES
@@ -485,5 +606,22 @@ class EngineBuilder:
                     f"CUDA graph capture reserved {capture_bytes / _GIB:.2f} GiB, "
                     "exceeding the remaining VRAM budget"
                 )
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        decode_buckets = sorted(int(b) for b in getattr(executor, "_decode_graphs", {}).keys())
+        prefill_buckets = [
+            int(graph.input_ids.numel()) for graph in getattr(executor, "_prefill_graphs", ())
+        ]
+        info_graph = cuda_memory(device)
+        graph_pct = 100.0 * capture_bytes / max(1, total_vram)
+        log.info(
+            "CUDA graphs: decode=%s prefill=%s | extra %s (%.1f%% of GPU VRAM) | build %.2fs | VRAM %s",
+            decode_buckets,
+            prefill_buckets,
+            format_bytes(capture_bytes),
+            graph_pct,
+            time.perf_counter() - build_started,
+            format_vram(info_graph),
+        )
         model_path = getattr(self.model, "model_path", None)
         return Engine(executor, model_path=str(model_path) if model_path is not None else None)

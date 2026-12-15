@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
+import math
+import os
 from pathlib import Path
+import time
 from typing import TYPE_CHECKING, Any
 
 import flashinfer
@@ -17,6 +21,14 @@ import torch.nn.functional as F
 from finfer.adapters.linear_torch import TorchLinearAdapter
 from finfer.adapters.norm import NormAdapter
 from finfer.kernels.adallm import AdaLLMNVFP4LinearAdapter
+from finfer.logging_utils import (
+    clear_activity,
+    cuda_memory,
+    format_bytes,
+    format_vram,
+    get_logger,
+    set_activity,
+)
 from finfer.parallel.single_gpu import SingleGPU
 from finfer.runtime.kv_pool import KVPool
 from finfer.runtime.plan_ring import PlanView
@@ -33,6 +45,26 @@ from finfer.specs import (
 if TYPE_CHECKING:
     from finfer.adapters.base import AttentionAdapter, KVStoreAdapterProtocol
     from finfer.parallel.base import ParallelStrategy
+
+log = get_logger(__name__)
+
+_SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
 
 _DTYPE_MAP: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16,
@@ -78,6 +110,55 @@ class _Qwen3Layer(nn.Module):
         self.o_proj = o_proj
         self.gate_up_proj = gate_up_proj
         self.down_proj = down_proj
+
+
+def _warm_file_cache(paths: list[Path]) -> float:
+    """Ask the kernel to prefetch safetensors shards into the OS page cache."""
+    started = time.perf_counter()
+    total_bytes = 0
+    requested = 0
+    for path in paths:
+        try:
+            size = path.stat().st_size
+            total_bytes += size
+            fd = os.open(str(path), os.O_RDONLY)
+            try:
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
+                    try:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+                        requested += 1
+                    except OSError:
+                        pass
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            log.warning("page cache warm-up skipped for %s: %s", path, exc)
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    log.debug(
+        "page cache warm-up: files=%d bytes=%s fadvise_WILLNEED=%d elapsed=%.1f ms",
+        len(paths),
+        format_bytes(total_bytes),
+        requested,
+        elapsed_ms,
+    )
+    return elapsed_ms
+
+
+def _load_chunk(
+    path: str,
+    entries: list[tuple[str, str, bool]],
+    target_dtype: torch.dtype,
+) -> list[tuple[str, str, bool, torch.Tensor]]:
+    """Loads a chunk of tensors from one shard on a CPU worker thread."""
+    out: list[tuple[str, str, bool, torch.Tensor]] = []
+    with safe_open(path, framework="pt", device="cpu") as handle:
+        for name, canonical, is_quant in entries:
+            tensor = handle.get_tensor(name)
+            if not is_quant and tensor.dtype != target_dtype:
+                tensor = tensor.to(dtype=target_dtype)
+            out.append((name, canonical, is_quant, tensor))
+    return out
 
 
 class Qwen3:
@@ -130,7 +211,13 @@ class Qwen3:
         self.device: torch.device = canonical_device(device)
         self.norm_adapter: NormAdapter = norm_adapter if norm_adapter is not None else NormAdapter()
         qcfg = raw.get("quantization_config") or {}
-        self.is_nvfp4: bool = str(qcfg.get("format", "")).lower() == "nvfp4-pack-quantized"
+        quant_algo = str(qcfg.get("quant_algo", "")).upper()
+        self._nvfp4_modelopt: bool = quant_algo == "W4A16_NVFP4"
+        self.is_nvfp4: bool = (
+            str(qcfg.get("format", "")).lower() == "nvfp4-pack-quantized"
+            or self._nvfp4_modelopt
+        )
+        self._nvfp4_global_scale_is_reciprocal: bool = not self._nvfp4_modelopt
 
         self._weights_loaded = False
         self.num_qo_heads = self.config.num_attention_heads
@@ -172,6 +259,8 @@ class Qwen3:
         page_size: int,
         num_pages: int,
         parallel: ParallelStrategy | None = None,
+        *,
+        kv_dtype: torch.dtype | None = None,
     ) -> list[StateSpec]:
         """Returns the single `AppendOnly` paged KV `StateSpec` for Qwen3."""
         tp_size = parallel.mesh.tp_size if parallel is not None else 1
@@ -186,7 +275,7 @@ class Qwen3:
             * int(page_size)
             * local_kv_heads
             * self.config.head_dim
-            * self.dtype_bytes
+            * (self.dtype_bytes if kv_dtype is None else torch.empty((), dtype=kv_dtype).element_size())
         )
         return [
             StateSpec(
@@ -267,27 +356,182 @@ class Qwen3:
         self.num_qo_heads = self.config.num_attention_heads // tp
         self.num_kv_heads = self.config.num_key_value_heads // tp
 
-        raw_tensors: dict[str, torch.Tensor] = {}
-        for sf_path in self._discover_safetensor_files():
+        load_started = time.perf_counter()
+        files = self._discover_safetensor_files()
+        file_bytes = sum(p.stat().st_size for p in files)
+        log.debug(
+            "weight loader start: model=%s files=%d bytes=%s device=%s dtype=%s tp=%d nvfp4=%s",
+            self.model_path,
+            len(files),
+            format_bytes(file_bytes),
+            target_device,
+            target_dtype,
+            tp,
+            self.is_nvfp4,
+        )
+        if not hasattr(os, "posix_fadvise"):
+            log.info("page cache warm-up: posix_fadvise unavailable, skipping")
+
+        # Build the full tensor plan first (no tensor data copied yet), so the
+        # page cache can be warmed while metadata is cheap.
+        tasks: list[dict[str, Any]] = []
+        for sf_path in files:
             with safe_open(str(sf_path), framework="pt", device="cpu") as f:
+                keys = set(f.keys())
+                file_tasks = 0
                 for name in f.keys():
                     if self.config.tie_word_embeddings and name == "lm_head.weight":
                         continue
-                    if self.is_nvfp4 and name.endswith(".input_global_scale"):
+                    canonical = name
+                    if self.is_nvfp4 and self._nvfp4_modelopt:
+                        if name.endswith(".weight_scale_2"):
+                            canonical = name[: -len(".weight_scale_2")] + ".weight_global_scale"
+                        elif name.endswith(".weight"):
+                            stem = name[: -len(".weight")]
+                            if f"{stem}.weight_scale" in keys:
+                                canonical = stem + ".weight_packed"
+                    if self.is_nvfp4 and canonical.endswith(".input_global_scale"):
                         continue
-                    tensor = f.get_tensor(name)
-                    if self.is_nvfp4 and (
-                        name.endswith(".weight_packed")
-                        or name.endswith(".weight_scale")
-                        or name.endswith(".weight_global_scale")
-                    ):
-                        tensor = tensor.to(device=target_device)
-                        if tp > 1 and (name.endswith(".weight_packed") or name.endswith(".weight_scale")):
-                            tensor = strat.shard_weight(name, tensor)
-                        raw_tensors[name] = tensor
+                    is_quant = self.is_nvfp4 and (
+                        canonical.endswith(".weight_packed")
+                        or canonical.endswith(".weight_scale")
+                        or canonical.endswith(".weight_global_scale")
+                    )
+                    try:
+                        sl = f.get_slice(name)
+                        shape = sl.get_shape()
+                        dtype_name = sl.get_dtype()
+                        nbytes = int(math.prod(shape)) * _SAFETENSORS_DTYPE_BYTES.get(dtype_name, 2)
+                    except Exception:
+                        nbytes = 4 * 1024 * 1024
+                    tasks.append(
+                        {
+                            "path": str(sf_path),
+                            "name": name,
+                            "canonical": canonical,
+                            "is_quant": is_quant,
+                            "nbytes": nbytes,
+                        }
+                    )
+                    file_tasks += 1
+                log.debug(
+                    "weight loader: shard %s keys=%d planned=%d", sf_path.name, len(keys), file_tasks
+                )
+        plan_bytes = sum(t["nbytes"] for t in tasks)
+        log.debug(
+            "weight loader plan: %d tensors (~%s), %d files, %d workers, batch=%s MiB",
+            len(tasks),
+            format_bytes(plan_bytes),
+            len(files),
+            max(1, min(8, os.cpu_count() or 4)),
+            os.environ.get("FINFER_WEIGHT_LOAD_BATCH_MB", "256"),
+        )
+        cache_warm_ms = _warm_file_cache(files)
+
+        # Group tensors into size-bounded batches; within each batch, shard keys
+        # are loaded by parallel CPU workers, and batches are pipelined so the
+        # next batch's CPU/disk reads overlap the current batch's H2D copies.
+        try:
+            batch_target = int(os.environ.get("FINFER_WEIGHT_LOAD_BATCH_MB", "256")) * 1024 * 1024
+        except ValueError:
+            batch_target = 256 * 1024 * 1024
+        batch_target = max(32 * 1024 * 1024, batch_target)
+        batches: list[list[dict[str, Any]]] = []
+        current_batch: list[dict[str, Any]] = []
+        current_bytes = 0
+        for task in tasks:
+            if current_batch and current_bytes + task["nbytes"] > batch_target:
+                batches.append(current_batch)
+                current_batch = []
+                current_bytes = 0
+            current_batch.append(task)
+            current_bytes += task["nbytes"]
+        if current_batch:
+            batches.append(current_batch)
+
+        workers = max(1, min(8, os.cpu_count() or 4))
+        try:
+            workers = max(1, min(16, int(os.environ.get("FINFER_WEIGHT_LOAD_WORKERS", workers))))
+        except ValueError:
+            pass
+        raw_tensors: dict[str, torch.Tensor] = {}
+        executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="finfer-weight-load")
+
+        def _submit_batch(batch: list[dict[str, Any]]):
+            by_file: dict[str, list[tuple[str, str, bool]]] = {}
+            for task in batch:
+                by_file.setdefault(task["path"], []).append(
+                    (task["name"], task["canonical"], task["is_quant"])
+                )
+            futures = []
+            for path, entries in by_file.items():
+                chunks = max(1, min(workers, len(entries)))
+                chunk_size = (len(entries) + chunks - 1) // chunks
+                for offset in range(0, len(entries), chunk_size):
+                    futures.append(
+                        executor.submit(
+                            _load_chunk, path, entries[offset : offset + chunk_size], target_dtype
+                        )
+                    )
+            return futures
+
+        loaded_tensors = 0
+        loaded_bytes = 0
+        tensor_started = time.perf_counter()
+        current_futures = _submit_batch(batches[0]) if batches else []
+        try:
+            for batch_idx, batch in enumerate(batches):
+                results: list[tuple[str, str, bool, torch.Tensor]] = []
+                for future in current_futures:
+                    results.extend(future.result())
+                next_futures = (
+                    _submit_batch(batches[batch_idx + 1])
+                    if batch_idx + 1 < len(batches)
+                    else []
+                )
+                set_activity(
+                    f"weight load H2D batch {batch_idx + 1}/{len(batches)} ({len(batch)} tensors)",
+                    watch=True,
+                )
+                for name, canonical, is_quant, tensor in results:
+                    if is_quant:
+                        gpu_tensor = tensor.to(device=target_device)
+                        if tp > 1 and (
+                            canonical.endswith(".weight_packed")
+                            or canonical.endswith(".weight_scale")
+                        ):
+                            gpu_tensor = strat.shard_weight(canonical, gpu_tensor)
+                        raw_tensors[canonical] = gpu_tensor
                     else:
-                        tensor = tensor.to(device=target_device, dtype=target_dtype)
-                        raw_tensors[name] = strat.shard_weight(name, tensor)
+                        gpu_tensor = tensor.to(device=target_device, dtype=target_dtype)
+                        raw_tensors[canonical] = strat.shard_weight(name, gpu_tensor)
+                    loaded_tensors += 1
+                batch_bytes = sum(t["nbytes"] for t in batch)
+                loaded_bytes += batch_bytes
+                elapsed = time.perf_counter() - tensor_started
+                log.debug(
+                    "weight batch %d/%d: tensors=%d bytes=%s loaded_total=%s elapsed=%.2fs speed=%.2f GiB/s",
+                    batch_idx + 1,
+                    len(batches),
+                    len(batch),
+                    format_bytes(batch_bytes),
+                    format_bytes(loaded_bytes),
+                    elapsed,
+                    loaded_bytes / max(elapsed, 1e-9) / (1024 ** 3),
+                )
+                current_futures = next_futures
+        finally:
+            executor.shutdown(wait=True)
+        clear_activity()
+        tensor_elapsed = time.perf_counter() - tensor_started
+        log.debug(
+            "weight tensors ready: tensors=%d bytes=%s elapsed=%.2fs avg=%.2f GiB/s",
+            loaded_tensors,
+            format_bytes(loaded_bytes),
+            tensor_elapsed,
+            loaded_bytes / max(tensor_elapsed, 1e-9) / (1024 ** 3),
+        )
+        set_activity("binding weight adapters", watch=True)
 
         self.embed_tokens = raw_tensors.pop("model.embed_tokens.weight")
         self.final_norm_weight = raw_tensors.pop("model.norm.weight")
@@ -298,12 +542,16 @@ class Qwen3:
             lm_weight = raw_tensors.pop("lm_head.weight")
         self.lm_head = strat.wrap_linear("lm_head", TorchLinearAdapter(lm_weight))
 
+        def _global_scale_mul(raw: torch.Tensor) -> torch.Tensor:
+            f = raw.float().reshape(())
+            # compressed-tensors stores reciprocal global scale; ModelOpt stores it directly.
+            return (1.0 / f) if self._nvfp4_global_scale_is_reciprocal else f
+
         def _linear(prefix: str, role: str) -> nn.Module:
             if self.is_nvfp4:
                 wp = raw_tensors.pop(f"{prefix}.{role}.weight_packed")
                 ws = raw_tensors.pop(f"{prefix}.{role}.weight_scale")
-                # compressed-tensors stores reciprocal global scale: (448 * 6) / amax
-                wgs_mul = (1.0 / raw_tensors.pop(f"{prefix}.{role}.weight_global_scale").float()).reshape(())
+                wgs_mul = _global_scale_mul(raw_tensors.pop(f"{prefix}.{role}.weight_global_scale"))
                 b = raw_tensors.pop(f"{prefix}.{role}.bias", None)
                 return strat.wrap_linear(
                     role, AdaLLMNVFP4LinearAdapter.from_packed(wp, ws, wgs_mul, bias=b)
@@ -323,20 +571,20 @@ class Qwen3:
                     if all(b is not None for b in bs)
                     else None
                 )
+                wgs_muls = [_global_scale_mul(g) for g in wgss]
                 if all(torch.equal(wgss[0], g) for g in wgss[1:]):
                     fused_wp = torch.cat(wps, dim=0).contiguous()
                     fused_ws = torch.cat(wss, dim=0).contiguous()
-                    wgs_mul = (1.0 / wgss[0].float()).reshape(())
                     return strat.wrap_linear(
                         fused_role,
-                        AdaLLMNVFP4LinearAdapter.from_packed(fused_wp, fused_ws, wgs_mul, bias=fused_b),
+                        AdaLLMNVFP4LinearAdapter.from_packed(
+                            fused_wp, fused_ws, wgs_muls[0], bias=fused_b
+                        ),
                     )
                 sub_adapters = nn.ModuleList(
                     [
-                        AdaLLMNVFP4LinearAdapter.from_packed(
-                            wp, ws, (1.0 / gs.float()).reshape(()), bias=b
-                        )
-                        for wp, ws, gs, b in zip(wps, wss, wgss, bs)
+                        AdaLLMNVFP4LinearAdapter.from_packed(wp, ws, gs, bias=b)
+                        for wp, ws, gs, b in zip(wps, wss, wgs_muls, bs)
                     ]
                 )
 
@@ -383,6 +631,17 @@ class Qwen3:
             )
         self.layers = layers
         self._weights_loaded = True
+        clear_activity()
+        total_elapsed = time.perf_counter() - load_started
+        log.info(
+            "Weights: %s / %d tensors in %.2fs (%.2f GiB/s; cache warm %.1fms) | VRAM %s",
+            format_bytes(file_bytes),
+            loaded_tensors,
+            total_elapsed,
+            file_bytes / max(total_elapsed, 1e-9) / (1024 ** 3),
+            cache_warm_ms,
+            format_vram(cuda_memory(target_device)),
+        )
 
     def allocate_scratch(self, max_tokens: int) -> None:
         """Pre-allocates static GPU scratch tensors up to `max_tokens`."""
@@ -496,13 +755,20 @@ class Qwen3:
     ) -> torch.Tensor:
         q, k, v, out = self._get_qkv_attn_bufs(nnz)
         segments = self._transformer_segments(ids_gpu, q, k, v, out)
-        for layer_idx in range(len(self.layers)):
+        num_layers = len(self.layers)
+        for layer_idx in range(num_layers):
+            if graph_batch is None:
+                set_activity(f"model forward layer {layer_idx + 1}/{num_layers} ({nnz} tokens)", watch=True)
             next(segments)
             if graph_batch is None:
                 kv_store_adapter.append_kv(q, k, v, plan_view, kv_pool, layer_idx, apply_rope=True)
             else:
                 kv_store_adapter.append_kv(
                     q, k, v, None, kv_pool, layer_idx, apply_rope=True, graph_batch=graph_batch
+                )
+            if graph_batch is None:
+                set_activity(
+                    f"attention forward layer {layer_idx + 1}/{num_layers} ({nnz} tokens)", watch=True
                 )
             attention_adapter.forward(q, k, v, kv_pool, layer_idx, out)
         hidden = next(segments)

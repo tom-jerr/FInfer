@@ -8,9 +8,12 @@ from typing import TYPE_CHECKING
 import torch
 
 from finfer import _finfer_core
+from finfer.logging_utils import get_logger, set_activity
 from finfer.runtime.kv_pool import KVPool
 from finfer.runtime.plan_ring import PlanRing
 from finfer.specs import RuntimeConfigSpec, StepMode
+
+log = get_logger(__name__)
 
 if TYPE_CHECKING:
     from finfer.adapters.base import AttentionAdapter, KVStoreAdapterProtocol
@@ -27,6 +30,8 @@ class GenerateOutput:
     text: str = ""
     finished: bool = False
     cancelled: bool = False
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
 
     @property
     def output_ids(self) -> list[int]:
@@ -48,14 +53,19 @@ class _RequestState:
     token_ids: list[int] = field(default_factory=list)
     finished: bool = False
     cancelled: bool = False
+    computed_prompt_tokens: int = 0
 
     def to_output(self) -> GenerateOutput:
+        prompt_tokens = len(self.prompt_ids)
+        cached_tokens = max(0, prompt_tokens - min(prompt_tokens, self.computed_prompt_tokens))
         return GenerateOutput(
             req_id=self.req_id,
             prompt_ids=list(self.prompt_ids),
             token_ids=list(self.token_ids),
             finished=self.finished,
             cancelled=self.cancelled,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
         )
 
 
@@ -408,7 +418,9 @@ class Executor:
         if prev is None:
             return []
         self._pending_decode = None
+        set_activity("decode overlap wait for GPU event", watch=True)
         prev.event.synchronize()
+        set_activity("decode overlap read sampled tokens", watch=True)
         sampled_list = [int(t) for t in self._sampled_pin[prev.buf_idx][: prev.n_req].tolist()]
         return self._finish_synced_tokens(
             prev.step_id,
@@ -436,6 +448,7 @@ class Executor:
             for s, g in zip(req_slots, req_gens)
         ]
 
+        set_activity(f"decode graph prepare KV metadata (batch={n_req}, bucket={bucket})", watch=True)
         self.kv_store.apply_page_deltas(plan_view, self.kv_pool)
         shared_meta = None
         if hasattr(self.kv_store, "prepare"):
@@ -464,8 +477,10 @@ class Executor:
                 plan_view.token_ids[:n_req], non_blocking=True
             )
 
+        set_activity(f"decode graph replay (batch={n_req}, bucket={bucket})", watch=True)
         self._decode_graphs[bucket].replay()
         logits = self._graph_logits[bucket][:n_req]
+        set_activity(f"decode sampling (batch={n_req})", watch=True)
         sampled_gpu = self._sample_to_gpu(logits, recs, plan_view.seq_lens)
         self._future_token_buf.index_copy_(0, slot_idx_gpu, sampled_gpu.to(torch.int64))
 
@@ -583,10 +598,35 @@ class Executor:
                 return []
         return self._execute_scheduled_sync(plan_view)
 
+    def _record_prefill_progress(self, plan_view) -> None:
+        if not plan_view.is_prefill:
+            return
+        q_lens = plan_view.q_lens.tolist()
+        req_slots = plan_view.req_slots.tolist()
+        req_gens = plan_view.req_generations.tolist()
+        for slot, gen, q_len in zip(req_slots, req_gens, q_lens):
+            req_id = self._active_by_slot.get((int(slot), int(gen)))
+            if req_id is None:
+                continue
+            rec = self._requests.get(req_id)
+            if rec is not None and not rec.token_ids:
+                rec.computed_prompt_tokens += int(q_len)
+
     def _execute_scheduled_sync(self, plan_view) -> list[tuple[int, int, bool]]:
         num_requests = int(plan_view.num_requests)
+        num_tokens = int(plan_view.num_tokens)
+        mode_name = "prefill" if plan_view.is_prefill else "decode"
+        set_activity(
+            f"{mode_name} step: {num_requests} reqs, {num_tokens} tokens: kv page deltas",
+            watch=True,
+        )
+        self._record_prefill_progress(plan_view)
         self.kv_store.apply_page_deltas(plan_view, self.kv_pool)
         bucket = self._pick_decode_bucket(num_requests, plan_view)
+        set_activity(
+            f"{mode_name} step: prepare KV/attention metadata (reqs={num_requests}, tokens={num_tokens})",
+            watch=True,
+        )
         shared_meta = None
         if hasattr(self.kv_store, "prepare"):
             self.kv_store.prepare(plan_view, self.kv_pool, pad_to_batch=bucket)  # type: ignore[attr-defined]
@@ -606,10 +646,16 @@ class Executor:
             self._graph_input_ids[bucket][:num_requests].copy_(
                 plan_view.token_ids[:num_requests], non_blocking=True
             )
+            set_activity(
+                f"decode graph replay (batch={num_requests}, bucket={bucket})", watch=True
+            )
             self._decode_graphs[bucket].replay()
             logits = self._graph_logits[bucket][:num_requests]
         else:
             self.attention.prepare(plan_view, self.kv_pool)
+            set_activity(
+                f"{mode_name} forward ({num_requests} reqs, {num_tokens} tokens)", watch=True
+            )
             logits = self._forward_step(plan_view)
 
         req_slots = plan_view.req_slots.tolist()
@@ -620,7 +666,17 @@ class Executor:
             for s, g in zip(req_slots, req_gens)
         ]
 
+        set_activity(f"{mode_name} sampling ({num_requests} reqs)", watch=True)
         sampled_list = self._sample_batch(logits, recs, plan_view.seq_lens)
+        set_activity(f"{mode_name} step complete/deferred patch", watch=True)
+        log.debug(
+            "executor step %s: mode=%s reqs=%d tokens=%d bucket=%s",
+            int(plan_view.step_id),
+            mode_name,
+            num_requests,
+            num_tokens,
+            bucket,
+        )
         return self._finish_synced_tokens(
             int(plan_view.step_id),
             recs,
@@ -742,6 +798,43 @@ class Executor:
         if val is None:
             raise ValueError(f"unknown state_id={state_id}")
         return int(val)
+
+    def debug_state(self) -> dict:
+        """Returns a concise snapshot of scheduler requests and KV/engine state."""
+        active_requests = []
+        for rid, rec in self._requests.items():
+            if rec.finished or rec.cancelled:
+                continue
+            active_requests.append(
+                {
+                    "req_id": int(rid),
+                    "slot": int(rec.slot),
+                    "gen": int(rec.gen),
+                    "prompt_tokens": len(rec.prompt_ids),
+                    "computed_prompt_tokens": int(rec.computed_prompt_tokens),
+                    "generated_tokens": len(rec.token_ids),
+                    "max_new_tokens": int(rec.max_new_tokens),
+                }
+            )
+        pending = self._pending_decode
+        return {
+            "live_requests": self.live_requests(),
+            "active_slots": len(self._active_by_slot),
+            "kv": {
+                "active_pages": self.active_pages(),
+                "free_pages": self.free_pages(),
+                "evictable_pages": self.evictable_pages(),
+                "total_pages": self.total_pages(),
+            },
+            "pending_decode": None
+            if pending is None
+            else {
+                "step_id": int(pending.step_id),
+                "n_req": int(pending.n_req),
+                "req_ids": [int(x) for x in pending.req_ids],
+            },
+            "requests": active_requests,
+        }
 
     def live_requests(self) -> int:
         return int(self.core.live_requests())
