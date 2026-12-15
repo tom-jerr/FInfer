@@ -128,10 +128,18 @@ impl PyEngineCore {
     }
 
     /// Schedules at most one step while releasing the GIL, writing directly to `PlanRing`.
-    #[pyo3(signature = (epoch = 0))]
-    fn schedule_step(&mut self, py: Python<'_>, epoch: u64) -> PyResult<Option<StepHeaderTuple>> {
+    #[pyo3(signature = (epoch = 0, allow_mixed = false))]
+    fn schedule_step(
+        &mut self,
+        py: Python<'_>,
+        epoch: u64,
+        allow_mixed: bool,
+    ) -> PyResult<Option<StepHeaderTuple>> {
         let scheduled = py
-            .detach(|| self.scheduler.schedule_step(epoch, &mut self.ring_writer))
+            .detach(|| {
+                self.scheduler
+                    .schedule_step_with_mixed(epoch, &mut self.ring_writer, allow_mixed)
+            })
             .map_err(schedule_err_to_py)?;
 
         Ok(scheduled.map(|step| {

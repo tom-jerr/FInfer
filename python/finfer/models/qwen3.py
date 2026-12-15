@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from dataclasses import dataclass
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -40,6 +42,14 @@ _DTYPE_MAP: dict[str, torch.dtype] = {
     "float32": torch.float32,
     "fp32": torch.float32,
 }
+
+
+@dataclass(frozen=True)
+class _PrefillGraph:
+    input_ids: torch.Tensor
+    buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    segments: tuple[torch.cuda.CUDAGraph, ...]
+    hidden: torch.Tensor
 
 
 class _Qwen3Layer(nn.Module):
@@ -416,20 +426,19 @@ class Qwen3:
             self._attn_out_buf[:nnz],
         )
 
-    def _forward_transformer_layers(
+    def _transformer_segments(
         self,
         ids_gpu: torch.Tensor,
-        nnz: int,
-        kv_pool: KVPool,
-        attention_adapter: AttentionAdapter,
-        kv_store_adapter: KVStoreAdapterProtocol,
-        plan_view: PlanView | None,
-        *,
-        graph_batch: int | None = None,
-    ) -> torch.Tensor:
+        q_buf: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        attn_out: torch.Tensor,
+    ) -> Iterator[torch.Tensor | None]:
+        """Yields at each attention boundary, then yields the normalized hidden rows."""
         assert self.embed_tokens is not None
         assert self.final_norm_weight is not None
 
+        nnz = ids_gpu.numel()
         norm = self.norm_adapter
         eps = self.config.rms_norm_eps
         num_layers = len(self.layers)
@@ -438,7 +447,6 @@ class Qwen3:
 
         residual = F.embedding(ids_gpu, self.embed_tokens)
         hidden = norm.rmsnorm(residual, self.layers[0].input_layernorm_weight, eps)
-        q_buf, k_buf, v_buf, attn_out = self._get_qkv_attn_bufs(nnz)
 
         for layer_idx, layer in enumerate(self.layers):
             qkv = layer.qkv_proj(hidden)
@@ -458,22 +466,7 @@ class Qwen3:
             )
             v_buf.copy_(v_view.view(nnz, self.num_kv_heads, self.head_dim))
 
-            if graph_batch is not None:
-                kv_store_adapter.append_kv(
-                    q_buf,
-                    k_buf,
-                    v_buf,
-                    None,
-                    kv_pool,
-                    layer_idx,
-                    apply_rope=True,
-                    graph_batch=graph_batch,
-                )
-            else:
-                kv_store_adapter.append_kv(
-                    q_buf, k_buf, v_buf, plan_view, kv_pool, layer_idx, apply_rope=True
-                )
-            attention_adapter.forward(q_buf, k_buf, v_buf, kv_pool, layer_idx, attn_out)
+            yield None
 
             o = layer.o_proj(attn_out.view(nnz, q_size))
             norm.fused_add_rmsnorm(o, residual, layer.post_attention_layernorm_weight, eps)
@@ -488,7 +481,87 @@ class Qwen3:
             norm.fused_add_rmsnorm(mlp_out, residual, next_norm_w, eps)
             hidden = mlp_out
 
+        yield hidden
+
+    def _forward_transformer_layers(
+        self,
+        ids_gpu: torch.Tensor,
+        nnz: int,
+        kv_pool: KVPool,
+        attention_adapter: AttentionAdapter,
+        kv_store_adapter: KVStoreAdapterProtocol,
+        plan_view: PlanView | None,
+        *,
+        graph_batch: int | None = None,
+    ) -> torch.Tensor:
+        q, k, v, out = self._get_qkv_attn_bufs(nnz)
+        segments = self._transformer_segments(ids_gpu, q, k, v, out)
+        for layer_idx in range(len(self.layers)):
+            next(segments)
+            if graph_batch is None:
+                kv_store_adapter.append_kv(q, k, v, plan_view, kv_pool, layer_idx, apply_rope=True)
+            else:
+                kv_store_adapter.append_kv(
+                    q, k, v, None, kv_pool, layer_idx, apply_rope=True, graph_batch=graph_batch
+                )
+            attention_adapter.forward(q, k, v, kv_pool, layer_idx, out)
+        hidden = next(segments)
+        assert hidden is not None
         return hidden
+
+    @torch.no_grad()
+    def capture_prefill_graphs(self, buckets: tuple[int, ...]) -> tuple[_PrefillGraph, ...]:
+        """Captures fixed token buckets, with KV append and attention between segments."""
+        graphs = []
+        with torch.cuda.device(self.device):
+            current = torch.cuda.current_stream(self.device)
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream):
+                for bucket in buckets:
+                    input_ids = torch.zeros(bucket, dtype=torch.int64, device=self.device)
+                    buffers = self._get_qkv_attn_bufs(bucket)
+                    buffers[-1].zero_()
+                    for _ in self._transformer_segments(input_ids, *buffers):
+                        pass
+                    stream.synchronize()
+
+                    # ponytail: share memory in capture order within each bucket.
+                    pool = torch.cuda.graph_pool_handle()
+                    stages = self._transformer_segments(input_ids, *buffers)
+                    segments = []
+                    for _ in range(len(self.layers) + 1):
+                        graph = torch.cuda.CUDAGraph()
+                        graph.capture_begin(pool=pool)
+                        try:
+                            hidden = next(stages)
+                        finally:
+                            graph.capture_end()
+                        segments.append(graph)
+                    assert hidden is not None
+                    graphs.append(_PrefillGraph(input_ids, buffers, tuple(segments), hidden))
+            current.wait_stream(stream)
+        return tuple(graphs)
+
+    @torch.no_grad()
+    def forward_step_prefill_graph(
+        self,
+        graph: _PrefillGraph,
+        plan_view: PlanView,
+        kv_pool: KVPool,
+        attention_adapter: AttentionAdapter,
+        kv_store_adapter: KVStoreAdapterProtocol,
+    ) -> torch.Tensor:
+        nnz = plan_view.num_tokens
+        graph.input_ids[:nnz].copy_(plan_view.token_ids, non_blocking=True)
+        # Padded rows flow through token-wise layers only. They never access KV or produce logits.
+        q, k, v, out = (buf[:nnz] for buf in graph.buffers)
+        for layer_idx in range(len(self.layers)):
+            graph.segments[layer_idx].replay()
+            kv_store_adapter.append_kv(q, k, v, plan_view, kv_pool, layer_idx, apply_rope=True)
+            attention_adapter.forward(q, k, v, kv_pool, layer_idx, out)
+        graph.segments[-1].replay()
+        return self._step_logits(graph.hidden[:nnz], plan_view)
 
     @torch.no_grad()
     def forward_step_decode_graph(
@@ -553,7 +626,14 @@ class Qwen3:
             graph_batch=None,
         )
 
-        if return_all_logits or (plan_view.is_decode and nnz == batch_size):
+        return self._step_logits(hidden, plan_view, return_all_logits=return_all_logits)
+
+    def _step_logits(
+        self, hidden: torch.Tensor, plan_view: PlanView, *, return_all_logits: bool = False
+    ) -> torch.Tensor:
+        assert self.lm_head is not None
+        batch_size, nnz = plan_view.num_requests, plan_view.num_tokens
+        if return_all_logits or nnz == batch_size:
             selected = hidden
         elif batch_size == 1:
             selected = hidden[nnz - 1 : nnz]

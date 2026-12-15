@@ -81,6 +81,8 @@ def main() -> None:
     ap.add_argument("--dtype", default="bfloat16", choices=["auto", "bfloat16", "float16"])
     ap.add_argument("--page-size", type=int, default=16)
     ap.add_argument("--no-cuda-graph", action="store_true")
+    ap.add_argument("--prefill-graph-buckets", nargs="+", type=int, default=(),
+                    help="Capture breakable prefill graphs at the listed token counts")
     ap.add_argument("--no-overlap", action="store_true")
     args = ap.parse_args()
 
@@ -156,6 +158,8 @@ def main() -> None:
         ]
         if args.no_cuda_graph:
             worker_cmd.append("--no-cuda-graph")
+        if args.prefill_graph_buckets:
+            worker_cmd.extend(["--prefill-graph-buckets", *map(str, args.prefill_graph_buckets)])
         if args.no_overlap:
             worker_cmd.append("--no-overlap")
         eng_proc = subprocess.Popen(worker_cmd, env=env_worker)

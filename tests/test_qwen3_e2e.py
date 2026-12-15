@@ -20,10 +20,68 @@ from finfer import (
     SingleGPU,
     TorchRefAttention,
 )
+from finfer.specs import StepMode
 
 _MODEL_DIR = "/home/lzy/models/Qwen3-0.6B"
 _PAGE_SIZE = 16
 _MAX_NEW_TOKENS = 64
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not Path(_MODEL_DIR).is_dir(),
+    reason="CUDA and local Qwen3-0.6B required",
+)
+def test_breakable_prefill_graph_and_colocated_decode(monkeypatch) -> None:
+    def build(buckets):
+        return EngineBuilder(
+            model=Qwen3(_MODEL_DIR, device="cuda"),
+            max_batch=2,
+            max_seq_len=112,
+            max_prefill_tokens=32,
+            prefill_graph_buckets=buckets,
+        ).build()
+
+    engine = build((16, 32))
+    ex = engine.executor
+    modes = []
+    q_lens = []
+    cap = []
+    run_graph = ex.model.forward_step_prefill_graph
+
+    def record_graph(graph, plan, *args):
+        modes.append(plan.step_mode)
+        q_lens.append(plan.q_lens.tolist())
+        cap.append(graph.input_ids.numel())
+        return run_graph(graph, plan, *args)
+
+    a, b = list(range(10, 26)), list(range(120, 152))
+
+    def run(engine):
+        first, _, _ = engine.submit(a, max_new_tokens=5, ignore_eos=True)
+        assert [row[0] for row in engine.step_overlap_with_outputs()] == [first]
+        assert engine.step_overlap_with_outputs() == []
+        second, _, _ = engine.submit(b, max_new_tokens=3, ignore_eos=True)
+        assert [row[0] for row in engine.step_overlap_with_outputs()] == [first]
+        assert [row[0] for row in engine.step_overlap_with_outputs()] == [first]
+        assert [row[0] for row in engine.step_overlap_with_outputs()] == [first, second]
+        while engine.step_overlap_with_outputs() is not None:
+            pass
+        return [engine.outputs(rid).token_ids for rid in (first, second)]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ex.model, "forward_step_prefill_graph", record_graph)
+        captured = run(engine)
+        assert modes == [StepMode.PREFILL, StepMode.MIXED, StepMode.MIXED]
+        assert q_lens == [[16], [1, 31], [1, 1]]
+        assert cap == [16, 32, 16]
+    long_prompt = list(range(800, 847))
+    captured_logits = engine.forward_first_logits(long_prompt).float().cpu()
+    del run_graph, ex, engine
+    _clear_cuda()
+    eager = build(())
+    assert run(eager) == captured
+    eager_logits = eager.forward_first_logits(long_prompt).float().cpu()
+    assert _cosine_similarity(captured_logits, eager_logits) >= 0.999
 
 
 def _clear_cuda() -> None:

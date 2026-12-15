@@ -14,6 +14,7 @@ pub enum StepMode {
     Idle = 0,
     Prefill = 1,
     Decode = 2,
+    Mixed = 3,
 }
 
 impl StepMode {
@@ -24,6 +25,7 @@ impl StepMode {
             0 => Some(Self::Idle),
             1 => Some(Self::Prefill),
             2 => Some(Self::Decode),
+            3 => Some(Self::Mixed),
             _ => None,
         }
     }

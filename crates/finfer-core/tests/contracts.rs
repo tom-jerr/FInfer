@@ -254,7 +254,8 @@ fn ids_state_and_runtime_config_roundtrip() {
     assert_eq!(StepMode::from_u32(0), Some(StepMode::Idle));
     assert_eq!(StepMode::from_u32(1), Some(StepMode::Prefill));
     assert_eq!(StepMode::from_u32(2), Some(StepMode::Decode));
-    assert_eq!(StepMode::from_u32(3), None);
+    assert_eq!(StepMode::from_u32(3), Some(StepMode::Mixed));
+    assert_eq!(StepMode::from_u32(4), None);
 
     let mut bad_flight = cfg.clone();
     bad_flight.max_in_flight = 0;

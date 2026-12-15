@@ -198,6 +198,8 @@ class EngineBuilder:
         cost_gate_enabled: bool = True,
         enable_cuda_graph: bool = True,
         cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
+        prefill_graph_buckets: tuple[int, ...] | list[int] = (),
+        enable_mixed_batch: bool = True,
         enable_overlap: bool = True,
     ) -> None:
         self.model = model
@@ -217,6 +219,8 @@ class EngineBuilder:
         self.cost_gate_enabled = bool(cost_gate_enabled)
         self.enable_cuda_graph = bool(enable_cuda_graph)
         self.cuda_graph_buckets = cuda_graph_buckets
+        self.prefill_graph_buckets = tuple(prefill_graph_buckets)
+        self.enable_mixed_batch = bool(enable_mixed_batch)
         self.enable_overlap = bool(enable_overlap)
 
     def _validate_pre_initialized_attention(
@@ -270,6 +274,22 @@ class EngineBuilder:
             raise ValueError("max_batch, max_seq_len, and max_prefill_tokens must be >= 1")
         if self.page_size < 1:
             raise ValueError(f"page_size must be >= 1, got {self.page_size}")
+        max_tokens = max(self.max_prefill_tokens, self.max_batch)
+        prefill_graph_buckets = self.prefill_graph_buckets if self.enable_cuda_graph else ()
+        if prefill_graph_buckets:
+            if any(
+                not isinstance(bucket, int) or not 1 <= bucket <= max_tokens
+                for bucket in prefill_graph_buckets
+            ):
+                raise ValueError(f"prefill graph buckets must be integers in [1, {max_tokens}]")
+            if (
+                self.parallel.mesh.world_size != 1
+                or self.model.device.type != "cuda"
+                or not callable(getattr(self.model, "capture_prefill_graphs", None))
+                or not callable(getattr(self.model, "forward_step_prefill_graph", None))
+            ):
+                raise ValueError("prefill graph buckets require a supported single-GPU CUDA model")
+            prefill_graph_buckets = tuple(sorted(set(prefill_graph_buckets)))
 
         supported_ps = getattr(self.attention, "supported_page_sizes", ())
         if self.page_size not in supported_ps:
@@ -348,7 +368,6 @@ class EngineBuilder:
             )
 
         # 4. Freeze PlanLayout & RuntimeConfig and initialize PlanRing
-        max_tokens = max(self.max_prefill_tokens, self.max_batch)
         max_page_updates = self.max_batch * max_pages_per_req
         layout = PlanLayoutSpec.new_core(
             layout_id=1,
@@ -437,6 +456,9 @@ class EngineBuilder:
         if hasattr(self.model, "allocate_scratch"):
             self.model.allocate_scratch(max_tokens)
 
+        if prefill_graph_buckets:
+            torch.cuda.empty_cache()
+            reserved_before_capture = torch.cuda.memory_reserved(device)
         executor = Executor(
             runtime_config=runtime_config,
             plan_ring=plan_ring,
@@ -447,7 +469,21 @@ class EngineBuilder:
             sampler=sampler,
             enable_cuda_graph=self.enable_cuda_graph,
             cuda_graph_buckets=self.cuda_graph_buckets,
+            prefill_graph_buckets=prefill_graph_buckets,
+            enable_mixed_batch=self.enable_mixed_batch and self.parallel.mesh.world_size == 1,
             enable_overlap=self.enable_overlap,
         )
+        if prefill_graph_buckets:
+            torch.cuda.empty_cache()
+            capture_bytes = max(0, torch.cuda.memory_reserved(device) - reserved_before_capture)
+            graph_workspace = kv_pool.vram_bytes + ws_bytes + capture_bytes
+            if (
+                graph_workspace > _SAFE_KV_WORKSPACE_CEILING_BYTES
+                or weight_bytes + graph_workspace > total_budget_bytes
+            ):
+                raise ValueError(
+                    f"CUDA graph capture reserved {capture_bytes / _GIB:.2f} GiB, "
+                    "exceeding the remaining VRAM budget"
+                )
         model_path = getattr(self.model, "model_path", None)
         return Engine(executor, model_path=str(model_path) if model_path is not None else None)

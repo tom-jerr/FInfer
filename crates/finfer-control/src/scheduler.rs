@@ -430,8 +430,13 @@ impl StepPlan<DraftPlan> {
         if self.token_ids.len() > config.layout.max_tokens as usize {
             return Err(ScheduleError::LayoutCapacityExceeded("token_ids"));
         }
-        if self.mode == StepMode::Prefill
-            && self.token_ids.len() > config.max_prefill_tokens as usize
+        if self
+            .entries
+            .iter()
+            .filter(|entry| entry.was_prefill)
+            .map(|entry| entry.q_len as usize)
+            .sum::<usize>()
+            > config.max_prefill_tokens as usize
         {
             return Err(ScheduleError::LayoutCapacityExceeded("max_prefill_tokens"));
         }
@@ -458,23 +463,23 @@ impl StepPlan<DraftPlan> {
                 return Err(ScheduleError::RequestInFlight(entry.handle));
             }
 
-            let state_ok = match self.mode {
-                StepMode::Prefill => {
-                    matches!(
-                        req.fsm.state(),
-                        RequestState::Queued | RequestState::Prefilling
-                    )
+            let state_ok = match (self.mode, entry.was_prefill) {
+                (StepMode::Prefill | StepMode::Mixed, true) => matches!(
+                    req.fsm.state(),
+                    RequestState::Queued | RequestState::Prefilling
+                ),
+                (StepMode::Decode | StepMode::Mixed, false) => {
+                    req.fsm.state() == RequestState::Decoding
                 }
-                StepMode::Decode => req.fsm.state() == RequestState::Decoding,
-                StepMode::Idle => false,
+                _ => false,
             };
             if !state_ok {
                 return Err(ScheduleError::Fsm(FsmError::InvalidTransition {
                     from: req.fsm.state(),
-                    event: match self.mode {
-                        StepMode::Prefill => FsmEvent::StartPrefill,
-                        StepMode::Decode => FsmEvent::StartDecode,
-                        StepMode::Idle => FsmEvent::Reject,
+                    event: if entry.was_prefill {
+                        FsmEvent::StartPrefill
+                    } else {
+                        FsmEvent::StartDecode
                     },
                 }));
             }
@@ -592,6 +597,7 @@ impl StepPlan<ReservedPlan> {
         let flags = match self.mode {
             StepMode::Prefill => PlanFlags::HAS_PREFILL,
             StepMode::Decode => PlanFlags::HAS_DECODE,
+            StepMode::Mixed => PlanFlags::HAS_PREFILL | PlanFlags::HAS_DECODE,
             StepMode::Idle => PlanFlags::IS_DUMMY,
         };
         let header = PlanHeader {
@@ -676,7 +682,6 @@ struct DeferredDecodeEntry {
 }
 
 /// Model- and backend-agnostic continuous batching scheduler.
-/// Always only prefill or only decode
 pub struct Scheduler<C: CachePort> {
     config: RuntimeConfig,
     cache: C,
@@ -870,6 +875,16 @@ impl<C: CachePort> Scheduler<C> {
         epoch: u64,
         ring_writer: &mut dyn PlanTarget,
     ) -> Result<Option<ScheduledStep>, ScheduleError> {
+        self.schedule_step_with_mixed(epoch, ring_writer, false)
+    }
+
+    /// Optionally packs prefill into spare capacity after scheduling ready decodes.
+    pub fn schedule_step_with_mixed(
+        &mut self,
+        epoch: u64,
+        ring_writer: &mut dyn PlanTarget,
+        allow_mixed: bool,
+    ) -> Result<Option<ScheduledStep>, ScheduleError> {
         let in_flight_count = self
             .in_flight
             .iter()
@@ -888,7 +903,28 @@ impl<C: CachePort> Scheduler<C> {
             return Ok(None);
         }
 
-        let prefer_decode = !decoding.is_empty() && self.last_step_mode == Some(StepMode::Prefill);
+        let has_prefill = !prefilling.is_empty() || !queued.is_empty();
+        let max_decode = (self.config.layout.max_batch as usize)
+            .min(MAX_STEP_BATCH)
+            .min(self.config.layout.max_tokens as usize);
+        if allow_mixed && has_prefill && !decoding.is_empty() && decoding.len() < max_decode {
+            if let Some(step) = self.try_schedule_prefill(
+                ring_slot,
+                epoch,
+                &prefilling,
+                &queued,
+                &decoding,
+                ring_writer,
+            )? {
+                return Ok(Some(step));
+            }
+        }
+
+        let prefer_decode = !decoding.is_empty()
+            && matches!(
+                self.last_step_mode,
+                Some(StepMode::Prefill | StepMode::Mixed)
+            );
 
         if prefer_decode {
             if let Some(step) =
@@ -897,16 +933,16 @@ impl<C: CachePort> Scheduler<C> {
                 return Ok(Some(step));
             }
             if let Some(step) =
-                self.try_schedule_prefill(ring_slot, epoch, &prefilling, &queued, ring_writer)?
+                self.try_schedule_prefill(ring_slot, epoch, &prefilling, &queued, &[], ring_writer)?
             {
                 return Ok(Some(step));
             }
             return Ok(None);
         }
 
-        if !prefilling.is_empty() || !queued.is_empty() {
+        if has_prefill {
             if let Some(step) =
-                self.try_schedule_prefill(ring_slot, epoch, &prefilling, &queued, ring_writer)?
+                self.try_schedule_prefill(ring_slot, epoch, &prefilling, &queued, &[], ring_writer)?
             {
                 return Ok(Some(step));
             }
@@ -1312,13 +1348,19 @@ impl<C: CachePort> Scheduler<C> {
         epoch: u64,
         prefilling: &[usize],
         queued: &[usize],
+        decoding: &[usize],
         ring_writer: &mut dyn PlanTarget,
     ) -> Result<Option<ScheduledStep>, ScheduleError> {
-        let max_reqs = (self.config.layout.max_batch as usize).min(MAX_STEP_BATCH);
+        let mode = if decoding.is_empty() {
+            StepMode::Prefill
+        } else {
+            StepMode::Mixed
+        };
+        let max_reqs = (self.config.layout.max_batch as usize).min(MAX_STEP_BATCH) - decoding.len();
         let token_cap = self
             .config
             .max_prefill_tokens
-            .min(self.config.layout.max_tokens);
+            .min(self.config.layout.max_tokens - decoding.len() as u32);
 
         let mut candidates: Vec<(usize, bool, u32)> = Vec::new();
         let mut all_tokens_buf = Vec::new();
@@ -1358,8 +1400,8 @@ impl<C: CachePort> Scheduler<C> {
         }
 
         while !candidates.is_empty() {
-            let mut draft =
-                StepPlan::<DraftPlan>::new(ring_slot, self.next_step_id, epoch, StepMode::Prefill);
+            let mut draft = StepPlan::<DraftPlan>::new(ring_slot, self.next_step_id, epoch, mode);
+            self.push_decode_entries(&mut draft, decoding);
             let mut remaining_tokens = token_cap;
 
             for &(idx, is_new, resume_pos) in &candidates {
@@ -1403,7 +1445,7 @@ impl<C: CachePort> Scheduler<C> {
                 remaining_tokens -= q_len;
             }
 
-            if draft.entries.is_empty() {
+            if draft.entries.len() == decoding.len() {
                 return Ok(None);
             }
 
@@ -1424,15 +1466,15 @@ impl<C: CachePort> Scheduler<C> {
                         req.fsm.transition(FsmEvent::Admit)?;
                         req.fsm.transition(FsmEvent::StartPrefill)?;
                     }
-                    self.commit_in_flight(
-                        ring_slot,
-                        scheduled.header.step_id,
-                        entries,
-                        StepMode::Prefill,
-                    );
+                    self.commit_in_flight(ring_slot, scheduled.header.step_id, entries, mode);
                     return Ok(Some(scheduled));
                 }
                 Err(ScheduleError::Cache(CacheError::OutOfMemory { .. })) => {
+                    // ponytail: shrink the prefill portion before falling back to pure steps.
+                    if mode == StepMode::Mixed {
+                        candidates.pop();
+                        continue;
+                    }
                     // 1. Drop trailing Queued (unadmitted) candidate first.
                     if candidates.last().is_some_and(|&(_, is_new, _)| is_new) {
                         candidates.pop();
@@ -1477,27 +1519,7 @@ impl<C: CachePort> Scheduler<C> {
         while !active.is_empty() {
             let mut draft =
                 StepPlan::<DraftPlan>::new(ring_slot, self.next_step_id, epoch, StepMode::Decode);
-            for &idx in &active {
-                let slot_rec = &self.slots[idx];
-                let req = slot_rec.request.as_ref().expect("decoding present");
-                let handle = SlotHandle::new(SlotId(idx as u32), slot_rec.gen);
-                let prev_seq_len = req.committed_len;
-                let new_seq_len = prev_seq_len + 1;
-                let last_tok = req.last_token();
-                draft.push_entry(
-                    SlotEntry {
-                        handle,
-                        req_id: req.req_id,
-                        was_prefill: false,
-                        q_len: 1,
-                        prev_seq_len,
-                        new_seq_len,
-                    },
-                    &[last_tok],
-                    false,
-                    None,
-                );
-            }
+            self.push_decode_entries(&mut draft, &active);
 
             let checked = draft.check(&self.config, &self.slots, &self.in_flight)?;
             match checked.reserve(&mut self.cache, &self.config) {
@@ -1537,6 +1559,30 @@ impl<C: CachePort> Scheduler<C> {
         }
 
         Ok(None)
+    }
+
+    fn push_decode_entries(&self, draft: &mut StepPlan<DraftPlan>, decoding: &[usize]) {
+        for &idx in decoding {
+            let slot_rec = &self.slots[idx];
+            let req = slot_rec.request.as_ref().expect("decoding present");
+            let handle = SlotHandle::new(SlotId(idx as u32), slot_rec.gen);
+            let prev_seq_len = req.committed_len;
+            let new_seq_len = prev_seq_len + 1;
+            let last_tok = req.last_token();
+            draft.push_entry(
+                SlotEntry {
+                    handle,
+                    req_id: req.req_id,
+                    was_prefill: false,
+                    q_len: 1,
+                    prev_seq_len,
+                    new_seq_len,
+                },
+                &[last_tok],
+                false,
+                None,
+            );
+        }
     }
 
     fn find_preemptable_victim_excluding(&self, keep: &[(usize, bool, u32)]) -> Option<SlotHandle> {

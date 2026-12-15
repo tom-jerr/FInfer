@@ -773,6 +773,102 @@ fn group_coordinator_epoch_and_idle_policies() {
 }
 
 #[test]
+fn colocated_decode_and_chunked_prefill_share_a_step() {
+    let mut config = test_config(4, 4, 1);
+    config.layout = PlanLayout::new_core(0, 4, 4, 64, 16);
+    let mut sched = Scheduler::new(config, MockCache::new(4, 16));
+    let mut target = RecordingTarget::new();
+    let decode = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![1, 2],
+            max_new_tokens: 4,
+            priority: 0,
+        })
+        .unwrap();
+    let first = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(first.header.step_id, &[3], 0).unwrap();
+    let prefill = sched
+        .submit(RequestInput {
+            req_id: ReqId(2),
+            prompt_tokens: vec![10, 11, 12, 13],
+            max_new_tokens: 2,
+            priority: 0,
+        })
+        .unwrap();
+
+    let step = sched
+        .schedule_step_with_mixed(0, &mut target, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.header.step_mode, StepMode::Mixed as u32);
+    assert_eq!(
+        step.header.plan_flags(),
+        PlanFlags::HAS_PREFILL | PlanFlags::HAS_DECODE
+    );
+    assert_eq!(target.last_req_slots, vec![decode.slot.0, prefill.slot.0]);
+    assert_eq!(target.last_q_lens, vec![1, 3]);
+    assert_eq!(target.last_token_ids, vec![3, 10, 11, 12]);
+    let out = sched
+        .complete_step(step.header.step_id, &[4, 99], 0b10)
+        .unwrap();
+    assert_eq!(out.emitted.len(), 1);
+    assert_eq!(out.emitted[0].token_id, 4);
+    assert_eq!(sched.request_state(prefill), Some(RequestState::Prefilling));
+
+    let tail = sched
+        .schedule_step_with_mixed(0, &mut target, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tail.header.step_mode, StepMode::Mixed as u32);
+    assert_eq!(target.last_q_lens, vec![1, 1]);
+    assert_eq!(target.last_token_ids, vec![4, 13]);
+    assert!(sched.complete_decode_deferred(tail.header.step_id).is_err());
+    let out = sched
+        .complete_step(tail.header.step_id, &[5, 14], 0)
+        .unwrap();
+    assert_eq!(
+        out.emitted.iter().map(|e| e.token_id).collect::<Vec<_>>(),
+        vec![5, 14]
+    );
+}
+
+#[test]
+fn mixed_reservation_failure_falls_back_to_decode_without_leaking() {
+    let mut sched = Scheduler::new(test_config(2, 4, 1), MockCache::new(4, 1));
+    let mut target = RecordingTarget::new();
+    let decode = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![1, 2],
+            max_new_tokens: 3,
+            priority: 0,
+        })
+        .unwrap();
+    let first = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(first.header.step_id, &[3], 0).unwrap();
+    let prefill = sched
+        .submit(RequestInput {
+            req_id: ReqId(2),
+            prompt_tokens: vec![10, 11, 12, 13],
+            max_new_tokens: 2,
+            priority: 0,
+        })
+        .unwrap();
+
+    let step = sched
+        .schedule_step_with_mixed(0, &mut target, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(target.write_count(), 2);
+    assert_eq!(step.header.step_mode, StepMode::Decode as u32);
+    assert_eq!(target.last_req_slots, vec![decode.slot.0]);
+    assert_eq!(sched.request_state(prefill), Some(RequestState::Queued));
+    assert_eq!(sched.cache().active_page_count(), 1);
+    assert_eq!(sched.cache().free_page_count(), 0);
+}
+
+#[test]
 fn chunked_prefill_decode_separation_and_ring_wraparound() {
     let cfg = test_config(4, 4, 1); // max_prefill_tokens = 4, max_in_flight = 1
     let cache = MockCache::new(4, 16);

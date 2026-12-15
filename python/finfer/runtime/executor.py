@@ -10,7 +10,7 @@ import torch
 from finfer import _finfer_core
 from finfer.runtime.kv_pool import KVPool
 from finfer.runtime.plan_ring import PlanRing
-from finfer.specs import RuntimeConfigSpec
+from finfer.specs import RuntimeConfigSpec, StepMode
 
 if TYPE_CHECKING:
     from finfer.adapters.base import AttentionAdapter, KVStoreAdapterProtocol
@@ -88,6 +88,8 @@ class Executor:
         sampler: SamplerAdapter,
         enable_cuda_graph: bool = True,
         cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
+        prefill_graph_buckets: tuple[int, ...] = (),
+        enable_mixed_batch: bool = False,
         enable_overlap: bool = True,
     ) -> None:
         self.runtime_config = runtime_config
@@ -97,6 +99,7 @@ class Executor:
         self.attention = attention
         self.kv_store = kv_store
         self.sampler = sampler
+        self.enable_mixed_batch = enable_mixed_batch
 
         self.core = _finfer_core.PyEngineCore(
             runtime_config.to_json(),
@@ -144,6 +147,12 @@ class Executor:
             and hasattr(attention, "prepare_graph_capture")
         ):
             self._capture_decode_graphs()
+
+        self._prefill_graphs = (
+            model.capture_prefill_graphs(prefill_graph_buckets)
+            if self.enable_cuda_graph and prefill_graph_buckets
+            else ()
+        )
 
         self.enable_overlap = bool(enable_overlap) and (
             kv_pool.device.type == "cuda"
@@ -206,7 +215,7 @@ class Executor:
     def _pick_decode_bucket(self, batch_size: int, plan_view) -> int | None:
         if (
             not self._decode_graphs
-            or not plan_view.is_decode
+            or plan_view.step_mode != StepMode.DECODE
             or batch_size <= 0
             or int(plan_view.num_tokens) != batch_size
         ):
@@ -495,7 +504,7 @@ class Executor:
             if not can_overlap:
                 return self._drain_pending_decode()
 
-            # Free ring slot & schedule decode step N+1 immediately while GPU finishes step N.
+            # Schedule only homogeneous steps while the previous decode token is still in flight.
             self.core.complete_decode_deferred(prev.step_id)
             hdr = self.core.schedule_step(int(epoch))
             if hdr is None:
@@ -554,7 +563,7 @@ class Executor:
             )
 
         # No pending decode yet: schedule a new step.
-        hdr = self.core.schedule_step(int(epoch))
+        hdr = self.core.schedule_step(int(epoch), allow_mixed=self.enable_mixed_batch)
         if hdr is None:
             return None
         ring_slot, _step_id, _step_mode, num_requests, _num_tokens, _npd, _nso = hdr
@@ -601,9 +610,7 @@ class Executor:
             logits = self._graph_logits[bucket][:num_requests]
         else:
             self.attention.prepare(plan_view, self.kv_pool)
-            logits = self.model.forward_step(
-                plan_view, self.kv_pool, self.attention, self.kv_store
-            )
+            logits = self._forward_step(plan_view)
 
         req_slots = plan_view.req_slots.tolist()
         req_gens = plan_view.req_generations.tolist()
@@ -623,12 +630,21 @@ class Executor:
             is_deferred=False,
         )
 
+    def _forward_step(self, plan_view) -> torch.Tensor:
+        if plan_view.is_prefill:
+            for graph in self._prefill_graphs:
+                if plan_view.num_tokens <= graph.input_ids.numel():
+                    return self.model.forward_step_prefill_graph(
+                        graph, plan_view, self.kv_pool, self.attention, self.kv_store
+                    )
+        return self.model.forward_step(plan_view, self.kv_pool, self.attention, self.kv_store)
+
     @torch.no_grad()
     def step_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:
         """Schedules, executes, samples, completes one step, and returns emitted tokens (or ``None`` if idle)."""
         if self._pending_decode is not None:
             return self._drain_pending_decode()
-        hdr = self.core.schedule_step(int(epoch))
+        hdr = self.core.schedule_step(int(epoch), allow_mixed=self.enable_mixed_batch)
         if hdr is None:
             return None
         ring_slot = hdr[0]
@@ -678,9 +694,7 @@ class Executor:
                 if hasattr(self.kv_store, "prepare"):
                     self.kv_store.prepare(plan_view, self.kv_pool)  # type: ignore[attr-defined]
                 self.attention.prepare(plan_view, self.kv_pool)
-                logits = self.model.forward_step(
-                    plan_view, self.kv_pool, self.attention, self.kv_store
-                )
+                logits = self._forward_step(plan_view)
                 seq_len = int(plan_view.seq_lens[0].item())
                 if seq_len >= len(prompt):
                     captured = logits[0].detach().clone()

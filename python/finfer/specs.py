@@ -27,6 +27,7 @@ class StepMode(IntEnum):
     IDLE = 0
     PREFILL = 1
     DECODE = 2
+    MIXED = 3
 
 
 class PlanFlags(IntFlag):

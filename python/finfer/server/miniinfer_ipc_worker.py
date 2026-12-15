@@ -277,6 +277,7 @@ def main() -> None:
     ap.add_argument("--dtype", default="bfloat16", choices=["auto", "bfloat16", "float16"])
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.80)
     ap.add_argument("--no-cuda-graph", action="store_true")
+    ap.add_argument("--prefill-graph-buckets", nargs="+", type=int, default=())
     ap.add_argument("--no-overlap", action="store_true")
     args = ap.parse_args()
 
@@ -297,6 +298,7 @@ def main() -> None:
         page_size=int(args.page_size),
         vram_budget_gb=vram_budget_gb,
         enable_cuda_graph=not args.no_cuda_graph,
+        prefill_graph_buckets=args.prefill_graph_buckets,
         enable_overlap=not args.no_overlap,
     ).build()
 

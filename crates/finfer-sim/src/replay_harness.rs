@@ -168,7 +168,7 @@ pub fn run_replay(
                     }
 
                     let duration_us = match sim_step.step_mode {
-                        StepMode::Prefill => {
+                        StepMode::Prefill | StepMode::Mixed => {
                             perf.predict_prefill_us(sim_step.num_tokens, sim_step.cached_tokens)
                         }
                         StepMode::Decode => {
