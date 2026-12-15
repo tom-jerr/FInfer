@@ -16,6 +16,25 @@ constexpr int kDecodeSubWarpsPerBlock = kDecodeWarpsPerBlock * kDecodeSubWarpsPe
 constexpr int kHeadDim = 128;
 constexpr float kLog2e = 1.4426950408889634f;
 
+__global__ void fp8_paged_kv_append_sm89_kernel(
+    const __nv_bfloat162* keys, const __nv_bfloat162* values,
+    uint16_t* cache, const int32_t* batch_indices, const int32_t* positions,
+    const int32_t* kv_indices, const int32_t* kv_indptr,
+    int head_pairs, int page_size, int scratch_page) {
+    const int row = blockIdx.x;
+    const int pos = positions[row];
+    const int page = kv_indices[kv_indptr[batch_indices[row]] + pos / page_size];
+    if (page == scratch_page) return;
+
+    const size_t page_pairs = static_cast<size_t>(page_size) * head_pairs;
+    const size_t dst = 2 * page_pairs * page + (pos % page_size) * head_pairs;
+    const size_t src = static_cast<size_t>(row) * head_pairs;
+    for (int i = threadIdx.x; i < head_pairs; i += blockDim.x) {
+        cache[dst + i] = __nv_fp8x2_e4m3(keys[src + i]).__x;
+        cache[dst + page_pairs + i] = __nv_fp8x2_e4m3(values[src + i]).__x;
+    }
+}
+
 // ============================================================================
 // Decode Attention: 8-thread subwarp x 128-bit uint4 loads, page-outer loop,
 // log2/exp2f online softmax, register-level cross-subwarp merge, and fused
@@ -45,6 +64,7 @@ __global__ void __launch_bounds__(kDecodeWarpsPerBlock * 32) fp8_paged_decode_sp
     const int lane = tid & 31;
     const int sub_id = lane >> 3;       // 0..3 within warp
     const int sub_lane = lane & 7;      // 0..7 within subwarp
+    const unsigned subwarp_mask = 0xFFu << (sub_id * 8);
     const int global_sw = tid >> 3;     // 0..15 across block
     const int d_base = sub_lane * 16;   // 16 elements per thread -> 8 * 16 = 128
 
@@ -131,9 +151,10 @@ __global__ void __launch_bounds__(kDecodeWarpsPerBlock * 32) fp8_paged_decode_sp
 #pragma unroll
             for (int g = 0; g < GQA_GROUP; ++g) {
                 float dot = dots[g];
+                // A partial last page may leave other subwarps inactive.
 #pragma unroll
                 for (int off = 4; off > 0; off >>= 1) {
-                    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+                    dot += __shfl_xor_sync(subwarp_mask, dot, off, 8);
                 }
                 const float m_new = fmaxf(m_reg[g], dot);
                 const float alpha = isfinite(m_reg[g]) ? exp2f(m_reg[g] - m_new) : 0.0f;
@@ -663,6 +684,19 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
 }
 
 }  // namespace
+
+extern "C" int finfer_adallm_fp8_paged_kv_append(
+    const void* keys, const void* values, void* cache,
+    const int32_t* batch_indices, const int32_t* positions,
+    const int32_t* kv_indices, const int32_t* kv_indptr,
+    int rows, int num_kv_heads, int page_size, int scratch_page, cudaStream_t stream) {
+    if (rows <= 0 || num_kv_heads <= 0 || page_size <= 0) return -1;
+    fp8_paged_kv_append_sm89_kernel<<<rows, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat162*>(keys), static_cast<const __nv_bfloat162*>(values),
+        static_cast<uint16_t*>(cache), batch_indices, positions, kv_indices, kv_indptr,
+        num_kv_heads * kHeadDim / 2, page_size, scratch_page);
+    return 0;
+}
 
 extern "C" int finfer_adallm_fp8_paged_decode_attention(
     const void* q_bf16,

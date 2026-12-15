@@ -6,6 +6,7 @@ import flashinfer
 import torch
 
 from finfer.adapters.base import PagedMetadataWorkspace
+from finfer.kernels.adallm.ops import fp8_paged_kv_append
 from finfer.runtime.kv_pool import KVPool
 from finfer.runtime.plan_ring import PlanView
 from finfer.specs import canonical_device
@@ -24,11 +25,13 @@ class KVStoreAdapter:
         max_tokens: int = 8192,
         max_pages_per_req: int = 512,
         device: str | torch.device = "cuda",
+        kv_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         self.rope_theta = float(rope_theta)
         self.rope_scale = float(rope_scale)
         self.rotary_dim = rotary_dim
         self.interleave = bool(interleave)
+        self._fp8_append = kv_dtype == torch.float8_e4m3fn
         self._meta = PagedMetadataWorkspace(
             max_batch=max_batch,
             max_pages=max_batch * max_pages_per_req + max_batch,
@@ -42,6 +45,10 @@ class KVStoreAdapter:
         self._prepared_pin_slot: int = 0
         self._prepared_for_graph: bool = False
         self._prepared_is_decode_fast: bool = False
+
+    @property
+    def metadata(self) -> PagedMetadataWorkspace:
+        return self._meta
 
     def apply_page_deltas(self, plan_view: PlanView, kv_pool: KVPool) -> None:
         """Updates ``kv_pool.page_table_gpu`` only when ``num_page_updates > 0``."""
@@ -222,14 +229,22 @@ class KVStoreAdapter:
             if use_full_indices
             else self._meta.kv_indices_gpu[: self._prepared_total_pages]
         )
+        cache = kv_pool.layer_kv(layer_idx)
+        kv_indptr = self._meta.kv_indptr_gpu[: batch_size + 1]
+        if self._fp8_append:
+            fp8_paged_kv_append(
+                k, v, cache, batch_indices_d, positions_d, kv_indices, kv_indptr,
+                scratch_page_id=kv_pool.scratch_page_id,
+            )
+            return
         flashinfer.page.append_paged_kv_cache(
             k if k.is_contiguous() else k.contiguous(),
             v if v.is_contiguous() else v.contiguous(),
             batch_indices_d,
             positions_d,
-            kv_pool.layer_kv(layer_idx),
+            cache,
             kv_indices,
-            self._meta.kv_indptr_gpu[: batch_size + 1],
+            kv_indptr,
             self._meta.kv_last_page_len_gpu[:batch_size],
             kv_layout="NHD",
         )

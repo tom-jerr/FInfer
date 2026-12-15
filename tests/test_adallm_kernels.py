@@ -38,7 +38,98 @@ def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("m", [1, 2, 4, 8, 16, 64, 256, 512])
+def test_native_fp8_kv_append_paged_and_graph_safe() -> None:
+    from finfer.kernels.adallm import fp8_paged_kv_append
+
+    torch.manual_seed(123)
+    device = "cuda"
+    keys = torch.randn(4, 2, 128, device=device, dtype=torch.bfloat16) * 200
+    values = -keys
+    cache = torch.zeros(4, 2, 16, 2, 128, device=device, dtype=torch.float8_e4m3fn)
+    batch = torch.tensor([0, 0, 1, 2], dtype=torch.int32, device=device)
+    positions = torch.tensor([15, 16, 2, 0], dtype=torch.int32, device=device)
+    indptr = torch.tensor([0, 2, 3, 4], dtype=torch.int32, device=device)
+    indices = torch.tensor([2, 0, 1, 3], dtype=torch.int32, device=device)
+
+    def append() -> None:
+        fp8_paged_kv_append(keys, values, cache, batch, positions, indices, indptr,
+                            scratch_page_id=3)
+
+    append()
+    before = torch.cuda.memory_allocated()
+    append()
+    assert torch.cuda.memory_allocated() == before
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        append()
+    cache.zero_()
+    before = torch.cuda.memory_allocated()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() == before
+
+    expected = torch.zeros_like(cache)
+    for i, (page, slot) in enumerate(((2, 15), (0, 0), (1, 2))):
+        expected[page, 0, slot].copy_(keys[i].clamp(-448, 448).to(cache.dtype))
+        expected[page, 1, slot].copy_(values[i].clamp(-448, 448).to(cache.dtype))
+    assert torch.equal(cache.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("shape", [(4, 2560), (96, 9728), (1328, 2560)])
+def test_native_dynamic_fp8_quantize_matches_reference(shape: tuple[int, int]) -> None:
+    from finfer.kernels.adallm.ops import quantize_fp8_e4m3_native
+
+    torch.manual_seed(37)
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    x[0, :4] = torch.tensor([0.0, -0.0, 1.0, -11.0], device=x.device)
+    actual, scale = quantize_fp8_e4m3_native(x)
+    expected, ref_scale = quantize_fp8_e4m3_per_tensor(x)
+    assert torch.equal(scale, ref_scale)
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    x.zero_()
+    actual, scale = quantize_fp8_e4m3_native(x)
+    expected, ref_scale = quantize_fp8_e4m3_per_tensor(x)
+    assert torch.equal(scale, ref_scale)
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_nvfp4_gemv_preserves_block_pair_accumulation() -> None:
+    # The small term survives only if the large terms cancel on the same lane.
+    x = torch.zeros((4, 1024), device="cuda")
+    x[:, 0] = 448
+    x[:, 16] = -448
+    x[:, 512] = 2**-9
+    packed = torch.zeros((1, 512), dtype=torch.uint8, device="cuda")
+    packed[0, 0] = packed[0, 8] = 7  # +6
+    packed[0, 256] = 1  # +0.5
+    scales = torch.ones((1, 64), device="cuda")
+    scales[:, :2] = 448
+    one = torch.ones((), device="cuda")
+    fp8 = torch.float8_e4m3fn
+    out = nvfp4_fp8_linear(x.to(fp8), one, packed, scales.to(fp8), one)
+    assert torch.equal(out, torch.full_like(out, 2**-10))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("m", [4, 8])
+def test_nvfp4_all_four_nibble_patterns(m: int) -> None:
+    # One-hot rows expose each decoded nibble. Scale 6 makes GEMM's /6 exact.
+    codes = torch.arange(65536, dtype=torch.int32, device="cuda")
+    packed = torch.zeros((65536, 32), dtype=torch.uint8, device="cuda")
+    packed[:, 0] = codes.to(torch.uint8)
+    packed[:, 1] = (codes >> 8).to(torch.uint8)
+    scales = torch.full((65536, 4), 6.0, device="cuda").to(torch.float8_e4m3fn)
+    one = torch.ones((), device="cuda")
+    x = torch.eye(m, 64, device="cuda").to(scales.dtype)
+    actual = nvfp4_fp8_linear(x, one, packed, scales, one)
+    expected = dequant_nvfp4_ref(packed, scales, one, dtype=torch.bfloat16)
+    assert torch.equal(actual, expected[:, :m].t())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 8, 16, 64, 256, 512])
 @pytest.mark.parametrize(
     "n,k",
     [
@@ -393,7 +484,7 @@ def test_adallm_nvfp4_from_packed_compressed_tensors_convention() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("batch_size,seq_len", [(1, 512), (4, 2048), (8, 2048)])
+@pytest.mark.parametrize("batch_size,seq_len", [(1, 1), (1, 512), (4, 2048), (4, 2053), (8, 2048)])
 def test_fp8_paged_decode_attention_gqa4_parity(batch_size: int, seq_len: int) -> None:
     torch.manual_seed(555 + batch_size + seq_len)
     num_qo_heads, num_kv_heads, head_dim, page_size = 32, 8, 128, 16
@@ -416,8 +507,10 @@ def test_fp8_paged_decode_attention_gqa4_parity(batch_size: int, seq_len: int) -
         pids = perm_pages[b * pages_per_req : (b + 1) * pages_per_req].to(torch.int64)
         k_q = (k_bf16[b].float() / k_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
         v_q = (v_bf16[b].float() / v_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        kv_cache_fp8[pids, 0] = k_q.view(pages_per_req, page_size, num_kv_heads, head_dim)
-        kv_cache_fp8[pids, 1] = v_q.view(pages_per_req, page_size, num_kv_heads, head_dim)
+        positions = torch.arange(seq_len, device="cuda")
+        pages = pids[positions // page_size]
+        kv_cache_fp8[pages, 0, positions % page_size] = k_q
+        kv_cache_fp8[pages, 1, positions % page_size] = v_q
 
     q = torch.randn((batch_size, num_qo_heads, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
     ws = FP8KVAttentionWorkspace(batch_size, num_qo_heads, num_kv_heads, head_dim=head_dim)
@@ -507,6 +600,8 @@ def test_fp8_paged_prefill_attention_gqa4_parity(batch_size: int, q_len: int, kv
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_qwen3_compressed_tensors_nvfp4_e2e_parity(tmp_path: Path) -> None:
+    from finfer.adapters.attention_adallm import AdaLLMFP8AttentionAdapter
+
     from safetensors.torch import save_file
     from finfer import EngineBuilder
     from finfer.models.qwen3 import Qwen3
@@ -617,6 +712,11 @@ def test_qwen3_compressed_tensors_nvfp4_e2e_parity(tmp_path: Path) -> None:
     ).build()
     e_nv_eager = None
     try:
+        assert isinstance(e_nv.executor.attention, AdaLLMFP8AttentionAdapter)
+        assert e_nv.executor.kv_pool.dtype == torch.float8_e4m3fn
+        kv_state = e_nv.executor.runtime_config.states[0].storage
+        assert kv_state.bytes_per_page == e_nv.executor.kv_pool.kv_cache[:, 0].numel()
+        assert e_bf.executor.kv_pool.dtype == torch.bfloat16
         prompt = [5, 17, 42, 99, 12]
         logits_nv = e_nv.forward_first_logits(prompt)
         logits_bf = e_bf.forward_first_logits(prompt)

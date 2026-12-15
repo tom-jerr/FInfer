@@ -39,6 +39,16 @@ def _load_lib() -> ctypes.CDLL:
     ]
     lib.finfer_adallm_nvfp4_fp8_linear.restype = ctypes.c_int
 
+    lib.finfer_adallm_fp8_activation_quantize.argtypes = (
+        [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_void_p]
+    )
+    lib.finfer_adallm_fp8_activation_quantize.restype = ctypes.c_int
+
+    lib.finfer_adallm_fp8_paged_kv_append.argtypes = (
+        [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+    )
+    lib.finfer_adallm_fp8_paged_kv_append.restype = ctypes.c_int
+
     lib.finfer_adallm_fp8_paged_decode_attention.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -116,6 +126,58 @@ def nvfp4_fp8_linear(
     if rc != 0:
         raise RuntimeError(f"finfer_adallm_nvfp4_fp8_linear failed with rc={rc}")
     return out
+
+
+def quantize_fp8_e4m3_native(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply the same dynamic per-tensor scale as the PyTorch reference."""
+    elements = x.numel()
+    if (
+        x.device.type != "cuda" or x.dtype != torch.bfloat16 or not x.is_contiguous()
+        or not elements or elements % 2 or x.data_ptr() % 4
+    ):
+        return quantize_fp8_e4m3_per_tensor(x)
+    out = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    workspace = torch.empty(2, dtype=torch.float32, device=x.device)
+    rc = _load_lib().finfer_adallm_fp8_activation_quantize(
+        x.data_ptr(), out.data_ptr(), workspace.data_ptr(), elements // 2,
+        torch.cuda.current_stream(x.device).cuda_stream,
+    )
+    if rc != 0:
+        raise RuntimeError(f"finfer_adallm_fp8_activation_quantize failed with rc={rc}")
+    return out, workspace[0]
+
+
+def fp8_paged_kv_append(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cache: torch.Tensor,
+    batch_indices: torch.Tensor,
+    positions: torch.Tensor,
+    kv_indices: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    *,
+    scratch_page_id: int = -1,
+) -> None:
+    """Append contiguous BF16 K/V as saturating E4M3 in NHD layout, with unit scales."""
+    rows, heads, dim = k.shape
+    if (
+        dim != 128 or k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16
+        or v.shape != k.shape or not k.is_contiguous() or not v.is_contiguous()
+        or cache.dtype != torch.float8_e4m3fn or not cache.is_contiguous()
+        or cache.ndim != 5 or cache.shape[1] != 2 or cache.shape[-2:] != (heads, dim)
+        or k.data_ptr() % 4 or v.data_ptr() % 4 or cache.data_ptr() % 2
+    ):
+        raise ValueError("AdaLLM KV append requires aligned BF16 inputs and FP8 NHD pages with head_dim=128")
+    if rows == 0:
+        return
+
+    rc = _load_lib().finfer_adallm_fp8_paged_kv_append(
+        k.data_ptr(), v.data_ptr(), cache.data_ptr(), batch_indices.data_ptr(), positions.data_ptr(),
+        kv_indices.data_ptr(), kv_indptr.data_ptr(), rows, heads, cache.shape[2], scratch_page_id,
+        torch.cuda.current_stream(k.device).cuda_stream,
+    )
+    if rc != 0:
+        raise RuntimeError(f"finfer_adallm_fp8_paged_kv_append failed with rc={rc}")
 
 
 class FP8KVAttentionWorkspace:
@@ -315,7 +377,7 @@ class AdaLLMNVFP4LinearAdapter(nn.Module):
         if self.static_act_scale is not None:
             x_fp8, x_scale = cutedsl_fp8_quantize(x_2d, self.static_act_scale)
         else:
-            x_fp8, x_scale = quantize_fp8_e4m3_per_tensor(x_2d)
+            x_fp8, x_scale = quantize_fp8_e4m3_native(x_2d)
         out = nvfp4_fp8_linear(x_fp8, x_scale, self.w_packed, self.w_scale, self.w_gscale)
         if self.bias is not None:
             out = out + self.bias
@@ -328,6 +390,7 @@ __all__ = [
     "cutedsl_fp8_kv_append",
     "cutedsl_fp8_quantize",
     "fp8_paged_decode_attention",
+    "fp8_paged_kv_append",
     "fp8_paged_prefill_attention",
     "nvfp4_fp8_linear",
 ]

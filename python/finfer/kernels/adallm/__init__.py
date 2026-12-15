@@ -5,6 +5,7 @@ from finfer.kernels.adallm.ops import (
     AdaLLMNVFP4LinearAdapter,
     FP8KVAttentionWorkspace,
     fp8_paged_decode_attention,
+    fp8_paged_kv_append,
     fp8_paged_prefill_attention,
     nvfp4_fp8_linear,
 )
@@ -21,6 +22,7 @@ __all__ = [
     "cutedsl_fp8_quantize",
     "dequant_nvfp4_ref",
     "fp8_paged_decode_attention",
+    "fp8_paged_kv_append",
     "fp8_paged_prefill_attention",
     "nvfp4_fp8_linear",
     "pack_nvfp4_weights",
