@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import sys
+from types import SimpleNamespace
 
 _PYTHON_ROOT = str(Path(__file__).resolve().parents[1] / "python")
 if _PYTHON_ROOT not in sys.path:
@@ -15,6 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from finfer import DSparkConfig, DSparkDraftModel, EngineBuilder, KVPool, Qwen3
+from finfer.speculative import DSparkRunner, TokenBlock, finalize_tokens, greedy_accept
 
 _QWEN3_06B = "/home/lzy/models/Qwen3-0.6B"
 _DSPARK_4B = "/home/lzy/models/Qwen3-4B-DSpark-block7"
@@ -473,3 +475,237 @@ def test_dspark_real_config() -> None:
     assert cfg.target_layer_ids == (1, 9, 17, 25, 33)
     assert cfg.markov_rank == 256
     assert cfg.mask_token_id == 151669
+
+
+def test_greedy_accept_counts_and_bonus() -> None:
+    draft = torch.tensor([[3, 4, 5], [7, 8, 9]], dtype=torch.long)
+    logits = torch.full((2, 4, 10), -10.0)
+    for row, tok in enumerate([3, 4, 9, 2]):
+        logits[0, row, tok] = 10.0
+    for row, tok in enumerate([7, 8, 9, 6]):
+        logits[1, row, tok] = 10.0
+    counts, bonus = greedy_accept(draft, logits)
+    assert counts.tolist() == [2, 3]
+    assert bonus.tolist() == [9, 6]
+
+
+def test_finalize_tokens_eos_length_and_zero_accept() -> None:
+    blocks = finalize_tokens(
+        draft_tokens=[[3, 4, 5], [7, 8, 9]],
+        accepted_counts=[2, 3],
+        bonus=[6, 6],
+        remaining_new_tokens=[10, 2],
+        eos_token_ids=frozenset({4}),
+    )
+    assert blocks[0].tokens == [3, 4]
+    assert blocks[0].stop is True
+    assert blocks[1].tokens == [7, 8]
+    assert blocks[1].stop is True
+
+    blocks = finalize_tokens(
+        draft_tokens=[[3, 4, 5]],
+        accepted_counts=[0],
+        bonus=[9],
+        remaining_new_tokens=[8],
+        eos_token_ids=frozenset(),
+    )
+    assert blocks[0].tokens == [9]
+    assert blocks[0].stop is False
+
+    with pytest.raises(ValueError):
+        finalize_tokens([[1]], [1], [2], [0], frozenset())
+
+
+class _RecordingDraft:
+    verify_width = 3
+    target_layer_ids = (0, 1)
+
+    def __init__(self, draft_tokens: torch.Tensor) -> None:
+        self._draft_tokens = draft_tokens
+        self.block_args: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self.kv_writes: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    def forward_block_hidden(
+        self, anchor_tokens, context_lens, req_slots, page_table_gpu, draft_kv_pool
+    ) -> torch.Tensor:
+        self.block_args = (
+            anchor_tokens.clone(),
+            context_lens.clone(),
+            req_slots.clone(),
+        )
+        return torch.zeros(
+            (int(anchor_tokens.shape[0]), self.verify_width - 1, 4),
+            device=anchor_tokens.device,
+        )
+
+    def compute_base_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        return torch.zeros(
+            (int(hidden.shape[0]), int(hidden.shape[1]), 8), device=hidden.device
+        )
+
+    def sample_markov_greedy(self, anchor_tokens, base_logits) -> torch.Tensor:
+        return self._draft_tokens.to(device=base_logits.device, dtype=torch.long)
+
+    def write_context_kv(
+        self, packed_aux, positions, req_slots, page_table_gpu, draft_kv_pool
+    ) -> None:
+        self.kv_writes.append(
+            (packed_aux.clone(), positions.clone(), req_slots.clone())
+        )
+
+
+class _RecordingTarget:
+    def __init__(self, logits: torch.Tensor, aux: torch.Tensor) -> None:
+        self._logits = logits
+        self._aux = aux
+        self.last_input_ids: torch.Tensor | None = None
+        self.last_aux_layer_ids: tuple[int, ...] | None = None
+        self.last_return_all_logits: bool | None = None
+
+    def forward_step_with_hidden(
+        self,
+        plan_view,
+        kv_pool,
+        attention_adapter,
+        kv_store_adapter,
+        aux_layer_ids,
+        *,
+        input_ids=None,
+        return_all_logits=False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.last_input_ids = input_ids.clone()
+        self.last_aux_layer_ids = tuple(aux_layer_ids)
+        self.last_return_all_logits = bool(return_all_logits)
+        return self._logits, self._aux
+
+
+class _FakePool:
+    def __init__(self) -> None:
+        self.device = torch.device("cpu")
+        self.page_table_gpu = torch.zeros((2, 8), dtype=torch.int32)
+
+
+def _plan_view(
+    *,
+    token_ids: list[int],
+    seq_lens: list[int],
+    req_slots: list[int],
+    q_lens: list[int] | None = None,
+) -> SimpleNamespace:
+    batch = len(seq_lens)
+    if q_lens is None:
+        assert len(token_ids) % batch == 0
+        q_lens = [len(token_ids) // batch] * batch
+    return SimpleNamespace(
+        num_requests=batch,
+        num_tokens=len(token_ids),
+        token_ids=torch.tensor(token_ids, dtype=torch.int32),
+        q_lens=torch.tensor(q_lens, dtype=torch.int32),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+        req_slots=torch.tensor(req_slots, dtype=torch.int32),
+    )
+
+
+def _runner(
+    draft: _RecordingDraft,
+    target: _RecordingTarget,
+    *,
+    eos_token_ids: frozenset[int] = frozenset(),
+) -> tuple[DSparkRunner, _FakePool, _FakePool]:
+    target_pool = _FakePool()
+    draft_pool = _FakePool()
+    runner = DSparkRunner(
+        target_model=target,
+        draft_model=draft,
+        target_kv_pool=target_pool,
+        draft_kv_pool=draft_pool,
+        target_attention=object(),
+        target_kv_store=object(),
+        eos_token_ids=eos_token_ids,
+    )
+    return runner, target_pool, draft_pool
+
+
+def test_dspark_runner_decode_step_reads_anchor_offsets_and_injects_committed_rows() -> None:
+    draft = _RecordingDraft(torch.tensor([[3, 4], [7, 8]], dtype=torch.long))
+    logits = torch.full((2, 3, 6), -10.0)
+    for row, tok in enumerate([3, 4, 5]):
+        logits[0, row, tok] = 10.0
+    logits[1, 0, 1] = 10.0
+    aux = torch.arange(6 * 4, dtype=torch.float32).reshape(6, 4)
+    target = _RecordingTarget(logits.reshape(6, 6), aux)
+    runner, _, _ = _runner(draft, target)
+    assert runner.verify_width == 3
+    assert runner.target_layer_ids == (0, 1)
+
+    plan = _plan_view(
+        token_ids=[10, 99, 99, 20, 99, 99],
+        seq_lens=[7, 5],
+        req_slots=[0, 1],
+    )
+    blocks = runner.decode_step(plan, [10, 10])
+    assert all(isinstance(block, TokenBlock) for block in blocks)
+    assert [block.tokens for block in blocks] == [[3, 4, 5], [1]]
+    assert [block.stop for block in blocks] == [False, False]
+
+    assert draft.block_args is not None
+    anchors, context_lens, req_slots = draft.block_args
+    assert anchors.tolist() == [10, 20]
+    assert context_lens.tolist() == [4, 2]
+    assert req_slots.tolist() == [0, 1]
+    assert target.last_input_ids is not None
+    assert target.last_input_ids.tolist() == [10, 3, 4, 20, 7, 8]
+    assert target.last_aux_layer_ids == (0, 1)
+    assert target.last_return_all_logits is True
+
+    assert len(draft.kv_writes) == 1
+    packed, positions, slots = draft.kv_writes[0]
+    assert torch.equal(packed, aux[[0, 1, 2, 3]])
+    assert positions.tolist() == [4, 5, 6, 2]
+    assert slots.tolist() == [0, 0, 0, 1]
+
+
+def test_dspark_runner_skips_kv_injection_for_stopped_requests() -> None:
+    draft = _RecordingDraft(torch.tensor([[3, 4], [7, 8]], dtype=torch.long))
+    logits = torch.full((2, 3, 6), -10.0)
+    for row, tok in enumerate([3, 4, 5]):
+        logits[0, row, tok] = 10.0
+    logits[1, 0, 1] = 10.0
+    aux = torch.arange(6 * 4, dtype=torch.float32).reshape(6, 4)
+    target = _RecordingTarget(logits.reshape(6, 6), aux)
+    runner, _, _ = _runner(draft, target, eos_token_ids=frozenset({4}))
+
+    plan = _plan_view(
+        token_ids=[10, 99, 99, 20, 99, 99],
+        seq_lens=[7, 5],
+        req_slots=[0, 1],
+    )
+    blocks = runner.decode_step(plan, [10, 10])
+    assert [block.tokens for block in blocks] == [[3, 4], [1]]
+    assert [block.stop for block in blocks] == [True, False]
+
+    assert len(draft.kv_writes) == 1
+    packed, positions, slots = draft.kv_writes[0]
+    assert torch.equal(packed, aux[[3]])
+    assert positions.tolist() == [2]
+    assert slots.tolist() == [1]
+
+
+def test_dspark_runner_inject_prefill_writes_chunk_positions_and_slots() -> None:
+    draft = _RecordingDraft(torch.zeros((2, 2), dtype=torch.long))
+    target = _RecordingTarget(torch.zeros(1), torch.zeros(1))
+    runner, _, _ = _runner(draft, target)
+    aux = torch.arange(5 * 4, dtype=torch.float32).reshape(5, 4)
+    plan = _plan_view(
+        token_ids=[1, 2, 3, 4, 5],
+        q_lens=[2, 3],
+        seq_lens=[5, 7],
+        req_slots=[0, 1],
+    )
+    runner.inject_prefill(plan, aux)
+
+    assert len(draft.kv_writes) == 1
+    packed, positions, slots = draft.kv_writes[0]
+    assert torch.equal(packed, aux)
+    assert positions.tolist() == [3, 4, 4, 5, 6]
+    assert slots.tolist() == [0, 0, 1, 1, 1]
