@@ -295,6 +295,11 @@ class EngineBuilder:
             self.prefill_graph_buckets = ()
 
     def _validate_draft_model(self, draft_model: Any) -> None:
+        if self.parallel.mesh.world_size != 1:
+            raise ValueError(
+                "DSpark draft_model Phase 1 requires a single-GPU parallel strategy "
+                f"(world_size=1), got world_size={self.parallel.mesh.world_size}"
+            )
         for attr in _DRAFT_REQUIRED_ATTRS:
             if not hasattr(draft_model, attr):
                 raise ValueError(f"draft model missing required attribute '{attr}'")
@@ -309,6 +314,12 @@ class EngineBuilder:
 
         cfg = self.model.config
         dcfg = draft_model.config
+        if not hasattr(dcfg, "num_hidden_layers"):
+            raise ValueError("draft config missing required field 'num_hidden_layers'")
+        if int(dcfg.num_hidden_layers) <= 0:
+            raise ValueError(
+                f"draft config num_hidden_layers must be > 0, got {dcfg.num_hidden_layers}"
+            )
         for field in ("hidden_size", "vocab_size"):
             if not hasattr(dcfg, field):
                 raise ValueError(f"draft config missing required field '{field}'")
@@ -480,6 +491,11 @@ class EngineBuilder:
         local_qo_heads = cfg.num_attention_heads // tp_size
         local_kv_heads = cfg.num_key_value_heads // tp_size
         max_pages_per_req = (self.max_seq_len + self.page_size - 1) // self.page_size
+        if draft_model is not None:
+            # Decode reserves committed_len + verify_width tokens and committed_len <= max_seq_len - 1.
+            max_pages_per_req = (
+                self.max_seq_len + verify_width - 1 + self.page_size - 1
+            ) // self.page_size
         ada_attention = self.attention if isinstance(self.attention, AdaLLMFP8AttentionAdapter) else None
         kv_dtype = ada_attention.kv_dtype if ada_attention is not None else self.model.dtype
         kv_dtype_bytes = torch.empty((), dtype=kv_dtype).element_size()
@@ -786,6 +802,7 @@ class EngineBuilder:
             enable_mixed_batch=self.enable_mixed_batch and self.parallel.mesh.world_size == 1,
             enable_overlap=self.enable_overlap,
             spec_runner=spec_runner,
+            max_seq_len=self.max_seq_len if draft_model is not None else None,
         )
         reserved_after_capture = torch.cuda.memory_reserved(device)
         capture_bytes = max(0, reserved_after_capture - reserved_before_capture)

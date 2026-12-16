@@ -56,6 +56,7 @@ def finalize_tokens(
     bonus: list[int],
     remaining_new_tokens: list[int],
     eos_token_ids: frozenset[int],
+    ignore_eos: list[bool] | None = None,
 ) -> list[TokenBlock]:
     """Builds emitted token blocks, truncating at EOS inclusive or remaining length."""
     count = len(draft_tokens)
@@ -63,6 +64,12 @@ def finalize_tokens(
         len(accepted_counts) == len(bonus) == len(remaining_new_tokens) == count
     ):
         raise ValueError("draft_tokens, accepted_counts, bonus, and remaining lengths differ")
+    if ignore_eos is None:
+        ignore_flags = [False] * count
+    else:
+        if len(ignore_eos) != count:
+            raise ValueError("ignore_eos length must match draft_tokens")
+        ignore_flags = [bool(flag) for flag in ignore_eos]
 
     blocks: list[TokenBlock] = []
     for i in range(count):
@@ -81,11 +88,12 @@ def finalize_tokens(
         if len(emitted) > remaining:
             emitted = emitted[:remaining]
             stop = True
-        for j, tok in enumerate(emitted):
-            if tok in eos_token_ids:
-                emitted = emitted[: j + 1]
-                stop = True
-                break
+        if not ignore_flags[i]:
+            for j, tok in enumerate(emitted):
+                if tok in eos_token_ids:
+                    emitted = emitted[: j + 1]
+                    stop = True
+                    break
         blocks.append(TokenBlock(tokens=emitted, stop=stop))
     return blocks
 
@@ -153,12 +161,19 @@ class DSparkRunner:
 
     @torch.no_grad()
     def decode_step(
-        self, plan_view: PlanView, remaining_new_tokens: list[int]
+        self,
+        plan_view: PlanView,
+        remaining_new_tokens: list[int],
+        ignore_eos: list[bool] | None = None,
     ) -> list[TokenBlock]:
         """Drafts a block, verifies against target KV, and commits context KV rows."""
         batch = int(plan_view.num_requests)
         if batch == 0:
             return []
+        if ignore_eos is not None and len(ignore_eos) != batch:
+            raise ValueError(
+                f"ignore_eos length {len(ignore_eos)} != num_requests {batch}"
+            )
         width = self.verify_width
         gamma = width - 1
         device = self.draft_kv_pool.device
@@ -218,6 +233,7 @@ class DSparkRunner:
             bonus.tolist(),
             remaining_new_tokens,
             self.eos_token_ids,
+            ignore_eos=ignore_eos,
         )
 
         # ponytail: eager host readback and row gather in Phase 1; Phase 2 keeps
@@ -227,9 +243,9 @@ class DSparkRunner:
         inject_slots: list[int] = []
         context_lens_list = context_lens_cpu.tolist()
         req_slots_list = plan_view.req_slots.tolist()
+        # Inject every committed target row, including stopped requests, so prefix-cache
+        # reuse never observes stale draft context KV.
         for i, block in enumerate(blocks):
-            if block.stop:
-                continue
             n = len(block.tokens)
             if n == 0:
                 continue

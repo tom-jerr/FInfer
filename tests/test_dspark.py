@@ -19,8 +19,10 @@ from finfer import (
     DSparkConfig,
     DSparkDraftModel,
     EngineBuilder,
+    Executor,
     KVPool,
     Qwen3,
+    TensorParallel,
     TorchRefAttention,
 )
 from finfer.speculative import DSparkRunner, TokenBlock, finalize_tokens, greedy_accept
@@ -455,6 +457,29 @@ def test_dspark_block_forward_masks_per_request_context_len(
         )
 
 
+def test_dspark_context_writes_reject_out_of_capacity_positions(tmp_path: Path) -> None:
+    draft = _tiny_draft_with_shared(tmp_path / "dspark")
+    pool = _tiny_kv_pool()  # 8 pages * page_size 4 = 32 token capacity
+    packed = torch.randn(1, 32, dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="capacity"):
+        draft.write_context_kv(
+            packed,
+            torch.tensor([32], dtype=torch.long),
+            torch.tensor([0], dtype=torch.long),
+            pool.page_table_gpu,
+            pool,
+        )
+    with pytest.raises(ValueError, match="capacity"):
+        draft.forward_block_hidden(
+            anchor_tokens=torch.tensor([5]),
+            context_lens=torch.tensor([30]),  # 30 + gamma(3) = 33 > 32
+            req_slots=torch.tensor([0]),
+            page_table_gpu=pool.page_table_gpu,
+            draft_kv_pool=pool,
+        )
+
+
 def test_dspark_markov_greedy_sampling(tmp_path: Path) -> None:
     draft = _tiny_draft_with_shared(tmp_path / "dspark")
     g = torch.Generator().manual_seed(11)
@@ -523,6 +548,58 @@ def test_finalize_tokens_eos_length_and_zero_accept() -> None:
 
     with pytest.raises(ValueError):
         finalize_tokens([[1]], [1], [2], [0], frozenset())
+
+
+def test_finalize_tokens_respects_ignore_eos() -> None:
+    common = dict(
+        draft_tokens=[[3, 4, 5]],
+        accepted_counts=[2],
+        bonus=[9],
+        remaining_new_tokens=[10],
+        eos_token_ids=frozenset({4}),
+    )
+    blocks = finalize_tokens(**common, ignore_eos=[False])
+    assert blocks[0].tokens == [3, 4]
+    assert blocks[0].stop is True
+    blocks = finalize_tokens(**common, ignore_eos=[True])
+    assert blocks[0].tokens == [3, 4, 9]
+    assert blocks[0].stop is False
+
+    # Bonus token hitting EOS is also ignored when ignore_eos is set.
+    blocks = finalize_tokens(
+        draft_tokens=[[3]],
+        accepted_counts=[0],
+        bonus=[9],
+        remaining_new_tokens=[10],
+        eos_token_ids=frozenset({9}),
+        ignore_eos=[True],
+    )
+    assert blocks[0].tokens == [9]
+    assert blocks[0].stop is False
+    blocks = finalize_tokens(
+        draft_tokens=[[3]],
+        accepted_counts=[0],
+        bonus=[9],
+        remaining_new_tokens=[10],
+        eos_token_ids=frozenset({9}),
+    )
+    assert blocks[0].tokens == [9]
+    assert blocks[0].stop is True
+
+    # ignore_eos does not bypass the remaining-token length cap.
+    blocks = finalize_tokens(
+        draft_tokens=[[3, 4, 5]],
+        accepted_counts=[2],
+        bonus=[9],
+        remaining_new_tokens=[1],
+        eos_token_ids=frozenset(),
+        ignore_eos=[True],
+    )
+    assert blocks[0].tokens == [3]
+    assert blocks[0].stop is True
+
+    with pytest.raises(ValueError):
+        finalize_tokens([[1]], [0], [2], [5], frozenset(), ignore_eos=[False, True])
 
 
 class _RecordingDraft:
@@ -674,7 +751,7 @@ def test_dspark_runner_decode_step_reads_anchor_offsets_and_injects_committed_ro
     assert slots.tolist() == [0, 0, 0, 1]
 
 
-def test_dspark_runner_skips_kv_injection_for_stopped_requests() -> None:
+def test_dspark_runner_injects_kv_for_stopped_requests() -> None:
     draft = _RecordingDraft(torch.tensor([[3, 4], [7, 8]], dtype=torch.long))
     logits = torch.full((2, 3, 6), -10.0)
     for row, tok in enumerate([3, 4, 5]):
@@ -695,9 +772,36 @@ def test_dspark_runner_skips_kv_injection_for_stopped_requests() -> None:
 
     assert len(draft.kv_writes) == 1
     packed, positions, slots = draft.kv_writes[0]
-    assert torch.equal(packed, aux[[3]])
-    assert positions.tolist() == [2]
-    assert slots.tolist() == [1]
+    assert torch.equal(packed, aux[[0, 1, 3]])
+    assert positions.tolist() == [4, 5, 2]
+    assert slots.tolist() == [0, 0, 1]
+
+
+def test_dspark_runner_decode_step_threads_ignore_eos() -> None:
+    draft = _RecordingDraft(torch.tensor([[3, 4], [7, 8]], dtype=torch.long))
+    logits = torch.full((2, 3, 6), -10.0)
+    for row, tok in enumerate([3, 4, 5]):
+        logits[0, row, tok] = 10.0
+    logits[1, 0, 1] = 10.0
+    aux = torch.arange(6 * 4, dtype=torch.float32).reshape(6, 4)
+    target = _RecordingTarget(logits.reshape(6, 6), aux)
+    runner, _, _ = _runner(draft, target, eos_token_ids=frozenset({4, 1}))
+
+    plan = _plan_view(
+        token_ids=[10, 99, 99, 20, 99, 99],
+        seq_lens=[7, 5],
+        req_slots=[0, 1],
+    )
+    blocks = runner.decode_step(plan, [10, 10], ignore_eos=[True, False])
+    assert [block.tokens for block in blocks] == [[3, 4, 5], [1]]
+    assert [block.stop for block in blocks] == [False, True]
+    packed, positions, slots = draft.kv_writes[0]
+    assert torch.equal(packed, aux[[0, 1, 2, 3]])
+    assert positions.tolist() == [4, 5, 6, 2]
+    assert slots.tolist() == [0, 0, 0, 1]
+
+    with pytest.raises(ValueError, match="ignore_eos"):
+        runner.decode_step(plan, [10, 10], ignore_eos=[True])
 
 
 def test_dspark_runner_inject_prefill_writes_chunk_positions_and_slots() -> None:
@@ -771,6 +875,119 @@ def test_builder_counts_draft_weight_in_vram_budget() -> None:
             attention=TorchRefAttention(),
         ).build()
     assert _HugeDraftStub.load_called is False
+
+
+def _matching_draft_config(**overrides: object) -> SimpleNamespace:
+    values: dict[str, object] = dict(
+        hidden_size=1024,
+        vocab_size=151936,
+        num_hidden_layers=1,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=128,
+        rms_norm_eps=1e-6,
+        rope_theta=1_000_000.0,
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+class _SmallDraftStub:
+    verify_width = 8
+    target_layer_ids = (0,)
+    config = _matching_draft_config()
+
+    def estimate_weight_bytes(self) -> int:
+        return 1024 * 1024
+
+    def kv_bytes_per_token(self) -> int:
+        return 2 * 8 * 128 * 2
+
+    def load_weights(self, *args, **kwargs) -> None:
+        pass
+
+    def attach_shared_modules(self, *args, **kwargs) -> None:
+        pass
+
+
+@pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")
+def test_builder_draft_page_table_includes_verify_window_slack(monkeypatch) -> None:
+    model = Qwen3(_QWEN3_06B, device="cpu")
+    monkeypatch.setattr(model, "load_weights", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *args, **kwargs: 0)
+    engine = EngineBuilder(
+        model=model,
+        draft_model=_SmallDraftStub(),
+        attention=TorchRefAttention(),
+        max_batch=2,
+        max_seq_len=64,
+        max_prefill_tokens=32,
+        page_size=16,
+    ).build()
+    try:
+        ex = engine.executor
+        expected_pages = (64 + 8 - 1 + 16 - 1) // 16
+        assert expected_pages == 5
+        assert ex.kv_pool.max_pages_per_req == expected_pages
+        assert ex.spec_runner.draft_kv_pool.max_pages_per_req == expected_pages
+        assert tuple(ex.kv_pool.page_table_gpu.shape) == (2, expected_pages)
+        assert tuple(ex.spec_runner.draft_kv_pool.page_table_gpu.shape) == (
+            2,
+            expected_pages,
+        )
+        assert ex.runtime_config.layout.max_page_updates == 2 * expected_pages
+        assert ex._max_seq_len == 64
+        ex.submit([1, 2, 3], max_new_tokens=61, temperature=0.0)
+        with pytest.raises(ValueError, match="max_seq_len"):
+            ex.submit([1, 2, 3], max_new_tokens=62, temperature=0.0)
+    finally:
+        engine.close()
+
+
+@pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")
+def test_builder_rejects_draft_missing_or_zero_num_hidden_layers() -> None:
+    model = Qwen3(_QWEN3_06B, device="cpu")
+    missing_cfg = _matching_draft_config()
+    del missing_cfg.num_hidden_layers
+    for bad_cfg in (missing_cfg, _matching_draft_config(num_hidden_layers=0)):
+        bad_draft = _SmallDraftStub()
+        bad_draft.config = bad_cfg
+        with pytest.raises(ValueError, match="num_hidden_layers"):
+            EngineBuilder(
+                model=model,
+                draft_model=bad_draft,
+                attention=TorchRefAttention(),
+            ).build()
+
+
+@pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")
+def test_builder_rejects_multi_gpu_draft_model() -> None:
+    model = Qwen3(_QWEN3_06B, device="cpu")
+    with pytest.raises(ValueError, match="single-GPU|world_size"):
+        EngineBuilder(
+            model=model,
+            draft_model=_SmallDraftStub(),
+            parallel=TensorParallel(tp=2, rank=0),
+            attention=TorchRefAttention(),
+        ).build()
+
+
+def test_executor_rejects_spec_runner_with_overlap_or_mixed_batch() -> None:
+    dummy = object()
+    base = dict(
+        runtime_config=dummy,
+        plan_ring=dummy,
+        kv_pool=dummy,
+        model=dummy,
+        attention=dummy,
+        kv_store=dummy,
+        sampler=dummy,
+        spec_runner=dummy,
+    )
+    with pytest.raises(ValueError, match="enable_overlap=False"):
+        Executor(**base, enable_overlap=True, enable_mixed_batch=False)
+    with pytest.raises(ValueError, match="enable_mixed_batch=False"):
+        Executor(**base, enable_overlap=False, enable_mixed_batch=True)
 
 
 @pytest.mark.skipif(

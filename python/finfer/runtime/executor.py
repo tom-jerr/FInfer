@@ -103,9 +103,12 @@ class Executor:
         enable_mixed_batch: bool = False,
         enable_overlap: bool = True,
         spec_runner: DSparkRunner | None = None,
+        max_seq_len: int | None = None,
     ) -> None:
         if spec_runner is not None and enable_overlap:
             raise ValueError("DSpark spec_runner requires enable_overlap=False")
+        if spec_runner is not None and enable_mixed_batch:
+            raise ValueError("DSpark spec_runner requires enable_mixed_batch=False")
         self.runtime_config = runtime_config
         self.plan_ring = plan_ring  # Kept alive for the entire lifetime of PyEngineCore.
         self.kv_pool = kv_pool
@@ -130,7 +133,18 @@ class Executor:
         self.eos_token_ids: frozenset[int] = frozenset(int(t) for t in model_eos)
 
         self._max_batch = int(runtime_config.layout.max_batch)
-        self._max_seq_len = int(kv_pool.max_pages_per_req * kv_pool.page_size)
+        page_table_capacity = int(kv_pool.max_pages_per_req * kv_pool.page_size)
+        if max_seq_len is None:
+            self._max_seq_len = page_table_capacity
+        else:
+            self._max_seq_len = int(max_seq_len)
+            if self._max_seq_len < 1:
+                raise ValueError(f"max_seq_len must be >= 1, got {self._max_seq_len}")
+            if self._max_seq_len > page_table_capacity:
+                raise ValueError(
+                    f"max_seq_len ({self._max_seq_len}) exceeds KVPool page-table capacity "
+                    f"({page_table_capacity})"
+                )
         self._next_req_id = 1
         self._requests: dict[int, _RequestState] = {}
         self._active_by_slot: dict[tuple[int, int], int] = {}
@@ -758,7 +772,9 @@ class Executor:
                 is_deferred=False,
             )
         remaining = [r.max_new_tokens - len(r.token_ids) for r in recs]
-        blocks = self.spec_runner.decode_step(plan_view, remaining)
+        blocks = self.spec_runner.decode_step(
+            plan_view, remaining, ignore_eos=[r.ignore_eos for r in recs]
+        )
         log.debug(
             "executor step %s: mode=decode reqs=%d tokens=%d spec blocks=%d",
             step_id,

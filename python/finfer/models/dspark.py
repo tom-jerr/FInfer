@@ -399,9 +399,17 @@ class DSparkDraftModel:
         # ponytail: explicit PyTorch K/V projection and scatter in Phase 1; Phase 2
         # replaces this with a FlashInfer fused context-KV kernel + CUDA Graph.
         cfg = self.config
-        ctx = self.project_target_hidden(packed_aux)
         pos = positions.reshape(-1)
         req = req_slots.reshape(-1)
+        page_capacity = int(page_table_gpu.shape[1]) * int(draft_kv_pool.page_size)
+        if pos.numel() > 0:
+            max_position = int(pos.max().item())
+            if max_position >= page_capacity:
+                raise ValueError(
+                    f"draft context KV position {max_position} exceeds page-table capacity "
+                    f"{page_table_gpu.shape[1]} pages * {draft_kv_pool.page_size} = {page_capacity}"
+                )
+        ctx = self.project_target_hidden(packed_aux)
         kv_heads = cfg.num_key_value_heads
         head_dim = cfg.head_dim
         for layer_idx, layer in enumerate(self.layers):
@@ -453,9 +461,15 @@ class DSparkDraftModel:
         # Context positions are already in draft KV; block K/V are written per layer below.
         # ponytail: CPU read of max context length for eager Phase 1; Phase 2 fixed graph width.
         max_len = int(ctx_lens.max().item()) + gamma
+        page_capacity = int(page_table_gpu.shape[1]) * int(draft_kv_pool.page_size)
+        if max_len > page_capacity:
+            raise ValueError(
+                f"DSpark block context_len+gamma ({max_len}) exceeds page-table capacity "
+                f"{page_table_gpu.shape[1]} pages * {draft_kv_pool.page_size} = {page_capacity}"
+            )
         pos_idx = torch.arange(max_len, device=device)
         valid = pos_idx[None, :] < (ctx_lens[:, None] + gamma)
-        logical = (pos_idx // draft_kv_pool.page_size).clamp(max=page_table_gpu.shape[1] - 1)
+        logical = pos_idx // draft_kv_pool.page_size
         offsets = pos_idx % draft_kv_pool.page_size
         phys = page_table_gpu[req[:, None], logical[None, :].expand(bs, max_len)].to(
             torch.long
