@@ -2,7 +2,7 @@
 
 use finfer_control::cache::CacheManager;
 use finfer_control::scheduler::{
-    DecodeCompletion, PlanTarget, RequestInput, ScheduleError, Scheduler,
+    DecodeCompletion, PlanTarget, RequestInput, ScheduleError, Scheduler, StepOutcome,
 };
 use finfer_core::config::RuntimeConfig;
 use finfer_core::ids::{Generation, ReqId, SlotHandle, SlotId, StateId};
@@ -75,6 +75,19 @@ pub struct PyEngineCore {
     ring_writer: PinnedRingWriter,
     live_gens: Vec<Option<u32>>,
     live_count: usize,
+}
+
+impl PyEngineCore {
+    fn apply_cancelled_live_gens(&mut self, outcome: &StepOutcome) {
+        for (_req_id, handle) in &outcome.cancelled {
+            if let Some(entry) = self.live_gens.get_mut(handle.slot.0 as usize) {
+                if *entry == Some(handle.gen.0) {
+                    *entry = None;
+                    self.live_count = self.live_count.saturating_sub(1);
+                }
+            }
+        }
+    }
 }
 
 #[pymethods]
@@ -266,6 +279,32 @@ impl PyEngineCore {
             .detach(|| self.scheduler.complete_decode_deferred(step_id))
             .map_err(schedule_err_to_py)?;
         Ok(active
+            .into_iter()
+            .map(|(rid, h)| (rid.0, h.slot.0, h.gen.0))
+            .collect())
+    }
+
+    /// Aborts an in-flight or deferred step, returning cancelled `(req_id, slot, gen)` handles.
+    fn abort_step(&mut self, py: Python<'_>, step_id: u64) -> PyResult<Vec<(u64, u32, u32)>> {
+        let outcome = py
+            .detach(|| self.scheduler.abort_step(step_id))
+            .map_err(schedule_err_to_py)?;
+        self.apply_cancelled_live_gens(&outcome);
+        Ok(outcome
+            .cancelled
+            .into_iter()
+            .map(|(rid, h)| (rid.0, h.slot.0, h.gen.0))
+            .collect())
+    }
+
+    /// Discards a deferred block step, returning cancelled `(req_id, slot, gen)` handles.
+    fn discard_deferred(&mut self, py: Python<'_>, step_id: u64) -> PyResult<Vec<(u64, u32, u32)>> {
+        let outcome = py
+            .detach(|| self.scheduler.discard_deferred(step_id))
+            .map_err(schedule_err_to_py)?;
+        self.apply_cancelled_live_gens(&outcome);
+        Ok(outcome
+            .cancelled
             .into_iter()
             .map(|(rid, h)| (rid.0, h.slot.0, h.gen.0))
             .collect())

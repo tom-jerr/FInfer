@@ -292,6 +292,18 @@ impl From<CacheError> for ScheduleError {
     }
 }
 
+fn record_affected(
+    handle: SlotHandle,
+    req_id: ReqId,
+    handles: &mut Vec<SlotHandle>,
+    reqs: &mut Vec<(SlotHandle, ReqId)>,
+) {
+    if !handles.contains(&handle) {
+        handles.push(handle);
+        reqs.push((handle, req_id));
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ActiveRequest {
     req_id: ReqId,
@@ -874,6 +886,180 @@ impl<C: CachePort> Scheduler<C> {
             self.cache.release_request(handle);
         }
         Ok(())
+    }
+
+    /// Aborts an in-flight or deferred step and every request attached to its overlap chain.
+    ///
+    /// Removes affected in-flight entries (including successors linked by `dependency_step`
+    /// or shared handles), matching deferred entries, cancels and bumps generations of the
+    /// affected slots, and releases each affected handle exactly once.
+    pub fn abort_step(&mut self, step_id: u64) -> Result<StepOutcome, ScheduleError> {
+        let target_in_flight = self.in_flight.iter().any(|slot| match slot {
+            InFlightSlot::Free => false,
+            InFlightSlot::InFlight { step_id: id, .. } => *id == step_id,
+        });
+        let target_deferred = self.deferred_blocks.contains_key(&step_id);
+        if !target_in_flight && !target_deferred {
+            return Err(ScheduleError::UnknownStep(step_id));
+        }
+
+        let mut affected_steps: Vec<u64> = Vec::new();
+        if target_deferred {
+            affected_steps.push(step_id);
+        }
+        let mut affected_handles: Vec<SlotHandle> = Vec::new();
+        let mut affected_req: Vec<(SlotHandle, ReqId)> = Vec::new();
+        if let Some(entries) = self.deferred_blocks.get(&step_id) {
+            for entry in entries {
+                record_affected(
+                    entry.handle,
+                    entry.req_id,
+                    &mut affected_handles,
+                    &mut affected_req,
+                );
+            }
+        }
+        for slot in &self.in_flight {
+            if let InFlightSlot::InFlight {
+                step_id: id,
+                entries,
+                ..
+            } = slot
+            {
+                for entry in entries {
+                    if *id == step_id || entry.dependency_step == Some(step_id) {
+                        record_affected(
+                            entry.handle,
+                            entry.req_id,
+                            &mut affected_handles,
+                            &mut affected_req,
+                        );
+                    }
+                }
+            }
+        }
+
+        loop {
+            let mut changed = false;
+            for slot in &self.in_flight {
+                if let InFlightSlot::InFlight { entries, .. } = slot {
+                    for entry in entries {
+                        let linked = affected_handles.contains(&entry.handle)
+                            || entry
+                                .dependency_step
+                                .is_some_and(|dep| affected_steps.contains(&dep));
+                        if linked && !affected_handles.contains(&entry.handle) {
+                            record_affected(
+                                entry.handle,
+                                entry.req_id,
+                                &mut affected_handles,
+                                &mut affected_req,
+                            );
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for slot in &mut self.in_flight {
+            let (step_id, old_entries, old_mask) = match slot {
+                InFlightSlot::Free => continue,
+                InFlightSlot::InFlight {
+                    step_id,
+                    entries,
+                    cancel_mask,
+                } => (*step_id, std::mem::take(entries), *cancel_mask),
+            };
+            let mut new_entries = Vec::with_capacity(old_entries.len());
+            let mut new_mask = 0u64;
+            for (idx, entry) in old_entries.into_iter().enumerate() {
+                let remove = affected_handles.contains(&entry.handle)
+                    || entry
+                        .dependency_step
+                        .is_some_and(|dep| affected_steps.contains(&dep));
+                if remove {
+                    continue;
+                }
+                if ((old_mask >> idx) & 1) != 0 {
+                    new_mask |= 1u64 << new_entries.len();
+                }
+                new_entries.push(entry);
+            }
+            if new_entries.is_empty() {
+                *slot = InFlightSlot::Free;
+            } else {
+                *slot = InFlightSlot::InFlight {
+                    step_id,
+                    entries: new_entries,
+                    cancel_mask: new_mask,
+                };
+            }
+        }
+
+        let mut removed_deferred_steps: Vec<u64> = Vec::new();
+        let deferred_keys: Vec<u64> = self.deferred_blocks.keys().copied().collect();
+        for key in deferred_keys {
+            if let Some(entries) = self.deferred_blocks.get_mut(&key) {
+                if affected_steps.contains(&key) {
+                    entries.clear();
+                } else {
+                    entries.retain(|entry| !affected_handles.contains(&entry.handle));
+                }
+                if entries.is_empty() {
+                    self.deferred_blocks.remove(&key);
+                    removed_deferred_steps.push(key);
+                }
+            }
+        }
+
+        let mut outcome = StepOutcome {
+            step_id,
+            emitted: Vec::new(),
+            finished: Vec::new(),
+            cancelled: Vec::new(),
+        };
+        for (handle, entry_req_id) in affected_req {
+            let mut req_id = entry_req_id;
+            if let Some(slot_rec) = self.slots.get_mut(handle.slot.0 as usize) {
+                if slot_rec.matches(handle) {
+                    if let Some(mut req) = slot_rec.request.take() {
+                        let _ = req.fsm.transition(FsmEvent::Cancel);
+                        req_id = req.req_id;
+                        slot_rec.gen = slot_rec.gen.next();
+                    }
+                }
+            }
+            self.cache.release_request(handle);
+            outcome.cancelled.push((req_id, handle));
+        }
+
+        if !removed_deferred_steps.is_empty() {
+            for slot in &mut self.slots {
+                if let Some(req) = slot.request.as_mut() {
+                    if req
+                        .deferred_step
+                        .is_some_and(|dep| removed_deferred_steps.contains(&dep))
+                    {
+                        req.provisional_len = None;
+                        req.deferred_step = None;
+                    }
+                }
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    /// Discards a deferred block step through the same cleanup path as [`Self::abort_step`].
+    pub fn discard_deferred(&mut self, step_id: u64) -> Result<StepOutcome, ScheduleError> {
+        if !self.deferred_blocks.contains_key(&step_id) {
+            return Err(ScheduleError::UnknownStep(step_id));
+        }
+        self.abort_step(step_id)
     }
 
     /// Preempts an active non-in-flight request (`Prefilling | Decoding -> Preempted -> Queued`),

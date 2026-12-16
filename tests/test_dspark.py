@@ -1685,6 +1685,134 @@ def test_dspark_overlap_matches_sync_greedy() -> None:
 
 
 @_DSPARK_4B_SKIP
+def test_dspark_overlap_cancel_drains_finishing_pending_spec_step() -> None:
+    import gc
+
+    engine = _dspark_4b_engine(max_batch=1, max_seq_len=32, max_prefill_tokens=32)
+    try:
+        ex = engine.executor
+        prompt = list(range(11, 19))
+        rid, slot, gen = engine.submit(
+            prompt, max_new_tokens=2, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        assert engine.step_overlap_with_outputs() is not None
+        assert engine.step_overlap_with_outputs() == []
+        assert ex._pending_spec_decode is not None
+        # Draining the pending step emits the final token and finishes the request in Rust.
+        engine.cancel(slot, gen)
+        assert ex._pending_spec_decode is None
+        out = engine.outputs(rid)
+        assert len(out.token_ids) == 2
+        assert out.finished is True
+        assert engine.live_requests() == 0
+        assert ex._active_by_slot == {}
+        assert engine.active_pages() == 0
+        assert engine.free_pages() == engine.total_pages()
+        assert ex.core.leaked_pages() == 0
+    finally:
+        engine.close()
+        del engine
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_overlap_exception_aborts_chain_and_recovers(monkeypatch) -> None:
+    import gc
+
+    engine = _dspark_4b_engine(max_batch=1, max_seq_len=32, max_prefill_tokens=32)
+    try:
+        ex = engine.executor
+        prompt = list(range(11, 19))
+
+        def submit_and_launch(max_new_tokens: int = 8) -> tuple[int, int, int]:
+            rid, slot, gen = engine.submit(
+                prompt,
+                max_new_tokens=max_new_tokens,
+                temperature=0.0,
+                top_k=1,
+                ignore_eos=True,
+            )
+            assert engine.step_overlap_with_outputs() is not None
+            assert engine.step_overlap_with_outputs() == []
+            assert ex._pending_spec_decode is not None
+            return rid, slot, gen
+
+        # Launch failure after N was deferred and N+1 was scheduled in Rust.
+        rid, _slot, _gen = submit_and_launch()
+        original_launch = ex.spec_runner.launch_decode_device
+        launch_calls = {"n": 0}
+
+        def fail_launch(*args, **kwargs):
+            launch_calls["n"] += 1
+            if launch_calls["n"] == 1:
+                raise RuntimeError("simulated launch failure")
+            return original_launch(*args, **kwargs)
+
+        monkeypatch.setattr(ex.spec_runner, "launch_decode_device", fail_launch)
+        with pytest.raises(RuntimeError, match="simulated launch failure"):
+            engine.step_overlap_with_outputs()
+        assert launch_calls["n"] == 1
+        assert ex._pending_spec_decode is None
+        assert engine.live_requests() == 0
+        assert ex._active_by_slot == {}
+        assert engine.active_pages() == 0
+        assert engine.free_pages() == engine.total_pages()
+        assert ex.core.leaked_pages() == 0
+        assert engine.outputs(rid).cancelled is True
+        assert engine.outputs(rid).finished is True
+
+        # Subsequent request uses the freed slot and completes normally.
+        rid_ok, _, _ = engine.submit(
+            prompt, max_new_tokens=4, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        engine.run_until_done(overlap=True)
+        assert len(engine.outputs(rid_ok).token_ids) == 4
+        assert engine.live_requests() == 0
+        assert engine.active_pages() == 0
+        assert ex.core.leaked_pages() == 0
+
+        # Patch failure after N+1 was already launched and held as pending.
+        rid_patch, _slot2, _gen2 = submit_and_launch()
+        original_patch = ex._patch_decode_blocks
+        patch_calls = {"n": 0}
+
+        def fail_patch(*args, **kwargs):
+            patch_calls["n"] += 1
+            if patch_calls["n"] == 1:
+                raise RuntimeError("simulated patch failure")
+            return original_patch(*args, **kwargs)
+
+        monkeypatch.setattr(ex, "_patch_decode_blocks", fail_patch)
+        with pytest.raises(RuntimeError, match="simulated patch failure"):
+            engine.step_overlap_with_outputs()
+        assert patch_calls["n"] == 1
+        assert ex._pending_spec_decode is None
+        assert engine.live_requests() == 0
+        assert ex._active_by_slot == {}
+        assert engine.active_pages() == 0
+        assert engine.free_pages() == engine.total_pages()
+        assert ex.core.leaked_pages() == 0
+        assert engine.outputs(rid_patch).cancelled is True
+        assert engine.outputs(rid_patch).finished is True
+
+        rid_ok2, _, _ = engine.submit(
+            prompt, max_new_tokens=4, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        engine.run_until_done(overlap=True)
+        assert len(engine.outputs(rid_ok2).token_ids) == 4
+        assert engine.live_requests() == 0
+        assert engine.active_pages() == 0
+        assert ex.core.leaked_pages() == 0
+        assert ex._pending_spec_decode is None
+    finally:
+        engine.close()
+        del engine
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+@_DSPARK_4B_SKIP
 def test_dspark_overlap_handles_short_finish_and_cancel() -> None:
     import gc
 

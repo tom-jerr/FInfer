@@ -1775,6 +1775,170 @@ fn scheduler_decode_block_sync_completion_trims_uncommitted_pages() {
 }
 
 #[test]
+fn test_scheduler_abort_deferred_cleans_successor_chain_once() {
+    let cfg = test_config_with_width(1, 4, 1, 4);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 16));
+    let mut target = RecordingTarget::new();
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![10, 11, 12],
+            max_new_tokens: 8,
+            priority: 0,
+        })
+        .unwrap();
+    let prefill = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(prefill.header.step_id, &[100], 0).unwrap();
+    let step_n = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let n_id = step_n.header.step_id;
+    sched.complete_decode_deferred_blocks(n_id).unwrap();
+    let step_n1 = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    assert_eq!(
+        in_flight_entry(&sched, step_n1.header.step_id).unwrap().dependency_step,
+        Some(n_id)
+    );
+    assert_eq!(sched.cache().active_page_count(), 3);
+
+    let out = sched.abort_step(n_id).unwrap();
+    assert_eq!(out.emitted, vec![]);
+    assert_eq!(out.finished, vec![]);
+    assert_eq!(out.cancelled, vec![(ReqId(1), h)]);
+    assert_eq!(sched.request_state(h), None);
+    assert_eq!(sched.generated_tokens(h), None);
+    assert_eq!(sched.cache().release_count(h), 1);
+    assert_eq!(sched.cache().active_page_count(), 0);
+    assert_eq!(sched.cache().free_page_count(), 16);
+    assert!(sched
+        .in_flight_slots()
+        .iter()
+        .all(|s| matches!(s, InFlightSlot::Free)));
+
+    // Slot is reusable and the aborted step cannot be aborted twice.
+    let h2 = sched
+        .submit(RequestInput {
+            req_id: ReqId(2),
+            prompt_tokens: vec![20, 21],
+            max_new_tokens: 4,
+            priority: 0,
+        })
+        .unwrap();
+    assert_eq!(h2.slot, h.slot);
+    assert_eq!(h2.gen, Generation(h.gen.0 + 1));
+    assert_eq!(sched.request_state(h2), Some(RequestState::Queued));
+    assert_eq!(sched.abort_step(n_id), Err(ScheduleError::UnknownStep(n_id)));
+    assert_eq!(sched.cache().release_count(h), 1);
+    let admitted = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    assert_eq!(target.last_req_slots, vec![h2.slot.0]);
+    assert_eq!(admitted.header.step_mode, StepMode::Prefill as u32);
+}
+
+#[test]
+fn test_scheduler_abort_in_flight_step_cleans_deferred_predecessor() {
+    let cfg = test_config_with_width(1, 4, 1, 4);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 16));
+    let mut target = RecordingTarget::new();
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![10, 11, 12],
+            max_new_tokens: 8,
+            priority: 0,
+        })
+        .unwrap();
+    let prefill = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(prefill.header.step_id, &[100], 0).unwrap();
+    let step_n = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let n_id = step_n.header.step_id;
+    sched.complete_decode_deferred_blocks(n_id).unwrap();
+    let step_n1 = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let n1_id = step_n1.header.step_id;
+
+    let out = sched.abort_step(n1_id).unwrap();
+    assert_eq!(out.cancelled, vec![(ReqId(1), h)]);
+    assert_eq!(sched.request_state(h), None);
+    assert_eq!(sched.cache().release_count(h), 1);
+    assert_eq!(sched.cache().active_page_count(), 0);
+    assert_eq!(sched.cache().free_page_count(), 16);
+    assert!(sched
+        .in_flight_slots()
+        .iter()
+        .all(|s| matches!(s, InFlightSlot::Free)));
+    // Deferred predecessor was removed with the shared handle, so no chain remains.
+    assert_eq!(
+        sched.patch_deferred_decode_blocks(n_id, &[]),
+        Err(ScheduleError::UnknownStep(n_id))
+    );
+
+    let h2 = sched
+        .submit(RequestInput {
+            req_id: ReqId(2),
+            prompt_tokens: vec![20, 21],
+            max_new_tokens: 4,
+            priority: 0,
+        })
+        .unwrap();
+    assert_eq!(sched.request_state(h2), Some(RequestState::Queued));
+    let admitted = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    assert_eq!(target.last_req_slots, vec![h2.slot.0]);
+    assert_eq!(admitted.header.step_mode, StepMode::Prefill as u32);
+}
+
+#[test]
+fn test_scheduler_abort_unknown_and_discard_deferred() {
+    let cfg = test_config_with_width(1, 4, 1, 4);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 16));
+    let mut target = RecordingTarget::new();
+    assert_eq!(sched.abort_step(123), Err(ScheduleError::UnknownStep(123)));
+    assert_eq!(
+        sched.discard_deferred(123),
+        Err(ScheduleError::UnknownStep(123))
+    );
+
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![10, 11, 12],
+            max_new_tokens: 8,
+            priority: 0,
+        })
+        .unwrap();
+    let prefill = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(prefill.header.step_id, &[100], 0).unwrap();
+    let step_n = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let n_id = step_n.header.step_id;
+    let commits_before = sched.cache().commit_calls.len();
+
+    // Unknown ids and discard_deferred on an in-flight step mutate nothing.
+    assert_eq!(
+        sched.abort_step(n_id + 99),
+        Err(ScheduleError::UnknownStep(n_id + 99))
+    );
+    assert_eq!(
+        sched.discard_deferred(n_id),
+        Err(ScheduleError::UnknownStep(n_id))
+    );
+    assert_eq!(sched.request_state(h), Some(RequestState::Decoding));
+    assert!(in_flight_entry(&sched, n_id).is_some());
+
+    sched.complete_decode_deferred_blocks(n_id).unwrap();
+    let out = sched.discard_deferred(n_id).unwrap();
+    assert_eq!(out.cancelled, vec![(ReqId(1), h)]);
+    assert_eq!(sched.request_state(h), None);
+    assert_eq!(sched.cache().release_count(h), 1);
+    assert_eq!(sched.cache().active_page_count(), 0);
+    assert_eq!(sched.cache().free_page_count(), 16);
+    assert_eq!(sched.cache().commit_calls.len(), commits_before);
+
+    // Retried abort/discard do not double release.
+    assert_eq!(sched.abort_step(n_id), Err(ScheduleError::UnknownStep(n_id)));
+    assert_eq!(
+        sched.discard_deferred(n_id),
+        Err(ScheduleError::UnknownStep(n_id))
+    );
+    assert_eq!(sched.cache().release_count(h), 1);
+}
+
+#[test]
 fn scheduler_cancel_during_deferred_cancels_inflight_successor_once() {
     let cfg = test_config_with_width(1, 4, 1, 4);
     let mut sched = Scheduler::new(cfg, MockCache::new(4, 16));

@@ -339,16 +339,26 @@ class Executor:
 
     def cancel(self, slot: int, generation: int) -> None:
         """Cancels a live request identified by ``(slot, generation)``."""
+        key = (int(slot), int(generation))
+        req_id = self._active_by_slot.get(key)
         if self._pending_spec_decode is not None:
             self._drain_pending_spec_decode()
         if self._pending_decode is not None:
             self._drain_pending_decode()
-        self.core.cancel_request(int(slot), int(generation))
-        req_id = self._active_by_slot.pop((int(slot), int(generation)), None)
-        if req_id is not None and req_id in self._requests:
-            rec = self._requests[req_id]
-            rec.cancelled = True
-            rec.finished = True
+        if key in self._active_by_slot:
+            self.core.cancel_request(*key)
+            self._active_by_slot.pop(key, None)
+            rec = self._requests.get(req_id) if req_id is not None else None
+            if rec is not None:
+                rec.cancelled = True
+                rec.finished = True
+        elif req_id is not None:
+            # Draining a pending spec step can finish the request in Rust first.
+            rec = self._requests.get(req_id)
+            if rec is not None:
+                rec.finished = True
+        else:
+            self.core.cancel_request(*key)
 
     def _sample_to_gpu(
         self,
@@ -580,15 +590,45 @@ class Executor:
             deferred=False,
         )
 
+    def _abort_spec_steps(self, step_ids: list[int]) -> None:
+        seen: set[int] = set()
+        for step_id in step_ids:
+            step_id = int(step_id)
+            if step_id in seen:
+                continue
+            seen.add(step_id)
+            try:
+                cancelled = self.core.abort_step(step_id)
+            except (ValueError, RuntimeError):
+                continue
+            for req_id, slot, gen in cancelled:
+                slot = int(slot)
+                gen = int(gen)
+                self._active_by_slot.pop((slot, gen), None)
+                rec = self._requests.get(int(req_id))
+                if (
+                    rec is not None
+                    and rec.slot == slot
+                    and rec.gen == gen
+                    and not rec.finished
+                ):
+                    rec.cancelled = True
+                    rec.finished = True
+        self._pending_spec_decode = None
+
     def _drain_pending_spec_decode(self) -> list[tuple[int, int, bool]]:
         prev = self._pending_spec_decode
         if prev is None:
             return []
         self._pending_spec_decode = None
-        blocks = self._finalize_device_blocks(prev)
-        if prev.deferred:
-            return self._patch_decode_blocks(prev.step_id, blocks)
-        return self._complete_decode_blocks(prev.step_id, blocks)
+        try:
+            blocks = self._finalize_device_blocks(prev)
+            if prev.deferred:
+                return self._patch_decode_blocks(prev.step_id, blocks)
+            return self._complete_decode_blocks(prev.step_id, blocks)
+        except Exception:
+            self._abort_spec_steps([prev.step_id])
+            raise
 
     def _drain_pending_decode(self) -> list[tuple[int, int, bool]]:
         prev = self._pending_decode
@@ -694,58 +734,70 @@ class Executor:
             if not can_overlap:
                 return self._drain_pending_spec_decode()
 
-            self.core.complete_decode_deferred_blocks(prev.step_id)
-            prev.deferred = True
-            hdr = self.core.schedule_step(int(epoch), allow_mixed=False)
-            if hdr is None:
-                self._pending_spec_decode = None
+            abort_steps = [prev.step_id]
+            try:
+                self.core.complete_decode_deferred_blocks(prev.step_id)
+                prev.deferred = True
+                hdr = self.core.schedule_step(int(epoch), allow_mixed=False)
+                if hdr is None:
+                    self._pending_spec_decode = None
+                    blocks = self._finalize_device_blocks(prev)
+                    return self._patch_decode_blocks(prev.step_id, blocks)
+                abort_steps.append(int(hdr[1]))
+                ring_slot = hdr[0]
+                plan_view = self.plan_ring.view(ring_slot, hdr)
+                req_slots = plan_view.req_slots.tolist()
+                req_gens = plan_view.req_generations.tolist()
+                if (
+                    plan_view.is_prefill
+                    or req_slots != prev.req_slots
+                    or req_gens != prev.req_gens
+                ):
+                    # Never leave N deferred: patch N, then run the scheduled step synchronously.
+                    self._pending_spec_decode = None
+                    blocks = self._finalize_device_blocks(prev)
+                    emitted = self._patch_decode_blocks(prev.step_id, blocks)
+                    emitted.extend(self._execute_scheduled_sync(plan_view))
+                    return emitted
+                recs = [
+                    self._requests[self._active_by_slot[(int(s), int(g))]]
+                    for s, g in zip(req_slots, req_gens)
+                ]
+                self._pending_spec_decode = self._launch_spec_step(
+                    plan_view,
+                    recs,
+                    initial_state=False,
+                    buf_idx=1 - prev.buf_idx,
+                )
                 blocks = self._finalize_device_blocks(prev)
                 return self._patch_decode_blocks(prev.step_id, blocks)
+            except Exception:
+                self._abort_spec_steps(abort_steps)
+                raise
+
+        abort_steps = []
+        try:
+            hdr = self.core.schedule_step(int(epoch), allow_mixed=False)
+            if hdr is None:
+                return None
+            abort_steps.append(int(hdr[1]))
             ring_slot = hdr[0]
             plan_view = self.plan_ring.view(ring_slot, hdr)
+            if plan_view.is_prefill:
+                return self._execute_scheduled_sync(plan_view)
             req_slots = plan_view.req_slots.tolist()
             req_gens = plan_view.req_generations.tolist()
-            if (
-                plan_view.is_prefill
-                or req_slots != prev.req_slots
-                or req_gens != prev.req_gens
-            ):
-                # Never leave N deferred: patch N, then run the scheduled step synchronously.
-                self._pending_spec_decode = None
-                blocks = self._finalize_device_blocks(prev)
-                emitted = self._patch_decode_blocks(prev.step_id, blocks)
-                emitted.extend(self._execute_scheduled_sync(plan_view))
-                return emitted
             recs = [
                 self._requests[self._active_by_slot[(int(s), int(g))]]
                 for s, g in zip(req_slots, req_gens)
             ]
             self._pending_spec_decode = self._launch_spec_step(
-                plan_view,
-                recs,
-                initial_state=False,
-                buf_idx=1 - prev.buf_idx,
+                plan_view, recs, initial_state=True, buf_idx=0
             )
-            blocks = self._finalize_device_blocks(prev)
-            return self._patch_decode_blocks(prev.step_id, blocks)
-
-        hdr = self.core.schedule_step(int(epoch), allow_mixed=False)
-        if hdr is None:
-            return None
-        ring_slot = hdr[0]
-        plan_view = self.plan_ring.view(ring_slot, hdr)
-        if plan_view.is_prefill:
-            return self._execute_scheduled_sync(plan_view)
-        req_slots = plan_view.req_slots.tolist()
-        req_gens = plan_view.req_generations.tolist()
-        recs = [
-            self._requests[self._active_by_slot[(int(s), int(g))]]
-            for s, g in zip(req_slots, req_gens)
-        ]
-        self._pending_spec_decode = self._launch_spec_step(
-            plan_view, recs, initial_state=True, buf_idx=0
-        )
-        return []
+            return []
+        except Exception:
+            self._abort_spec_steps(abort_steps)
+            raise
 
     @torch.no_grad()
     def step_overlap_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:

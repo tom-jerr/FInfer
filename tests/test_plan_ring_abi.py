@@ -505,6 +505,65 @@ def test_pyengine_complete_decode_step_blocks_validation_is_atomic() -> None:
     assert core.live_requests() == 0
 
 
+def test_pyengine_abort_step_and_discard_deferred() -> None:
+    cfg = _make_test_config(
+        max_batch=2,
+        max_tokens=16,
+        max_prefill_tokens=8,
+        max_page_updates=16,
+        num_pages=16,
+        page_size=4,
+        decode_verify_width=4,
+    )
+    ring = PlanRing(cfg.layout)
+    core = _finfer_core.PyEngineCore(
+        cfg.to_json(), ring.ptr, ring.ring_bytes, ring.slot_bytes, ring.num_slots
+    )
+    slot, gen = core.submit_request(7, [10, 11, 12], 8)
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan = ring.view(hdr[0], hdr)
+    assert core.complete_step(plan.step_id, [100], 0) == [(7, 100, 0)]
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan_n = ring.view(hdr[0], hdr)
+    core.complete_decode_deferred_blocks(plan_n.step_id)
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan_n1 = ring.view(hdr[0], hdr)
+    assert plan_n1.is_decode
+
+    assert core.abort_step(plan_n.step_id) == [(7, slot, gen)]
+    assert core.live_requests() == 0
+    assert core.active_pages(0) == 0
+    assert core.leaked_pages() == 0
+    assert core.available_pages(0) == 16
+    assert core.schedule_step(0) is None
+    with pytest.raises(ValueError):
+        core.abort_step(plan_n.step_id)
+    with pytest.raises(ValueError):
+        core.discard_deferred(plan_n.step_id)
+
+    # Aborted slot is reusable with a bumped generation; discard_deferred cleans a
+    # deferred step through the same abort path.
+    slot2, gen2 = core.submit_request(8, [20, 21], 4)
+    assert slot2 == slot
+    assert gen2 == gen + 1
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan_p2 = ring.view(hdr[0], hdr)
+    assert core.complete_step(plan_p2.step_id, [101], 0) == [(8, 101, 0)]
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan_n2 = ring.view(hdr[0], hdr)
+    core.complete_decode_deferred_blocks(plan_n2.step_id)
+    assert core.discard_deferred(plan_n2.step_id) == [(8, slot2, gen2)]
+    assert core.live_requests() == 0
+    assert core.active_pages(0) == 0
+    assert core.leaked_pages() == 0
+    assert core.available_pages(0) == 16
+
+
 def test_pyengine_deferred_blocks_roundtrip_and_retry() -> None:
     cfg = _make_test_config(
         max_batch=2,
