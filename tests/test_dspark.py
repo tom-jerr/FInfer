@@ -15,11 +15,20 @@ from safetensors.torch import save_file
 import torch
 import torch.nn.functional as F
 
-from finfer import DSparkConfig, DSparkDraftModel, EngineBuilder, KVPool, Qwen3
+from finfer import (
+    DSparkConfig,
+    DSparkDraftModel,
+    EngineBuilder,
+    KVPool,
+    Qwen3,
+    TorchRefAttention,
+)
 from finfer.speculative import DSparkRunner, TokenBlock, finalize_tokens, greedy_accept
 
 _QWEN3_06B = "/home/lzy/models/Qwen3-0.6B"
 _DSPARK_4B = "/home/lzy/models/Qwen3-4B-DSpark-block7"
+_TARGET_DIR = "/home/lzy/models/Qwen3-4B-NVFP4"
+_DRAFT_DIR = "/home/lzy/models/Qwen3-4B-DSpark-block7"
 
 
 @pytest.mark.skipif(
@@ -709,3 +718,108 @@ def test_dspark_runner_inject_prefill_writes_chunk_positions_and_slots() -> None
     assert torch.equal(packed, aux)
     assert positions.tolist() == [3, 4, 4, 5, 6]
     assert slots.tolist() == [0, 0, 1, 1, 1]
+
+
+@pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")
+def test_builder_rejects_incompatible_draft_target(tmp_path: Path) -> None:
+    path = write_tiny_dspark_checkpoint(tmp_path)
+    draft = DSparkDraftModel(path, device="cpu", dtype=torch.float32)
+    with pytest.raises(ValueError, match="hidden_size|vocab|draft"):
+        EngineBuilder(
+            model=Qwen3(_QWEN3_06B, device="cpu"),
+            draft_model=draft,
+            attention=TorchRefAttention(),
+        ).build()
+
+
+class _HugeDraftStub:
+    verify_width = 2
+    target_layer_ids = (0,)
+
+    class config:
+        hidden_size = 1024
+        vocab_size = 151936
+        num_hidden_layers = 1
+        num_attention_heads = 16
+        num_key_value_heads = 8
+        head_dim = 128
+        rms_norm_eps = 1e-6
+        rope_theta = 1_000_000.0
+
+    load_called = False
+
+    def estimate_weight_bytes(self) -> int:
+        return 4 * 1024 ** 3
+
+    def kv_bytes_per_token(self) -> int:
+        return 8 * 128 * 2
+
+    def load_weights(self, *args, **kwargs) -> None:
+        type(self).load_called = True
+
+    def attach_shared_modules(self, *args, **kwargs) -> None:
+        pass
+
+
+@pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")
+def test_builder_counts_draft_weight_in_vram_budget() -> None:
+    _HugeDraftStub.load_called = False
+    with pytest.raises(ValueError, match="VRAM|budget"):
+        EngineBuilder(
+            model=Qwen3(_QWEN3_06B, device="cpu"),
+            draft_model=_HugeDraftStub(),
+            attention=TorchRefAttention(),
+        ).build()
+    assert _HugeDraftStub.load_called is False
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not Path(_TARGET_DIR).is_dir()
+    or not Path(_DRAFT_DIR).is_dir(),
+    reason="CUDA and Qwen3-4B target/draft checkpoints required",
+)
+def test_dspark_qwen3_4b_greedy_matches_non_speculative() -> None:
+    prompt = [11, 22, 33, 44, 55, 66, 77, 88]
+
+    def build(draft_model):
+        kwargs = dict(
+            model=Qwen3(_TARGET_DIR, device="cuda"),
+            draft_model=draft_model,
+            max_batch=1,
+            max_seq_len=64,
+            max_prefill_tokens=32,
+            vram_budget_gb=5.5,
+        )
+        if draft_model is None:
+            # Non-spec baseline only; the spec build below uses defaults to prove
+            # EngineBuilder forces eager/no-overlap/no-mixed for DSpark.
+            kwargs.update(
+                enable_cuda_graph=False,
+                enable_overlap=False,
+                enable_mixed_batch=False,
+            )
+        engine = EngineBuilder(**kwargs).build()
+        return engine
+
+    baseline_engine = build(None)
+    rid, _, _ = baseline_engine.submit(prompt, max_new_tokens=8, temperature=0.0, top_k=1, ignore_eos=True)
+    baseline_engine.run_until_done(overlap=False)
+    baseline = baseline_engine.outputs(rid).token_ids
+    baseline_engine.close()
+
+    draft = DSparkDraftModel(_DRAFT_DIR)
+    spec_engine = build(draft)
+    ex = spec_engine.executor
+    assert ex.runtime_config.decode_verify_width == 8
+    assert ex.enable_overlap is False
+    assert ex.enable_cuda_graph is False
+    assert ex.enable_mixed_batch is False
+    assert ex.spec_runner.verify_width == 8
+    with pytest.raises(ValueError, match="greedy"):
+        spec_engine.submit(prompt, max_new_tokens=4, temperature=0.7)
+    rid, _, _ = spec_engine.submit(prompt, max_new_tokens=8, temperature=0.0, top_k=1, ignore_eos=True)
+    spec_engine.run_until_done(overlap=False)
+    spec = spec_engine.outputs(rid).token_ids
+    spec_engine.close()
+    assert spec == baseline

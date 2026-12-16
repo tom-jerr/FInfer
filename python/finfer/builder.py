@@ -30,7 +30,8 @@ from finfer.logging_utils import (
     get_logger,
     set_activity,
 )
-from finfer.specs import PlanLayoutSpec, RuntimeConfigSpec
+from finfer.specs import PlanLayoutSpec, RuntimeConfigSpec, canonical_device
+from finfer.speculative import DSparkRunner
 
 log = get_logger(__name__)
 
@@ -38,6 +39,15 @@ _GIB: int = 1024 ** 3
 _SAFE_4060_TOTAL_BUDGET_GB: float = 5.5
 _SAFE_KV_WORKSPACE_CEILING_BYTES: int = int(4.5 * _GIB)
 _EXTRA_WORKSPACE_OVERHEAD_BYTES: int = 72 * 1024 * 1024  # metadata + staging + scratch
+_DRAFT_REQUIRED_ATTRS: tuple[str, ...] = (
+    "config",
+    "verify_width",
+    "target_layer_ids",
+    "estimate_weight_bytes",
+    "kv_bytes_per_token",
+    "load_weights",
+    "attach_shared_modules",
+)
 
 
 class Engine:
@@ -193,6 +203,28 @@ class Engine:
         self.executor._graph_logits.clear()
         self.executor._graph_pool = None
         self.executor.kv_pool.kv_cache = torch.empty(0)
+        spec_runner = self.executor.spec_runner
+        if spec_runner is not None:
+            draft_pool = getattr(spec_runner, "draft_kv_pool", None)
+            if isinstance(draft_pool, KVPool):
+                draft_pool.kv_cache = torch.empty(0)
+                draft_pool.page_table_gpu = torch.empty(0)
+            draft_model = getattr(spec_runner, "draft_model", None)
+            if draft_model is not None:
+                for name in (
+                    "fc",
+                    "hidden_norm",
+                    "norm",
+                    "markov_head",
+                    "confidence_head",
+                    "_shared_embed_tokens",
+                    "_shared_lm_head",
+                ):
+                    if hasattr(draft_model, name):
+                        setattr(draft_model, name, None)
+                if hasattr(draft_model, "layers"):
+                    draft_model.layers = []
+            self.executor.spec_runner = None
         self.executor.model.layers = []
         self.executor.model.embed_tokens = None
         self.executor.model.lm_head = None
@@ -229,8 +261,10 @@ class EngineBuilder:
         prefill_graph_buckets: tuple[int, ...] | list[int] = (),
         enable_mixed_batch: bool = True,
         enable_overlap: bool = True,
+        draft_model: Any | None = None,
     ) -> None:
         self.model = model
+        self.draft_model = draft_model
         self.parallel: ParallelStrategy = parallel if parallel is not None else SingleGPU()
         if attention is None:
             attention = (
@@ -253,6 +287,81 @@ class EngineBuilder:
         self.prefill_graph_buckets = tuple(prefill_graph_buckets)
         self.enable_mixed_batch = bool(enable_mixed_batch)
         self.enable_overlap = bool(enable_overlap)
+        if draft_model is not None:
+            # Phase 1 DSpark only supports the eager, non-overlapped, homogeneous path.
+            self.enable_cuda_graph = False
+            self.enable_overlap = False
+            self.enable_mixed_batch = False
+            self.prefill_graph_buckets = ()
+
+    def _validate_draft_model(self, draft_model: Any) -> None:
+        for attr in _DRAFT_REQUIRED_ATTRS:
+            if not hasattr(draft_model, attr):
+                raise ValueError(f"draft model missing required attribute '{attr}'")
+        for attr in (
+            "estimate_weight_bytes",
+            "kv_bytes_per_token",
+            "load_weights",
+            "attach_shared_modules",
+        ):
+            if not callable(getattr(draft_model, attr)):
+                raise ValueError(f"draft model attribute '{attr}' must be callable")
+
+        cfg = self.model.config
+        dcfg = draft_model.config
+        for field in ("hidden_size", "vocab_size"):
+            if not hasattr(dcfg, field):
+                raise ValueError(f"draft config missing required field '{field}'")
+            actual = int(getattr(dcfg, field))
+            expected = int(getattr(cfg, field))
+            if actual != expected:
+                raise ValueError(
+                    f"draft {field} ({actual}) does not match target {field} ({expected})"
+                )
+
+        try:
+            layer_ids = tuple(int(x) for x in draft_model.target_layer_ids)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"draft target_layer_ids must be an iterable of integers: {draft_model.target_layer_ids!r}"
+            ) from exc
+        if not layer_ids:
+            raise ValueError("draft target_layer_ids must not be empty")
+        num_target_layers = int(cfg.num_hidden_layers)
+        for layer_id in layer_ids:
+            if layer_id < 0 or layer_id >= num_target_layers:
+                raise ValueError(
+                    f"draft target_layer_ids entry {layer_id} is out of range for "
+                    f"target num_hidden_layers={num_target_layers}"
+                )
+
+        for field in ("num_attention_heads", "num_key_value_heads", "head_dim"):
+            if not hasattr(dcfg, field):
+                raise ValueError(f"draft config missing required field '{field}'")
+            actual = int(getattr(dcfg, field))
+            expected = int(getattr(cfg, field))
+            if actual != expected:
+                raise ValueError(
+                    f"draft {field} ({actual}) does not match target {field} ({expected})"
+                )
+
+        try:
+            verify_width = int(draft_model.verify_width)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"draft verify_width must be an integer, got {draft_model.verify_width!r}"
+            ) from exc
+        if verify_width < 2:
+            raise ValueError(f"draft verify_width must be >= 2, got {verify_width}")
+
+        draft_device = getattr(draft_model, "device", None)
+        if draft_device is not None:
+            draft_dev = canonical_device(draft_device)
+            target_dev = canonical_device(self.model.device)
+            if draft_dev.type != "cpu" and draft_dev != target_dev:
+                raise ValueError(
+                    f"draft device ({draft_dev}) does not match target device ({target_dev})"
+                )
 
     def _validate_pre_initialized_attention(
         self,
@@ -320,7 +429,12 @@ class EngineBuilder:
             raise ValueError("max_batch, max_seq_len, and max_prefill_tokens must be >= 1")
         if self.page_size < 1:
             raise ValueError(f"page_size must be >= 1, got {self.page_size}")
-        max_tokens = max(self.max_prefill_tokens, self.max_batch)
+        draft_model = self.draft_model
+        verify_width = 1
+        if draft_model is not None:
+            self._validate_draft_model(draft_model)
+            verify_width = int(draft_model.verify_width)
+        max_tokens = max(self.max_prefill_tokens, self.max_batch * verify_width)
         prefill_graph_buckets = self.prefill_graph_buckets if self.enable_cuda_graph else ()
         if prefill_graph_buckets:
             if any(
@@ -384,16 +498,25 @@ class EngineBuilder:
             if ada_attention is not None else int(getattr(self.attention, "workspace_bytes", 0))
         )
         ws_bytes = attn_ws_bytes + _EXTRA_WORKSPACE_OVERHEAD_BYTES
+        draft_weight_bytes = 0
+        draft_kv_bytes_per_page = 0
+        if draft_model is not None:
+            draft_weight_bytes = int(draft_model.estimate_weight_bytes())
+            draft_kv_bytes_per_page = int(draft_model.kv_bytes_per_token()) * self.page_size
+        total_weight_bytes = weight_bytes + draft_weight_bytes
+        total_bytes_per_page = bytes_per_page + draft_kv_bytes_per_page
 
         total_budget_bytes = int(self.vram_budget_gb * _GIB)
-        kv_ws_limit = min(_SAFE_KV_WORKSPACE_CEILING_BYTES, total_budget_bytes - weight_bytes)
+        kv_ws_limit = min(
+            _SAFE_KV_WORKSPACE_CEILING_BYTES, total_budget_bytes - total_weight_bytes
+        )
         if kv_ws_limit <= ws_bytes:
             raise ValueError(
                 f"vram_budget_gb={self.vram_budget_gb} ({total_budget_bytes} B) cannot fit "
-                f"weights ({weight_bytes} B) + workspace ({ws_bytes} B)"
+                f"target+draft weights ({total_weight_bytes} B) + workspace ({ws_bytes} B)"
             )
 
-        max_affordable_pages = (kv_ws_limit - ws_bytes) // bytes_per_page
+        max_affordable_pages = (kv_ws_limit - ws_bytes) // total_bytes_per_page
         if self.max_pages is None:
             if max_affordable_pages < max_pages_per_req:
                 raise ValueError(
@@ -407,7 +530,7 @@ class EngineBuilder:
                 raise ValueError(f"max_pages must be >= 1, got {self.max_pages}")
             num_pages = self.max_pages
 
-        est_kv_bytes = num_pages * bytes_per_page
+        est_kv_bytes = num_pages * total_bytes_per_page
         kv_bytes_per_token = bytes_per_page // self.page_size
         kv_capacity_tokens = num_pages * self.page_size
         padded_req_tokens = max_pages_per_req * self.page_size
@@ -442,22 +565,25 @@ class EngineBuilder:
             num_pages // max_pages_per_req,
         )
         log.debug(
-            "VRAM plan: total_budget=%s weights=%s workspace=%s kv_pool=%s sum=%s headroom=%s",
+            "VRAM plan: total_budget=%s weights=%s (target %s + draft %s) workspace=%s "
+            "kv_pool=%s sum=%s headroom=%s",
             format_bytes(total_budget_bytes),
+            format_bytes(total_weight_bytes),
             format_bytes(weight_bytes),
+            format_bytes(draft_weight_bytes),
             format_bytes(ws_bytes),
             format_bytes(est_kv_bytes),
-            format_bytes(weight_bytes + est_kv_bytes + ws_bytes),
-            format_bytes(total_budget_bytes - weight_bytes - est_kv_bytes - ws_bytes),
+            format_bytes(total_weight_bytes + est_kv_bytes + ws_bytes),
+            format_bytes(total_budget_bytes - total_weight_bytes - est_kv_bytes - ws_bytes),
         )
         if est_kv_bytes + ws_bytes > _SAFE_KV_WORKSPACE_CEILING_BYTES:
             raise ValueError(
-                f"estimated KV + workspace ({(est_kv_bytes + ws_bytes) / _GIB:.2f} GiB) "
+                f"estimated target+draft KV + workspace ({(est_kv_bytes + ws_bytes) / _GIB:.2f} GiB) "
                 f"exceeds 4.5 GiB RTX 4060 ceiling"
             )
-        if weight_bytes + est_kv_bytes + ws_bytes > total_budget_bytes:
+        if total_weight_bytes + est_kv_bytes + ws_bytes > total_budget_bytes:
             raise ValueError(
-                f"estimated total VRAM ({(weight_bytes + est_kv_bytes + ws_bytes) / _GIB:.2f} GiB) "
+                f"estimated total VRAM ({(total_weight_bytes + est_kv_bytes + ws_bytes) / _GIB:.2f} GiB) "
                 f"exceeds vram_budget_gb={self.vram_budget_gb}"
             )
 
@@ -486,6 +612,7 @@ class EngineBuilder:
             states=state_specs,
             sync_rule=local_sync_rule,
             runtime_generation=1,
+            decode_verify_width=verify_width,
         )
         plan_ring = PlanRing(layout)
 
@@ -508,6 +635,12 @@ class EngineBuilder:
         if hasattr(self.model, "allocate_scratch"):
             self.model.allocate_scratch(max_tokens)
 
+        if draft_model is not None:
+            set_activity("loading draft model weights", watch=True)
+            draft_model.load_weights(device=device, dtype=torch.bfloat16)
+            draft_model.attach_shared_modules(self.model.embed_tokens, self.model.lm_head)
+            clear_activity()
+
         kv_pool = KVPool(
             num_layers=cfg.num_hidden_layers,
             num_kv_heads=local_kv_heads,
@@ -519,14 +652,52 @@ class EngineBuilder:
             dtype=kv_dtype,
             device=device,
         )
-        if kv_pool.vram_bytes + ws_bytes > _SAFE_KV_WORKSPACE_CEILING_BYTES:
+        draft_kv_pool: KVPool | None = None
+        if draft_model is not None:
+            draft_cfg = draft_model.config
+            draft_kv_pool = KVPool(
+                num_layers=int(draft_cfg.num_hidden_layers),
+                num_kv_heads=int(draft_cfg.num_key_value_heads),
+                head_dim=int(draft_cfg.head_dim),
+                num_pages=num_pages,
+                page_size=self.page_size,
+                max_batch=self.max_batch,
+                max_pages_per_req=max_pages_per_req,
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            expected_draft_cache = (
+                int(draft_cfg.num_hidden_layers),
+                num_pages + 1,
+                2,
+                self.page_size,
+                int(draft_cfg.num_key_value_heads),
+                int(draft_cfg.head_dim),
+            )
+            if tuple(draft_kv_pool.kv_cache.shape) != expected_draft_cache:
+                raise ValueError(
+                    f"draft KV cache shape {tuple(draft_kv_pool.kv_cache.shape)} "
+                    f"!= expected {expected_draft_cache}"
+                )
+            if tuple(draft_kv_pool.page_table_gpu.shape) != tuple(
+                kv_pool.page_table_gpu.shape
+            ):
+                raise ValueError(
+                    f"draft page_table shape {tuple(draft_kv_pool.page_table_gpu.shape)} "
+                    f"!= target {tuple(kv_pool.page_table_gpu.shape)}"
+                )
+            draft_kv_pool.page_table_gpu = kv_pool.page_table_gpu
+        draft_pool_bytes = draft_kv_pool.vram_bytes if draft_kv_pool is not None else 0
+        combined_kv_bytes = kv_pool.vram_bytes + draft_pool_bytes
+        if combined_kv_bytes + ws_bytes > _SAFE_KV_WORKSPACE_CEILING_BYTES:
             raise ValueError(
-                f"KVPool + workspace ({(kv_pool.vram_bytes + ws_bytes) / _GIB:.2f} GiB) "
+                f"KVPool + draft KVPool + workspace ({(combined_kv_bytes + ws_bytes) / _GIB:.2f} GiB) "
                 f"exceeds 4.5 GiB ceiling"
             )
-        if weight_bytes + kv_pool.vram_bytes + ws_bytes > total_budget_bytes:
+        if total_weight_bytes + combined_kv_bytes + ws_bytes > total_budget_bytes:
             raise ValueError(
-                f"weights + KVPool + workspace ({(weight_bytes + kv_pool.vram_bytes + ws_bytes) / _GIB:.2f} GiB) "
+                f"weights + KVPool + draft KVPool + workspace "
+                f"({(total_weight_bytes + combined_kv_bytes + ws_bytes) / _GIB:.2f} GiB) "
                 f"exceeds vram_budget_gb={self.vram_budget_gb}"
             )
         info_kv = cuda_memory(device)
@@ -546,6 +717,14 @@ class EngineBuilder:
             max_affordable_pages * self.page_size,
             format_vram(info_kv),
         )
+        if draft_model is not None:
+            log.info(
+                "DSpark draft: weights=%s, KV=%s, verify_width=%d | VRAM %s",
+                format_bytes(draft_weight_bytes),
+                format_bytes(draft_pool_bytes),
+                verify_width,
+                format_vram(cuda_memory(device)),
+            )
 
         if hasattr(self.attention, "configure") and not getattr(
             self.attention, "_initialized", False
@@ -575,6 +754,21 @@ class EngineBuilder:
             ada_attention.bind_kv_metadata(kv_store.metadata)
         sampler = SamplerAdapter(max_batch=self.max_batch, device=device)
 
+        spec_runner: DSparkRunner | None = None
+        if draft_model is not None:
+            assert draft_kv_pool is not None
+            model_eos = getattr(self.model, "eos_token_ids", None)
+            if model_eos is None:
+                model_eos = (int(self.model.config.eos_token_id),)
+            spec_runner = DSparkRunner(
+                target_model=self.model,
+                draft_model=draft_model,
+                target_kv_pool=kv_pool,
+                draft_kv_pool=draft_kv_pool,
+                target_attention=self.attention,
+                target_kv_store=kv_store,
+                eos_token_ids=frozenset(int(t) for t in model_eos),
+            )
         if device.type == "cuda":
             torch.cuda.empty_cache()
         reserved_before_capture = torch.cuda.memory_reserved(device)
@@ -591,6 +785,7 @@ class EngineBuilder:
             prefill_graph_buckets=prefill_graph_buckets,
             enable_mixed_batch=self.enable_mixed_batch and self.parallel.mesh.world_size == 1,
             enable_overlap=self.enable_overlap,
+            spec_runner=spec_runner,
         )
         reserved_after_capture = torch.cuda.memory_reserved(device)
         capture_bytes = max(0, reserved_after_capture - reserved_before_capture)

@@ -18,6 +18,7 @@ log = get_logger(__name__)
 if TYPE_CHECKING:
     from finfer.adapters.base import AttentionAdapter, KVStoreAdapterProtocol
     from finfer.adapters.sampler import SamplerAdapter
+    from finfer.speculative import DSparkRunner, TokenBlock
 
 
 @dataclass
@@ -101,7 +102,10 @@ class Executor:
         prefill_graph_buckets: tuple[int, ...] = (),
         enable_mixed_batch: bool = False,
         enable_overlap: bool = True,
+        spec_runner: DSparkRunner | None = None,
     ) -> None:
+        if spec_runner is not None and enable_overlap:
+            raise ValueError("DSpark spec_runner requires enable_overlap=False")
         self.runtime_config = runtime_config
         self.plan_ring = plan_ring  # Kept alive for the entire lifetime of PyEngineCore.
         self.kv_pool = kv_pool
@@ -110,6 +114,7 @@ class Executor:
         self.kv_store = kv_store
         self.sampler = sampler
         self.enable_mixed_batch = enable_mixed_batch
+        self.spec_runner = spec_runner
 
         self.core = _finfer_core.PyEngineCore(
             runtime_config.to_json(),
@@ -270,6 +275,8 @@ class Executor:
                 f"prompt_len ({len(prompt)}) + max_new_tokens ({max_new_tokens}) "
                 f"exceeds max_seq_len ({self._max_seq_len})"
             )
+        if self.spec_runner is not None and not (temperature <= 0.0 or top_k == 1):
+            raise ValueError("DSpark phase 1 supports greedy decoding only")
 
         req_id = self._next_req_id
         self._next_req_id += 1
@@ -411,6 +418,36 @@ class Executor:
                 rec.finished = True
                 self._active_by_slot.pop((rec.slot, rec.gen), None)
 
+        return emitted_out
+
+    def _complete_decode_blocks(
+        self, step_id: int, blocks: list[TokenBlock]
+    ) -> list[tuple[int, int, bool]]:
+        tokens_flat: list[int] = []
+        lengths: list[int] = []
+        stop_mask = 0
+        for idx, block in enumerate(blocks):
+            tokens = [int(t) for t in block.tokens]
+            tokens_flat.extend(tokens)
+            lengths.append(len(tokens))
+            if block.stop:
+                stop_mask |= 1 << idx
+        emitted = self.core.complete_decode_step_blocks(
+            int(step_id), tokens_flat, lengths, stop_mask
+        )
+        emitted_out: list[tuple[int, int, bool]] = []
+        for req_id, tok_id, fin_flag in emitted:
+            rid = int(req_id)
+            tid = int(tok_id)
+            fin = bool(fin_flag)
+            rec = self._requests[rid]
+            if rec.cancelled:
+                continue
+            rec.token_ids.append(tid)
+            if fin:
+                rec.finished = True
+                self._active_by_slot.pop((rec.slot, rec.gen), None)
+            emitted_out.append((rid, tid, fin))
         return emitted_out
 
     def _drain_pending_decode(self) -> list[tuple[int, int, bool]]:
@@ -636,6 +673,13 @@ class Executor:
                     self.kv_store._prepared_total_pages,  # type: ignore[attr-defined]
                     self.kv_store._prepared_pin_slot,  # type: ignore[attr-defined]
                 )
+        req_slots = plan_view.req_slots.tolist()
+        req_gens = plan_view.req_generations.tolist()
+        seq_lens_list = plan_view.seq_lens.tolist()
+        recs = [
+            self._requests[self._active_by_slot[(int(s), int(g))]]
+            for s, g in zip(req_slots, req_gens)
+        ]
         if bucket is not None:
             self.attention.prepare(
                 plan_view,
@@ -656,15 +700,9 @@ class Executor:
             set_activity(
                 f"{mode_name} forward ({num_requests} reqs, {num_tokens} tokens)", watch=True
             )
+            if self.spec_runner is not None:
+                return self._execute_spec_sync(plan_view, recs, seq_lens_list)
             logits = self._forward_step(plan_view)
-
-        req_slots = plan_view.req_slots.tolist()
-        req_gens = plan_view.req_generations.tolist()
-        seq_lens_list = plan_view.seq_lens.tolist()
-        recs = [
-            self._requests[self._active_by_slot[(int(s), int(g))]]
-            for s, g in zip(req_slots, req_gens)
-        ]
 
         set_activity(f"{mode_name} sampling ({num_requests} reqs)", watch=True)
         sampled_list = self._sample_batch(logits, recs, plan_view.seq_lens)
@@ -685,6 +723,50 @@ class Executor:
             is_prefill=bool(plan_view.is_prefill),
             is_deferred=False,
         )
+
+    @torch.no_grad()
+    def _execute_spec_sync(
+        self,
+        plan_view,
+        recs: list[_RequestState],
+        seq_lens_list: list[int],
+    ) -> list[tuple[int, int, bool]]:
+        assert self.spec_runner is not None
+        step_id = int(plan_view.step_id)
+        if plan_view.is_prefill:
+            logits, aux_hidden = self.model.forward_step_with_hidden(
+                plan_view,
+                self.kv_pool,
+                self.attention,
+                self.kv_store,
+                self.spec_runner.target_layer_ids,
+            )
+            sampled_list = self._sample_batch(logits, recs, plan_view.seq_lens)
+            self.spec_runner.inject_prefill(plan_view, aux_hidden)
+            log.debug(
+                "executor step %s: mode=prefill reqs=%d tokens=%d spec",
+                step_id,
+                int(plan_view.num_requests),
+                int(plan_view.num_tokens),
+            )
+            return self._finish_synced_tokens(
+                step_id,
+                recs,
+                seq_lens_list,
+                sampled_list,
+                is_prefill=True,
+                is_deferred=False,
+            )
+        remaining = [r.max_new_tokens - len(r.token_ids) for r in recs]
+        blocks = self.spec_runner.decode_step(plan_view, remaining)
+        log.debug(
+            "executor step %s: mode=decode reqs=%d tokens=%d spec blocks=%d",
+            step_id,
+            int(plan_view.num_requests),
+            int(plan_view.num_tokens),
+            len(blocks),
+        )
+        return self._complete_decode_blocks(step_id, blocks)
 
     def _forward_step(self, plan_view) -> torch.Tensor:
         if plan_view.is_prefill:
