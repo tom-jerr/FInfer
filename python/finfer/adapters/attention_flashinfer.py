@@ -357,7 +357,11 @@ class FlashInferAttentionAdapter:
                 f"plan_view.num_requests {plan_view.num_requests} exceeds fixed wrapper max_batch {self._max_batch}"
             )
 
-        is_prefill = bool(plan_view.is_prefill)
+        num_requests = int(plan_view.num_requests)
+        is_prefill = bool(plan_view.is_prefill) or (
+            num_requests > 0
+            and int(plan_view.q_lens[:num_requests].max().item()) > 1
+        )
         if is_prefill and int(plan_view.num_tokens) > self.max_total_num_rows:
             raise ValueError(
                 f"plan_view.num_tokens {plan_view.num_tokens} exceeds fixed max_total_num_rows {self.max_total_num_rows}"

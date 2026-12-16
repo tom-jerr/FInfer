@@ -872,3 +872,66 @@ def test_sampler_determinism_after_simulated_rollback(
     u2 = sampler.sample(logits_t0, seeds, seq_lens_t0, temperature=0.8, top_k=-1, top_p=1.0)
     assert torch.equal(u1, u2)
     assert calls == ["plain", "plain"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_decode_plan_with_q_lens_gt_one_prepares_positions_and_matches_ref() -> None:
+    device = torch.device("cuda")
+    page_size = 16
+    kv_pool = KVPool(
+        num_layers=2, num_kv_heads=8, head_dim=128, num_pages=16,
+        page_size=page_size, max_batch=4, max_pages_per_req=4,
+        dtype=torch.bfloat16, device=device,
+    )
+    plan = _make_plan_view(
+        step_id=20,
+        step_mode=StepMode.DECODE,
+        req_slots=[0, 1],
+        q_lens=[3, 2],
+        seq_lens=[8, 7],
+        page_delta_req_slots=[0, 1],
+        page_delta_logical_pages=[0, 0],
+        page_delta_physical_pages=[2, 5],
+    )
+    kv_store = KVStoreAdapter(
+        rope_theta=1_000_000.0, max_batch=4, max_tokens=32,
+        max_pages_per_req=4, device=device,
+    )
+    kv_store.apply_page_deltas(plan, kv_pool)
+    kv_store.prepare(plan, kv_pool)
+    assert kv_store._meta.qo_indptr_gpu[:3].tolist() == [0, 3, 5]
+    assert kv_store._meta.tok_pos_gpu[:5].tolist() == [5, 6, 7, 5, 6]
+
+    q = torch.randn(5, 16, 128, dtype=torch.bfloat16, device=device)
+    k = torch.randn(5, 8, 128, dtype=torch.bfloat16, device=device)
+    v = torch.randn(5, 8, 128, dtype=torch.bfloat16, device=device)
+    attn = FlashInferAttentionAdapter(
+        max_batch=4, max_pages=16, num_qo_heads=16, num_kv_heads=8,
+        head_dim=128, page_size=page_size, max_total_num_rows=32,
+        dtype=torch.bfloat16, device=device,
+    )
+    attn.prepare(plan, kv_pool)
+    ref = TorchRefAttentionAdapter()
+    ref.prepare(plan, kv_pool)
+    kv_store.append_kv(q, k, v, plan, kv_pool, layer_idx=0)
+    out = torch.empty_like(q)
+    out_ref = torch.empty_like(q)
+    attn.forward(q, k, v, kv_pool, 0, out)
+    ref.forward(q, k, v, kv_pool, 0, out_ref)
+    assert _cosine_sim(out, out_ref) >= 0.999
+
+
+def test_adallm_prepare_uses_prefill_path_for_multi_token_decode_plan() -> None:
+    adapters = pytest.importorskip("finfer.adapters.attention_adallm")
+    adapter = adapters.AdaLLMFP8AttentionAdapter.__new__(
+        adapters.AdaLLMFP8AttentionAdapter
+    )
+    plan = _make_plan_view(
+        step_id=21,
+        step_mode=StepMode.DECODE,
+        req_slots=[0],
+        q_lens=[3],
+        seq_lens=[8],
+    )
+    adapter.prepare(plan, None)
+    assert adapter._max_q_len == 3

@@ -95,7 +95,7 @@ class KVStoreAdapter:
             return
 
         use_graph_pad = pad_to_batch is not None and not plan_view.is_prefill
-        decode_fast = not plan_view.is_prefill
+        decode_fast = (not plan_view.is_prefill) and active_nnz == active_batch
         out_batch = int(pad_to_batch) if pad_to_batch is not None else active_batch
         nnz = out_batch if use_graph_pad else active_nnz
         scratch = kv_pool.scratch_page_id if pad_to_batch is not None else None
@@ -109,7 +109,7 @@ class KVStoreAdapter:
             auto_record_slot=False,
             scratch_page_id=scratch,
         )
-        if decode_fast and active_nnz == active_batch:
+        if decode_fast:
             torch.sub(
                 self._meta.seq_lens_gpu[:out_batch],
                 1,

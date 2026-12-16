@@ -51,7 +51,8 @@ class AdaLLMFP8AttentionAdapter:
     ) -> None:
         # EngineBuilder binds the same workspace used by both eager and graphed KV writes.
         self._batch = pad_to_batch if pad_to_batch is not None else plan.num_requests
-        self._max_q_len = int(plan.q_lens.max()) if plan.is_prefill else 0
+        max_q_len = int(plan.q_lens.max()) if int(plan.num_requests) > 0 else 0
+        self._max_q_len = max_q_len if (plan.is_prefill or max_q_len > 1) else 0
 
     def forward(
         self, q: torch.Tensor, _k: torch.Tensor, _v: torch.Tensor,
