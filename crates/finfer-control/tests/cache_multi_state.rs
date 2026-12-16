@@ -1297,3 +1297,55 @@ fn deferred_decode_overlap_and_mid_pipeline_eos_cancellation() {
     let hit = sched.cache_mut().match_prefix(&full_seq, 100);
     assert_eq!(hit.matched_tokens, 16);
 }
+
+#[test]
+fn test_cache_trim_uncommitted_releases_only_uncommitted_full_pages() {
+    let specs = vec![make_kv_spec(4, 8)];
+    let mut cache = CacheManager::new(specs, true);
+    let h = SlotHandle::new(SlotId(0), Generation(1));
+    let item = StepReserveItem {
+        handle: h,
+        prev_seq_len: 0,
+        new_seq_len: 16,
+        is_new_admission: true,
+    };
+    cache.reserve_step(&[item], 0).unwrap();
+    assert_eq!(cache.free_pages(KV_STATE), Some(4));
+    cache.commit_step(h, 6, &[1, 2, 3, 4, 5, 6]);
+    cache.trim_uncommitted(h, 6);
+    assert_eq!(cache.free_pages(KV_STATE), Some(6));
+    assert_eq!(cache.active_pages(KV_STATE), Some(2));
+    assert!(cache.request_page(h, KV_STATE, 1).is_some());
+    assert!(cache.request_page(h, KV_STATE, 2).is_none());
+    cache.trim_uncommitted(h, 6);
+    assert_eq!(cache.free_pages(KV_STATE), Some(6));
+    assert_eq!(cache.active_pages(KV_STATE), Some(2));
+
+    // Bound prefix pages are retained even when committed_len is below them.
+    let h2 = SlotHandle::new(SlotId(1), Generation(1));
+    let tokens = [1, 2, 3, 4, 9, 10, 11, 12];
+    cache.bind_prefix(h2, &tokens, 4).unwrap();
+    let item2 = StepReserveItem {
+        handle: h2,
+        prev_seq_len: 4,
+        new_seq_len: 16,
+        is_new_admission: false,
+    };
+    cache.reserve_step(&[item2], 0).unwrap();
+    assert!(cache.request_page(h2, KV_STATE, 0).is_some());
+    let free_before = cache.free_pages(KV_STATE).unwrap();
+    cache.trim_uncommitted(h2, 8);
+    assert_eq!(cache.free_pages(KV_STATE), Some(free_before + 2));
+    assert!(cache.request_page(h2, KV_STATE, 0).is_some());
+    assert!(cache.request_page(h2, KV_STATE, 1).is_some());
+    assert!(cache.request_page(h2, KV_STATE, 2).is_none());
+    cache.trim_uncommitted(h2, 0);
+    assert!(cache.request_page(h2, KV_STATE, 0).is_some());
+    assert!(cache.request_page(h2, KV_STATE, 1).is_none());
+    let free_after = cache.free_pages(KV_STATE).unwrap();
+    cache.trim_uncommitted(h2, 0);
+    assert_eq!(cache.free_pages(KV_STATE), Some(free_after));
+    cache.release_request(h);
+    cache.release_request(h2);
+    assert_eq!(cache.active_pages(KV_STATE), Some(0));
+}

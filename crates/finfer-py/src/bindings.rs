@@ -21,6 +21,38 @@ fn to_usize(name: &str, value: i128) -> PyResult<usize> {
     })
 }
 
+fn flatten_decode_completions(
+    tokens_flat: Vec<u32>,
+    lengths: Vec<u32>,
+    stop_mask: u64,
+) -> PyResult<Vec<DecodeCompletion>> {
+    let mut completions = Vec::with_capacity(lengths.len());
+    let mut offset = 0usize;
+    for (idx, len) in lengths.into_iter().enumerate() {
+        let end = offset
+            .checked_add(len as usize)
+            .filter(|&end| end <= tokens_flat.len())
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "decode completion lengths do not match tokens_flat length {}",
+                    tokens_flat.len()
+                ))
+            })?;
+        completions.push(DecodeCompletion {
+            tokens: tokens_flat[offset..end].to_vec(),
+            stop: idx < 64 && ((stop_mask >> idx) & 1) != 0,
+        });
+        offset = end;
+    }
+    if offset != tokens_flat.len() {
+        return Err(PyValueError::new_err(format!(
+            "decode completion lengths sum {offset} does not match tokens_flat length {}",
+            tokens_flat.len()
+        )));
+    }
+    Ok(completions)
+}
+
 fn schedule_err_to_py(err: ScheduleError) -> PyErr {
     match err {
         ScheduleError::Contract(_)
@@ -199,30 +231,7 @@ impl PyEngineCore {
         lengths: Vec<u32>,
         stop_mask: u64,
     ) -> PyResult<Vec<(u64, u32, u32)>> {
-        let mut completions = Vec::with_capacity(lengths.len());
-        let mut offset = 0usize;
-        for (idx, len) in lengths.into_iter().enumerate() {
-            let end = offset
-                .checked_add(len as usize)
-                .filter(|&end| end <= tokens_flat.len())
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "decode completion lengths do not match tokens_flat length {}",
-                        tokens_flat.len()
-                    ))
-                })?;
-            completions.push(DecodeCompletion {
-                tokens: tokens_flat[offset..end].to_vec(),
-                stop: idx < 64 && ((stop_mask >> idx) & 1) != 0,
-            });
-            offset = end;
-        }
-        if offset != tokens_flat.len() {
-            return Err(PyValueError::new_err(format!(
-                "decode completion lengths sum {offset} does not match tokens_flat length {}",
-                tokens_flat.len()
-            )));
-        }
+        let completions = flatten_decode_completions(tokens_flat, lengths, stop_mask)?;
 
         let outcome = py
             .detach(|| {
@@ -259,6 +268,55 @@ impl PyEngineCore {
         Ok(active
             .into_iter()
             .map(|(rid, h)| (rid.0, h.slot.0, h.gen.0))
+            .collect())
+    }
+
+    /// Defers a width-aware Decode step's block materialization, returning active `(req_id, slot, gen)`.
+    fn complete_decode_deferred_blocks(
+        &mut self,
+        py: Python<'_>,
+        step_id: u64,
+    ) -> PyResult<Vec<(u64, u32, u32)>> {
+        let active = py
+            .detach(|| self.scheduler.complete_decode_deferred_blocks(step_id))
+            .map_err(schedule_err_to_py)?;
+        Ok(active
+            .into_iter()
+            .map(|(rid, h)| (rid.0, h.slot.0, h.gen.0))
+            .collect())
+    }
+
+    /// Patches flattened decode blocks into a deferred block step, returning `[(req_id, tok_id, finished)]`.
+    #[pyo3(signature = (step_id, tokens_flat, lengths, stop_mask))]
+    fn patch_deferred_decode_blocks(
+        &mut self,
+        py: Python<'_>,
+        step_id: u64,
+        tokens_flat: Vec<u32>,
+        lengths: Vec<u32>,
+        stop_mask: u64,
+    ) -> PyResult<Vec<(u64, u32, u32)>> {
+        let completions = flatten_decode_completions(tokens_flat, lengths, stop_mask)?;
+        let outcome = py
+            .detach(|| {
+                self.scheduler
+                    .patch_deferred_decode_blocks(step_id, &completions)
+            })
+            .map_err(schedule_err_to_py)?;
+
+        for (_, handle) in outcome.finished.iter().chain(outcome.cancelled.iter()) {
+            if let Some(entry) = self.live_gens.get_mut(handle.slot.0 as usize) {
+                if *entry == Some(handle.gen.0) {
+                    *entry = None;
+                    self.live_count = self.live_count.saturating_sub(1);
+                }
+            }
+        }
+
+        Ok(outcome
+            .emitted
+            .into_iter()
+            .map(|e| (e.req_id.0, e.token_id, u32::from(e.finished)))
             .collect())
     }
 

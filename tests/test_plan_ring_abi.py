@@ -503,3 +503,55 @@ def test_pyengine_complete_decode_step_blocks_validation_is_atomic() -> None:
         (request_id, 203, 1)
     ]
     assert core.live_requests() == 0
+
+
+def test_pyengine_deferred_blocks_roundtrip_and_retry() -> None:
+    cfg = _make_test_config(
+        max_batch=2,
+        max_tokens=16,
+        max_prefill_tokens=8,
+        max_page_updates=16,
+        num_pages=16,
+        page_size=4,
+        decode_verify_width=4,
+    )
+    ring = PlanRing(cfg.layout)
+    core = _finfer_core.PyEngineCore(
+        cfg.to_json(), ring.ptr, ring.ring_bytes, ring.slot_bytes, ring.num_slots
+    )
+    _slot, _gen = core.submit_request(7, [10, 11, 12], 8)
+
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan = ring.view(hdr[0], hdr)
+    assert core.complete_step(plan.step_id, [100], 0) == [(7, 100, 0)]
+
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan_n = ring.view(hdr[0], hdr)
+    assert plan_n.is_decode
+    assert plan_n.seq_lens.tolist() == [7]
+    deferred = core.complete_decode_deferred_blocks(plan_n.step_id)
+    assert len(deferred) == 1
+    assert deferred[0][0] == 7
+
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan_n1 = ring.view(hdr[0], hdr)
+    assert plan_n1.is_decode
+    assert plan_n1.seq_lens.tolist() == [11]
+    assert plan_n1.token_ids.tolist() == [0, 0, 0, 0]
+
+    emitted = core.patch_deferred_decode_blocks(plan_n.step_id, [201, 202], [2], 0)
+    assert emitted == [(7, 201, 0), (7, 202, 0)]
+
+    deferred2 = core.complete_decode_deferred_blocks(plan_n1.step_id)
+    assert len(deferred2) == 1
+    with pytest.raises(ValueError):
+        core.patch_deferred_decode_blocks(plan_n1.step_id, [203], [2], 0)
+    with pytest.raises(ValueError):
+        core.patch_deferred_decode_blocks(plan_n1.step_id, [], [0], 0)
+    emitted = core.patch_deferred_decode_blocks(plan_n1.step_id, [203], [1], 1)
+    assert emitted == [(7, 203, 1)]
+    assert core.live_requests() == 0
+    assert core.leaked_pages() == 0

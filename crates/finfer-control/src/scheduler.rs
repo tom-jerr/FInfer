@@ -120,6 +120,9 @@ pub trait CachePort {
     /// Commits a completed step's computed tokens up to `committed_len` into prefix cache storage.
     fn commit_step(&mut self, _handle: SlotHandle, _committed_len: u32, _step_tokens: &[u32]) {}
 
+    /// Releases uncommitted reserved pages beyond `committed_len`.
+    fn trim_uncommitted(&mut self, _handle: SlotHandle, _committed_len: u32) {}
+
     /// Releases all pages and slots owned by `handle` (idempotent if already released).
     fn release_request(&mut self, handle: SlotHandle);
 }
@@ -169,6 +172,7 @@ pub struct SlotEntry {
     pub q_len: u32,
     pub prev_seq_len: u32,
     pub new_seq_len: u32,
+    pub dependency_step: Option<u64>,
 }
 
 /// Fixed two-state ring slot entry preventing per-step heap transaction machines.
@@ -300,6 +304,8 @@ struct ActiveRequest {
     prefill_pos: u32,
     prefill_target_len: u32,
     committed_len: u32,
+    provisional_len: Option<u32>,
+    deferred_step: Option<u64>,
 }
 
 impl ActiveRequest {
@@ -688,6 +694,15 @@ struct DeferredDecodeEntry {
     pre_cancelled: bool,
 }
 
+#[derive(Debug, Clone)]
+struct DeferredBlockEntry {
+    handle: SlotHandle,
+    req_id: ReqId,
+    base_seq_len: u32,
+    window: u32,
+    pre_cancelled: bool,
+}
+
 /// Model- and backend-agnostic continuous batching scheduler.
 pub struct Scheduler<C: CachePort> {
     config: RuntimeConfig,
@@ -695,6 +710,7 @@ pub struct Scheduler<C: CachePort> {
     slots: Vec<SlotRecord>,
     in_flight: [InFlightSlot; PLAN_RING_SLOTS],
     deferred_decodes: HashMap<u64, Vec<DeferredDecodeEntry>>,
+    deferred_blocks: HashMap<u64, Vec<DeferredBlockEntry>>,
     next_ring_slot: usize,
     next_step_id: u64,
     next_submit_seq: u64,
@@ -722,6 +738,7 @@ impl<C: CachePort> Scheduler<C> {
             slots,
             in_flight: std::array::from_fn(|_| InFlightSlot::Free),
             deferred_decodes: HashMap::new(),
+            deferred_blocks: HashMap::new(),
             next_ring_slot: 0,
             next_step_id: 1,
             next_submit_seq: 0,
@@ -804,6 +821,8 @@ impl<C: CachePort> Scheduler<C> {
             prefill_pos: 0,
             prefill_target_len,
             committed_len: 0,
+            provisional_len: None,
+            deferred_step: None,
         });
         Ok(handle)
     }
@@ -825,6 +844,14 @@ impl<C: CachePort> Scheduler<C> {
             .ok_or(ScheduleError::InvalidSlotHandle(handle))?;
         req.fsm.transition(FsmEvent::Cancel)?;
         slot_rec.gen = slot_rec.gen.next();
+
+        for entries in self.deferred_blocks.values_mut() {
+            for entry in entries {
+                if entry.handle == handle {
+                    entry.pre_cancelled = true;
+                }
+            }
+        }
 
         let mut marked_in_flight = false;
         for ring_slot in &mut self.in_flight {
@@ -855,13 +882,26 @@ impl<C: CachePort> Scheduler<C> {
         if self.is_handle_in_flight(handle) {
             return Err(ScheduleError::RequestInFlight(handle));
         }
+        let slot_idx = handle.slot.0 as usize;
+        let protected = {
+            let slot_rec = self
+                .slots
+                .get(slot_idx)
+                .ok_or(ScheduleError::InvalidSlotHandle(handle))?;
+            if !slot_rec.matches(handle) {
+                return Err(ScheduleError::InvalidSlotHandle(handle));
+            }
+            slot_rec.request.as_ref().is_some_and(|r| {
+                r.provisional_len.is_some() || r.deferred_step.is_some()
+            }) || self.handle_has_deferred_entry(handle)
+        };
+        if protected {
+            return Err(ScheduleError::RequestInFlight(handle));
+        }
         let slot_rec = self
             .slots
-            .get_mut(handle.slot.0 as usize)
+            .get_mut(slot_idx)
             .ok_or(ScheduleError::InvalidSlotHandle(handle))?;
-        if !slot_rec.matches(handle) {
-            return Err(ScheduleError::InvalidSlotHandle(handle));
-        }
         let req = slot_rec
             .request
             .as_mut()
@@ -999,6 +1039,20 @@ impl<C: CachePort> Scheduler<C> {
                 actual: sampled_tokens.len(),
             });
         }
+        if entries.iter().any(|entry| {
+            entry
+                .dependency_step
+                .is_some_and(|dep| self.deferred_blocks.contains_key(&dep))
+        }) {
+            self.in_flight[ring_idx] = InFlightSlot::InFlight {
+                step_id,
+                entries,
+                cancel_mask,
+            };
+            return Err(ScheduleError::InvalidRequest(
+                "decode successor completed before deferred predecessor patch",
+            ));
+        }
 
         let mut outcome = StepOutcome {
             step_id,
@@ -1131,6 +1185,14 @@ impl<C: CachePort> Scheduler<C> {
             Err(ScheduleError::InvalidRequest(
                 "complete_decode_step_blocks requires a Decode step",
             ))
+        } else if entries.iter().any(|entry| {
+            entry
+                .dependency_step
+                .is_some_and(|dep| self.deferred_blocks.contains_key(&dep))
+        }) {
+            Err(ScheduleError::InvalidRequest(
+                "decode successor completed before deferred predecessor patch",
+            ))
         } else if completions.len() != entries.len() {
             Err(ScheduleError::TokenCountMismatch {
                 expected: entries.len(),
@@ -1237,7 +1299,7 @@ impl<C: CachePort> Scheduler<C> {
                 slot_rec.gen = slot_rec.gen.next();
 
                 // Cancel any speculative in-flight successor for this handle, as in
-                // `patch_deferred_decode`, so it drops its extra tokens and releases pages.
+                // `patch_deferred_decode_blocks`, so it drops its extra tokens and releases pages.
                 let mut marked_in_flight = false;
                 for ring_slot in &mut self.in_flight {
                     if let InFlightSlot::InFlight {
@@ -1258,6 +1320,333 @@ impl<C: CachePort> Scheduler<C> {
                     self.cache.release_request(entry.handle);
                 }
                 outcome.finished.push((req.req_id, entry.handle));
+            } else if !self.handle_has_in_flight_entry(entry.handle) {
+                self.cache.trim_uncommitted(entry.handle, committed_len);
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    /// Defers block materialization for a width-aware Decode step so step N+1 can be
+    /// scheduled while the GPU computes step N.
+    ///
+    /// Records the actual committed length before N without touching generated tokens,
+    /// committed length, or the prefix cache; sets provisional progress for the successor.
+    pub fn complete_decode_deferred_blocks(
+        &mut self,
+        step_id: u64,
+    ) -> Result<Vec<(ReqId, SlotHandle)>, ScheduleError> {
+        let Some(ring_idx) = self.in_flight.iter().position(|slot| match slot {
+            InFlightSlot::Free => false,
+            InFlightSlot::InFlight { step_id: id, .. } => *id == step_id,
+        }) else {
+            return Err(ScheduleError::UnknownStep(step_id));
+        };
+
+        let taken = std::mem::replace(&mut self.in_flight[ring_idx], InFlightSlot::Free);
+        let InFlightSlot::InFlight {
+            entries,
+            cancel_mask,
+            ..
+        } = taken
+        else {
+            unreachable!("matched InFlight variant above");
+        };
+
+        if entries.iter().any(|e| e.was_prefill) {
+            self.in_flight[ring_idx] = InFlightSlot::InFlight {
+                step_id,
+                entries,
+                cancel_mask,
+            };
+            return Err(ScheduleError::InvalidRequest(
+                "complete_decode_deferred_blocks requires a Decode step",
+            ));
+        }
+
+        let mut depth_violation = false;
+        for (idx, entry) in entries.iter().enumerate() {
+            if (cancel_mask & (1u64 << idx)) != 0 {
+                continue;
+            }
+            let Some(slot_rec) = self.slots.get(entry.handle.slot.0 as usize) else {
+                continue;
+            };
+            if !slot_rec.matches(entry.handle) {
+                continue;
+            }
+            if let Some(req) = slot_rec.request.as_ref() {
+                if req.provisional_len.is_some()
+                    || req.deferred_step.is_some()
+                    || self.handle_has_deferred_entry(entry.handle)
+                {
+                    depth_violation = true;
+                    break;
+                }
+            }
+        }
+        if depth_violation {
+            self.in_flight[ring_idx] = InFlightSlot::InFlight {
+                step_id,
+                entries,
+                cancel_mask,
+            };
+            return Err(ScheduleError::InvalidRequest(
+                "deferred decode chain depth greater than one",
+            ));
+        }
+
+        let mut deferred = Vec::with_capacity(entries.len());
+        let mut active_out = Vec::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            let is_cancelled = (cancel_mask & (1u64 << idx)) != 0;
+            let live = if is_cancelled {
+                None
+            } else {
+                self.slots
+                    .get_mut(entry.handle.slot.0 as usize)
+                    .filter(|s| s.matches(entry.handle))
+                    .and_then(|s| s.request.as_mut())
+            };
+
+            let Some(req) = live else {
+                self.cache.release_request(entry.handle);
+                deferred.push(DeferredBlockEntry {
+                    handle: entry.handle,
+                    req_id: entry.req_id,
+                    base_seq_len: 0,
+                    window: entry.q_len,
+                    pre_cancelled: true,
+                });
+                continue;
+            };
+
+            let base_seq_len = req.committed_len;
+            let window = entry.q_len;
+            req.provisional_len =
+                Some(base_seq_len.saturating_add(self.config.decode_verify_width));
+            req.deferred_step = Some(step_id);
+            deferred.push(DeferredBlockEntry {
+                handle: entry.handle,
+                req_id: entry.req_id,
+                base_seq_len,
+                window,
+                pre_cancelled: false,
+            });
+            active_out.push((entry.req_id, entry.handle));
+        }
+
+        self.deferred_blocks.insert(step_id, deferred);
+        Ok(active_out)
+    }
+
+    /// Patches real GPU results for a deferred block decode step, rebasing any in-flight
+    /// successor and releasing uncommitted pages when no successor exists.
+    pub fn patch_deferred_decode_blocks(
+        &mut self,
+        step_id: u64,
+        completions: &[DecodeCompletion],
+    ) -> Result<StepOutcome, ScheduleError> {
+        if self.deferred_blocks.keys().any(|&pending| pending < step_id) {
+            return Err(ScheduleError::InvalidRequest(
+                "out-of-order deferred decode block patch",
+            ));
+        }
+        let Some(entries) = self.deferred_blocks.remove(&step_id) else {
+            return Err(ScheduleError::UnknownStep(step_id));
+        };
+
+        let validation = if completions.len() != entries.len() {
+            Err(ScheduleError::TokenCountMismatch {
+                expected: entries.len(),
+                actual: completions.len(),
+            })
+        } else if completions
+            .iter()
+            .zip(&entries)
+            .any(|(c, e)| c.tokens.is_empty() || c.tokens.len() as u32 > e.window)
+        {
+            Err(ScheduleError::InvalidRequest(
+                "deferred decode block completion token count out of range",
+            ))
+        } else {
+            Ok(())
+        };
+        if let Err(err) = validation {
+            self.deferred_blocks.insert(step_id, entries);
+            return Err(err);
+        }
+
+        // Validate successor rebase bounds before mutating any request or cache state.
+        let width = self.config.decode_verify_width;
+        let mut rebase_violation = false;
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.pre_cancelled {
+                continue;
+            }
+            let Some(req) = self
+                .slots
+                .get(entry.handle.slot.0 as usize)
+                .filter(|s| s.matches(entry.handle))
+                .and_then(|s| s.request.as_ref())
+            else {
+                continue;
+            };
+            let completion = &completions[idx];
+            let remaining = req
+                .max_new_tokens
+                .saturating_sub(req.generated_tokens.len() as u32);
+            let len = (completion.tokens.len() as u32).min(remaining);
+            let finished = completion.stop
+                || (completion.tokens.len() as u32 > remaining)
+                || (req.generated_tokens.len() as u32 + len >= req.max_new_tokens);
+            if finished {
+                continue;
+            }
+            let committed_len = entry.base_seq_len.saturating_add(len);
+            for ring_slot in &self.in_flight {
+                if let InFlightSlot::InFlight { entries: inf, .. } = ring_slot {
+                    if inf.iter().any(|inf_entry| {
+                        inf_entry.handle == entry.handle
+                            && inf_entry.dependency_step == Some(step_id)
+                            && committed_len.saturating_add(width) > inf_entry.new_seq_len
+                    }) {
+                        rebase_violation = true;
+                        break;
+                    }
+                }
+            }
+            if rebase_violation {
+                break;
+            }
+        }
+        if rebase_violation {
+            self.deferred_blocks.insert(step_id, entries);
+            return Err(ScheduleError::InvalidRequest(
+                "deferred successor rebase exceeds plan upper bound",
+            ));
+        }
+
+        let mut outcome = StepOutcome {
+            step_id,
+            emitted: Vec::new(),
+            finished: Vec::new(),
+            cancelled: Vec::new(),
+        };
+
+        for (idx, entry) in entries.into_iter().enumerate() {
+            if entry.pre_cancelled {
+                outcome.cancelled.push((entry.req_id, entry.handle));
+                continue;
+            }
+            let slot_idx = entry.handle.slot.0 as usize;
+            let matches_live = self
+                .slots
+                .get(slot_idx)
+                .is_some_and(|s| s.matches(entry.handle));
+            if !matches_live {
+                outcome.cancelled.push((entry.req_id, entry.handle));
+                continue;
+            }
+
+            let completion = &completions[idx];
+            let (finished_now, committed_len, kv_tokens) = {
+                let req = self.slots[slot_idx]
+                    .request
+                    .as_mut()
+                    .expect("matches_live checked is_some");
+                let old_anchor = req.last_token();
+                let remaining = req
+                    .max_new_tokens
+                    .saturating_sub(req.generated_tokens.len() as u32);
+                let mut tokens = completion.tokens.clone();
+                let truncated = tokens.len() as u32 > remaining;
+                tokens.truncate(remaining as usize);
+                let finished_now = completion.stop
+                    || truncated
+                    || (req.generated_tokens.len() as u32 + tokens.len() as u32)
+                        >= req.max_new_tokens;
+
+                let committed_len = entry.base_seq_len + tokens.len() as u32;
+                req.committed_len = committed_len;
+                let mut kv_tokens = Vec::with_capacity(tokens.len());
+                if !tokens.is_empty() {
+                    kv_tokens.push(old_anchor);
+                    kv_tokens.extend_from_slice(&tokens[..tokens.len() - 1]);
+                }
+
+                let last_idx = tokens.len().saturating_sub(1);
+                for (tok_idx, &tok) in tokens.iter().enumerate() {
+                    req.generated_tokens.push(tok);
+                    outcome.emitted.push(TokenEmission {
+                        req_id: req.req_id,
+                        handle: entry.handle,
+                        token_id: tok,
+                        finished: finished_now && tok_idx == last_idx,
+                    });
+                }
+
+                if finished_now {
+                    req.fsm.transition(FsmEvent::Finish)?;
+                } else {
+                    req.provisional_len = None;
+                    req.deferred_step = None;
+                }
+                (finished_now, committed_len, kv_tokens)
+            };
+
+            if !kv_tokens.is_empty() {
+                self.cache
+                    .commit_step(entry.handle, committed_len, &kv_tokens);
+            }
+
+            if finished_now {
+                let slot_rec = &mut self.slots[slot_idx];
+                let req = slot_rec.request.take().expect("finished request present");
+                slot_rec.gen = slot_rec.gen.next();
+                let mut marked_in_flight = false;
+                for ring_slot in &mut self.in_flight {
+                    if let InFlightSlot::InFlight {
+                        entries: inf_entries,
+                        cancel_mask,
+                        ..
+                    } = ring_slot
+                    {
+                        for (inf_idx, inf_entry) in inf_entries.iter().enumerate() {
+                            if inf_entry.handle == entry.handle {
+                                *cancel_mask |= 1u64 << inf_idx;
+                                marked_in_flight = true;
+                            }
+                        }
+                    }
+                }
+                if !marked_in_flight {
+                    self.cache.release_request(entry.handle);
+                }
+                outcome.finished.push((req.req_id, entry.handle));
+            } else {
+                let mut has_successor = false;
+                for ring_slot in &mut self.in_flight {
+                    if let InFlightSlot::InFlight {
+                        entries: inf_entries,
+                        ..
+                    } = ring_slot
+                    {
+                        for inf_entry in inf_entries.iter_mut() {
+                            if inf_entry.handle == entry.handle
+                                && inf_entry.dependency_step == Some(step_id)
+                            {
+                                inf_entry.prev_seq_len = committed_len;
+                                inf_entry.new_seq_len = committed_len + width;
+                                has_successor = true;
+                            }
+                        }
+                    }
+                }
+                if !has_successor {
+                    self.cache.trim_uncommitted(entry.handle, committed_len);
+                }
             }
         }
 
@@ -1481,15 +1870,31 @@ impl<C: CachePort> Scheduler<C> {
         })
     }
 
+    fn handle_has_deferred_entry(&self, handle: SlotHandle) -> bool {
+        self.deferred_blocks
+            .values()
+            .any(|entries| entries.iter().any(|e| e.handle == handle))
+    }
+
+    fn handle_has_in_flight_entry(&self, handle: SlotHandle) -> bool {
+        self.is_handle_in_flight(handle)
+    }
+
     fn collect_candidates(&self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
         let mut prefilling = Vec::new();
         let mut queued = Vec::new();
         let mut decoding = Vec::new();
+        let deferred_pending = !self.deferred_blocks.is_empty();
 
         for (idx, slot) in self.slots.iter().enumerate() {
             let Some(req) = slot.request.as_ref() else {
                 continue;
             };
+            if deferred_pending
+                && (req.fsm.state() != RequestState::Decoding || req.deferred_step.is_none())
+            {
+                continue;
+            }
             let handle = SlotHandle::new(SlotId(idx as u32), slot.gen);
             if self.is_handle_in_flight(handle) {
                 continue;
@@ -1610,6 +2015,7 @@ impl<C: CachePort> Scheduler<C> {
                         q_len,
                         prev_seq_len,
                         new_seq_len,
+                        dependency_step: None,
                     },
                     &chunk_tokens,
                     is_new,
@@ -1660,6 +2066,9 @@ impl<C: CachePort> Scheduler<C> {
                     }
                     // 3. Remaining Prefilling request still OOMs: preempt a non-in-flight victim
                     //    (Decoding first, then another Prefilling peer) to break multi-Prefill deadlock.
+                    if !self.deferred_blocks.is_empty() {
+                        return Ok(None);
+                    }
                     if let Some(victim) = self.find_preemptable_victim_excluding(&candidates) {
                         self.preempt(victim)?;
                         continue;
@@ -1712,6 +2121,9 @@ impl<C: CachePort> Scheduler<C> {
                     return Ok(Some(scheduled));
                 }
                 Err(ScheduleError::Cache(CacheError::OutOfMemory { .. })) => {
+                    if !self.deferred_blocks.is_empty() {
+                        return Ok(None);
+                    }
                     // If another paused Prefilling request holds pages, preempt it first;
                     // otherwise if >1 Decoding requests are contending, preempt the lowest-priority victim.
                     if let Some(prefill_victim) = self.find_preemptable_prefill_victim() {
@@ -1739,11 +2151,13 @@ impl<C: CachePort> Scheduler<C> {
             let slot_rec = &self.slots[idx];
             let req = slot_rec.request.as_ref().expect("decoding present");
             let handle = SlotHandle::new(SlotId(idx as u32), slot_rec.gen);
-            let prev_seq_len = req.committed_len;
+            let prev_seq_len = req.provisional_len.unwrap_or(req.committed_len);
             let width = self.config.decode_verify_width;
             let new_seq_len = prev_seq_len + width;
             let mut tokens = vec![0u32; width as usize];
-            tokens[0] = req.last_token();
+            if req.provisional_len.is_none() {
+                tokens[0] = req.last_token();
+            }
             draft.push_entry(
                 SlotEntry {
                     handle,
@@ -1752,6 +2166,7 @@ impl<C: CachePort> Scheduler<C> {
                     q_len: width,
                     prev_seq_len,
                     new_seq_len,
+                    dependency_step: req.deferred_step,
                 },
                 &tokens,
                 false,
@@ -1771,7 +2186,12 @@ impl<C: CachePort> Scheduler<C> {
                     }
                     let req = slot.request.as_ref()?;
                     let handle = SlotHandle::new(SlotId(idx as u32), slot.gen);
-                    if req.fsm.state() == target_state && !self.is_handle_in_flight(handle) {
+                    if req.fsm.state() == target_state
+                        && req.provisional_len.is_none()
+                        && req.deferred_step.is_none()
+                        && !self.handle_has_deferred_entry(handle)
+                        && !self.is_handle_in_flight(handle)
+                    {
                         Some((req.priority, Reverse(req.submit_seq), handle))
                     } else {
                         None
@@ -1791,7 +2211,11 @@ impl<C: CachePort> Scheduler<C> {
             .filter_map(|(idx, slot)| {
                 let req = slot.request.as_ref()?;
                 let handle = SlotHandle::new(SlotId(idx as u32), slot.gen);
-                if req.fsm.state() == RequestState::Prefilling && !self.is_handle_in_flight(handle)
+                if req.fsm.state() == RequestState::Prefilling
+                    && req.provisional_len.is_none()
+                    && req.deferred_step.is_none()
+                    && !self.handle_has_deferred_entry(handle)
+                    && !self.is_handle_in_flight(handle)
                 {
                     Some((req.priority, Reverse(req.submit_seq), handle))
                 } else {

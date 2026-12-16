@@ -1516,6 +1516,38 @@ impl CacheManager {
         }
     }
 
+    /// Releases full pages beyond `ceil(committed_len / page_size)`, keeping bound prefix pages.
+    pub fn trim_uncommitted(&mut self, handle: SlotHandle, committed_len: u32) {
+        let Some(req) = self.requests.get(&handle) else {
+            return;
+        };
+        let committed_len = committed_len.max(req.committed_len);
+        let mut targets = vec![0usize; self.pools.len()];
+        for (s_idx, target) in targets.iter_mut().enumerate() {
+            let Some(paged) = self.pools[s_idx].as_paged() else {
+                continue;
+            };
+            let bound = self.requests[&handle].bound_prefix_pages[s_idx] as usize;
+            *target = (Self::required_pages_for_len(paged, committed_len) as usize).max(bound);
+        }
+        for (s_idx, &target) in targets.iter().enumerate() {
+            let mut freed = Vec::new();
+            if let Some(req) = self.requests.get_mut(&handle) {
+                while req.paged_pages[s_idx].len() > target {
+                    freed.push(req.paged_pages[s_idx].pop().expect("len > target"));
+                }
+            }
+            if let Some(paged) = self.pools[s_idx].as_paged_mut() {
+                for phys in freed {
+                    paged.dec_ref(phys);
+                }
+            }
+        }
+        if let Some(req) = self.requests.get_mut(&handle) {
+            req.reserved_len = req.reserved_len.min(committed_len);
+        }
+    }
+
     /// Releases all pages, fixed slots, and checkpoint pins held by `handle` (idempotent).
     pub fn release_request(&mut self, handle: SlotHandle) {
         let Some(req) = self.requests.remove(&handle) else {
@@ -2181,6 +2213,10 @@ impl CachePort for CacheManager {
 
     fn commit_step(&mut self, handle: SlotHandle, committed_len: u32, step_tokens: &[u32]) {
         CacheManager::commit_step(self, handle, committed_len, step_tokens);
+    }
+
+    fn trim_uncommitted(&mut self, handle: SlotHandle, committed_len: u32) {
+        CacheManager::trim_uncommitted(self, handle, committed_len);
     }
 
     fn release_request(&mut self, handle: SlotHandle) {

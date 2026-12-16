@@ -4,7 +4,7 @@ use finfer_control::coordinator::{EpochDecision, GroupCoordinator, RankAction, S
 use finfer_control::fsm::{FsmError, FsmEvent, RequestFSM, RequestState};
 use finfer_control::scheduler::{
     CacheError, CachePort, DecodeCompletion, InFlightSlot, PageDelta, PlanPayload, PlanTarget,
-    RequestInput, ScheduleError, Scheduler, StepCachePlan, StepReserveItem,
+    RequestInput, ScheduleError, Scheduler, SlotEntry, StepCachePlan, StepReserveItem,
 };
 use finfer_core::abi::{PlanFlags, PlanHeader, PlanLayout, ABI_VERSION, PLAN_RING_SLOTS};
 use finfer_core::config::{RuntimeConfig, StepMode};
@@ -109,6 +109,7 @@ struct MockCache {
     release_counts: HashMap<SlotHandle, u32>,
     prefix_match_len: u32,
     commit_calls: Vec<(SlotHandle, u32, Vec<u32>)>,
+    trim_calls: Vec<(SlotHandle, u32)>,
 }
 
 impl MockCache {
@@ -121,6 +122,7 @@ impl MockCache {
             release_counts: HashMap::new(),
             prefix_match_len: 0,
             commit_calls: Vec::new(),
+            trim_calls: Vec::new(),
         }
     }
 
@@ -298,6 +300,18 @@ impl CachePort for MockCache {
     fn commit_step(&mut self, handle: SlotHandle, committed_len: u32, step_tokens: &[u32]) {
         self.commit_calls
             .push((handle, committed_len, step_tokens.to_vec()));
+    }
+
+    fn trim_uncommitted(&mut self, handle: SlotHandle, committed_len: u32) {
+        self.trim_calls.push((handle, committed_len));
+        let target = committed_len.div_ceil(self.page_size) as usize;
+        let mut freed = Vec::new();
+        if let Some(pages) = self.req_pages.get_mut(&handle) {
+            while pages.len() > target {
+                freed.push(pages.pop().expect("len > target"));
+            }
+        }
+        self.free_pages.extend(freed);
     }
 
     fn release_request(&mut self, handle: SlotHandle) {
@@ -1428,4 +1442,389 @@ fn scheduler_decode_block_rejects_bad_completions_without_state_loss() {
         .unwrap();
     assert_eq!(out.emitted.len(), 2);
     assert!(out.emitted.last().unwrap().finished);
+}
+
+fn in_flight_entry(sched: &Scheduler<MockCache>, step_id: u64) -> Option<SlotEntry> {
+    sched.in_flight_slots().iter().find_map(|slot| match slot {
+        InFlightSlot::InFlight {
+            step_id: id,
+            entries,
+            ..
+        } if *id == step_id => entries.first().copied(),
+        _ => None,
+    })
+}
+
+fn in_flight_cancel_mask(sched: &Scheduler<MockCache>, step_id: u64) -> Option<u64> {
+    sched.in_flight_slots().iter().find_map(|slot| match slot {
+        InFlightSlot::InFlight {
+            step_id: id,
+            cancel_mask,
+            ..
+        } if *id == step_id => Some(*cancel_mask),
+        _ => None,
+    })
+}
+
+#[test]
+fn test_scheduler_deferred_blocks_rebase_successor_and_trim() {
+    let cfg = test_config_with_width(1, 4, 1, 4);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 16));
+    let mut target = RecordingTarget::new();
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![10, 11, 12],
+            max_new_tokens: 8,
+            priority: 0,
+        })
+        .unwrap();
+
+    let prefill = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(prefill.header.step_id, &[100], 0).unwrap();
+    assert_eq!(sched.generated_tokens(h), Some(&[100][..]));
+    let commits_before = sched.cache().commit_calls.len();
+
+    let step_n = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    assert_eq!(step_n.header.step_mode, StepMode::Decode as u32);
+    assert_eq!(target.last_seq_lens, vec![7]); // L=3 + W=4
+    assert_eq!(target.last_token_ids, vec![100, 0, 0, 0]);
+    let n_id = step_n.header.step_id;
+
+    let active = sched.complete_decode_deferred_blocks(n_id).unwrap();
+    assert_eq!(active, vec![(ReqId(1), h)]);
+    assert_eq!(sched.generated_tokens(h), Some(&[100][..]));
+    assert_eq!(sched.cache().commit_calls.len(), commits_before);
+
+    let step_n1 = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    assert_eq!(step_n1.header.step_mode, StepMode::Decode as u32);
+    assert_eq!(target.last_seq_lens, vec![11]); // L + 2W
+    assert_eq!(target.last_token_ids, vec![0, 0, 0, 0]); // provisional placeholder
+    let n1_id = step_n1.header.step_id;
+    let n1_entry = in_flight_entry(&sched, n1_id).expect("N+1 in flight");
+    assert_eq!(n1_entry.prev_seq_len, 7);
+    assert_eq!(n1_entry.new_seq_len, 11);
+    assert_eq!(n1_entry.dependency_step, Some(n_id));
+
+    let out = sched
+        .patch_deferred_decode_blocks(
+            n_id,
+            &[DecodeCompletion {
+                tokens: vec![201, 202],
+                stop: false,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        out.emitted
+            .iter()
+            .map(|e| (e.req_id.0, e.token_id, e.finished))
+            .collect::<Vec<_>>(),
+        vec![(1, 201, false), (1, 202, false)]
+    );
+    assert!(out.finished.is_empty());
+    let n1_entry = in_flight_entry(&sched, n1_id).expect("N+1 in flight");
+    assert_eq!(n1_entry.prev_seq_len, 5); // L + e = 3 + 2
+    assert_eq!(n1_entry.new_seq_len, 9); // 5 + W
+    assert_eq!(n1_entry.dependency_step, Some(n_id));
+    assert_eq!(sched.generated_tokens(h), Some(&[100, 201, 202][..]));
+    assert_eq!(sched.cache().last_commit(), Some(&(h, 5, vec![100, 201])));
+    assert!(sched.cache().trim_calls.is_empty());
+
+    // Complete N+1 with e=1 via the deferred patch path (no successor -> trim).
+    let active_n1 = sched.complete_decode_deferred_blocks(n1_id).unwrap();
+    assert_eq!(active_n1, vec![(ReqId(1), h)]);
+    let out_n1 = sched
+        .patch_deferred_decode_blocks(
+            n1_id,
+            &[DecodeCompletion {
+                tokens: vec![203],
+                stop: false,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        out_n1
+            .emitted
+            .iter()
+            .map(|e| e.token_id)
+            .collect::<Vec<_>>(),
+        vec![203]
+    );
+    assert_eq!(sched.generated_tokens(h), Some(&[100, 201, 202, 203][..]));
+    assert_eq!(sched.cache().last_commit(), Some(&(h, 6, vec![202])));
+    assert_eq!(sched.cache().trim_calls, vec![(h, 6)]);
+    // 16 total pages, committed 6 -> ceil(6/4)=2 retained, 1 reserved page released.
+    assert_eq!(sched.cache().active_page_count(), 2);
+    assert_eq!(sched.cache().free_page_count(), 14);
+    assert!(sched
+        .in_flight_slots()
+        .iter()
+        .all(|s| matches!(s, InFlightSlot::Free)));
+}
+
+#[test]
+fn test_scheduler_deferred_block_finish_cancels_successor_once() {
+    let cfg = test_config_with_width(1, 4, 1, 4);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 16));
+    let mut target = RecordingTarget::new();
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![10, 11, 12],
+            max_new_tokens: 8,
+            priority: 0,
+        })
+        .unwrap();
+
+    let prefill = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(prefill.header.step_id, &[100], 0).unwrap();
+
+    let step_n = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let n_id = step_n.header.step_id;
+    sched.complete_decode_deferred_blocks(n_id).unwrap();
+    let step_n1 = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let n1_id = step_n1.header.step_id;
+
+    let out = sched
+        .patch_deferred_decode_blocks(
+            n_id,
+            &[DecodeCompletion {
+                tokens: vec![201],
+                stop: true,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        out.emitted
+            .iter()
+            .map(|e| (e.token_id, e.finished))
+            .collect::<Vec<_>>(),
+        vec![(201, true)]
+    );
+    assert!(out.finished.contains(&(ReqId(1), h)));
+    assert_eq!(sched.request_state(h), None);
+    assert_eq!(sched.cache().release_count(h), 0);
+    assert_eq!(in_flight_cancel_mask(&sched, n1_id), Some(1));
+
+    let out_n1 = sched
+        .complete_decode_step_blocks(
+            n1_id,
+            &[DecodeCompletion {
+                tokens: vec![999],
+                stop: false,
+            }],
+        )
+        .unwrap();
+    assert!(out_n1.emitted.is_empty());
+    assert_eq!(out_n1.cancelled, vec![(ReqId(1), h)]);
+    assert_eq!(sched.cache().release_count(h), 1);
+    assert_eq!(sched.cache().active_page_count(), 0);
+    assert_eq!(sched.cache().free_page_count(), 16);
+}
+
+#[test]
+fn test_scheduler_deferred_block_cancel_and_preempt_guards() {
+    let cfg = test_config_with_width(2, 4, 1, 4);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 16));
+    let mut target = RecordingTarget::new();
+    let h1 = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![10, 11, 12],
+            max_new_tokens: 8,
+            priority: 0,
+        })
+        .unwrap();
+    let prefill = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(prefill.header.step_id, &[100], 0).unwrap();
+    let commits_before = sched.cache().commit_calls.len();
+    let h2 = sched
+        .submit(RequestInput {
+            req_id: ReqId(2),
+            prompt_tokens: vec![20, 21],
+            max_new_tokens: 4,
+            priority: 1,
+        })
+        .unwrap();
+
+    let step_n = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    assert_eq!(step_n.header.step_mode, StepMode::Decode as u32);
+    assert_eq!(target.last_req_slots, vec![h1.slot.0]);
+    let n_id = step_n.header.step_id;
+    sched.complete_decode_deferred_blocks(n_id).unwrap();
+
+    assert!(sched.preempt(h1).is_err());
+    assert_eq!(sched.request_state(h1), Some(RequestState::Decoding));
+
+    // Scheduling while deferred yields only the decode successor, never the queued prefill.
+    let step_n1 = sched
+        .schedule_step_with_mixed(0, &mut target, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step_n1.header.step_mode, StepMode::Decode as u32);
+    assert_eq!(target.last_req_slots, vec![h1.slot.0]);
+    assert_eq!(target.last_seq_lens, vec![11]);
+    assert_eq!(sched.request_state(h2), Some(RequestState::Queued));
+    let n1_id = step_n1.header.step_id;
+
+    // Bad patches preserve the deferred state and can be retried.
+    assert!(sched.patch_deferred_decode_blocks(n_id, &[]).is_err());
+    assert!(sched
+        .patch_deferred_decode_blocks(
+            n_id,
+            &[DecodeCompletion {
+                tokens: vec![1, 2, 3, 4, 5],
+                stop: false,
+            }],
+        )
+        .is_err());
+    assert!(sched
+        .patch_deferred_decode_blocks(
+            n_id,
+            &[DecodeCompletion {
+                tokens: Vec::new(),
+                stop: false,
+            }],
+        )
+        .is_err());
+    assert_eq!(sched.generated_tokens(h1), Some(&[100][..]));
+    let n1_entry = in_flight_entry(&sched, n1_id).unwrap();
+    assert_eq!(n1_entry.prev_seq_len, 7);
+    assert_eq!(n1_entry.new_seq_len, 11);
+    assert_eq!(sched.cache().commit_calls.len(), commits_before);
+
+    let out = sched
+        .patch_deferred_decode_blocks(
+            n_id,
+            &[DecodeCompletion {
+                tokens: vec![201],
+                stop: false,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        out.emitted
+            .iter()
+            .map(|e| e.token_id)
+            .collect::<Vec<_>>(),
+        vec![201]
+    );
+    assert_eq!(in_flight_entry(&sched, n1_id).unwrap().prev_seq_len, 4);
+
+    // Cancel during a deferred step with no in-flight successor releases exactly once.
+    sched.complete_decode_deferred_blocks(n1_id).unwrap();
+    sched.cancel(h1).unwrap();
+    assert_eq!(sched.request_state(h1), None);
+    assert_eq!(sched.cache().release_count(h1), 1);
+    assert!(sched
+        .schedule_step_with_mixed(0, &mut target, true)
+        .unwrap()
+        .is_none());
+    assert_eq!(sched.request_state(h2), Some(RequestState::Queued));
+
+    let out_c = sched
+        .patch_deferred_decode_blocks(
+            n1_id,
+            &[DecodeCompletion {
+                tokens: vec![999],
+                stop: false,
+            }],
+        )
+        .unwrap();
+    assert!(out_c.emitted.is_empty());
+    assert_eq!(out_c.cancelled, vec![(ReqId(1), h1)]);
+    assert_eq!(sched.cache().release_count(h1), 1);
+    assert_eq!(sched.cache().active_page_count(), 0);
+
+    // Once deferred blocks are drained, the queued prefill can be admitted again.
+    let admitted = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    assert_eq!(admitted.header.step_mode, StepMode::Prefill as u32);
+    assert_eq!(target.last_req_slots, vec![h2.slot.0]);
+}
+
+#[test]
+fn scheduler_decode_block_sync_completion_trims_uncommitted_pages() {
+    let cfg = test_config_with_width(1, 4, 1, 4);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 16));
+    let mut target = RecordingTarget::new();
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![10, 11, 12],
+            max_new_tokens: 8,
+            priority: 0,
+        })
+        .unwrap();
+    let prefill = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(prefill.header.step_id, &[100], 0).unwrap();
+    let decode = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let out = sched
+        .complete_decode_step_blocks(
+            decode.header.step_id,
+            &[DecodeCompletion {
+                tokens: vec![201],
+                stop: false,
+            }],
+        )
+        .unwrap();
+    assert_eq!(out.emitted.len(), 1);
+    assert_eq!(sched.cache().trim_calls, vec![(h, 4)]);
+    assert_eq!(sched.cache().active_page_count(), 1);
+    assert_eq!(sched.cache().free_page_count(), 15);
+}
+
+#[test]
+fn scheduler_cancel_during_deferred_cancels_inflight_successor_once() {
+    let cfg = test_config_with_width(1, 4, 1, 4);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 16));
+    let mut target = RecordingTarget::new();
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![10, 11, 12],
+            max_new_tokens: 8,
+            priority: 0,
+        })
+        .unwrap();
+    let prefill = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(prefill.header.step_id, &[100], 0).unwrap();
+    let step_n = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let n_id = step_n.header.step_id;
+    sched.complete_decode_deferred_blocks(n_id).unwrap();
+    let step_n1 = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let n1_id = step_n1.header.step_id;
+
+    sched.cancel(h).unwrap();
+    assert_eq!(sched.request_state(h), None);
+    assert_eq!(sched.cache().release_count(h), 0);
+    assert_eq!(in_flight_cancel_mask(&sched, n1_id), Some(1));
+
+    let out_n = sched
+        .patch_deferred_decode_blocks(
+            n_id,
+            &[DecodeCompletion {
+                tokens: vec![201],
+                stop: false,
+            }],
+        )
+        .unwrap();
+    assert!(out_n.emitted.is_empty());
+    assert_eq!(out_n.cancelled, vec![(ReqId(1), h)]);
+    assert_eq!(sched.cache().release_count(h), 0);
+
+    let out_n1 = sched
+        .complete_decode_step_blocks(
+            n1_id,
+            &[DecodeCompletion {
+                tokens: vec![999],
+                stop: false,
+            }],
+        )
+        .unwrap();
+    assert!(out_n1.emitted.is_empty());
+    assert_eq!(out_n1.cancelled, vec![(ReqId(1), h)]);
+    assert_eq!(sched.cache().release_count(h), 1);
+    assert_eq!(sched.cache().active_page_count(), 0);
+    assert_eq!(sched.cache().free_page_count(), 16);
 }
