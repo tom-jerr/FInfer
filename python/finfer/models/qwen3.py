@@ -692,6 +692,8 @@ class Qwen3:
         k_buf: torch.Tensor,
         v_buf: torch.Tensor,
         attn_out: torch.Tensor,
+        *,
+        aux_targets: dict[int, list[torch.Tensor]] | None = None,
     ) -> Iterator[torch.Tensor | None]:
         """Yields at each attention boundary, then yields the normalized hidden rows."""
         assert self.embed_tokens is not None
@@ -738,6 +740,10 @@ class Qwen3:
                 else self.final_norm_weight
             )
             norm.fused_add_rmsnorm(mlp_out, residual, next_norm_w, eps)
+            if aux_targets is not None:
+                # residual holds the raw layer output (HF hidden_states[layer_idx + 1]).
+                for target in aux_targets.get(layer_idx, ()):
+                    target.copy_(residual)
             hidden = mlp_out
 
         yield hidden
@@ -752,9 +758,10 @@ class Qwen3:
         plan_view: PlanView | None,
         *,
         graph_batch: int | None = None,
+        aux_targets: dict[int, list[torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         q, k, v, out = self._get_qkv_attn_bufs(nnz)
-        segments = self._transformer_segments(ids_gpu, q, k, v, out)
+        segments = self._transformer_segments(ids_gpu, q, k, v, out, aux_targets=aux_targets)
         num_layers = len(self.layers)
         for layer_idx in range(num_layers):
             if graph_batch is None:
@@ -893,6 +900,66 @@ class Qwen3:
         )
 
         return self._step_logits(hidden, plan_view, return_all_logits=return_all_logits)
+
+    @torch.no_grad()
+    def forward_step_with_hidden(
+        self,
+        plan_view: PlanView,
+        kv_pool: KVPool,
+        attention_adapter: AttentionAdapter,
+        kv_store_adapter: KVStoreAdapterProtocol,
+        aux_layer_ids: tuple[int, ...],
+        *,
+        input_ids: torch.Tensor | None = None,
+        return_all_logits: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Like `forward_step`, also returning raw residual states after `aux_layer_ids` layers."""
+        num_layers = len(self.layers)
+        for layer_id in aux_layer_ids:
+            if layer_id < 0 or layer_id >= num_layers:
+                raise ValueError(
+                    f"aux layer id {layer_id} out of range for {num_layers} layers"
+                )
+        if not self._weights_loaded:
+            raise RuntimeError("Qwen3 weights are not loaded; call load_weights() or EngineBuilder.build()")
+        assert self.embed_tokens is not None
+        assert self.final_norm_weight is not None
+        assert self.lm_head is not None
+
+        hidden_size = self.config.hidden_size
+        batch_size = int(plan_view.num_requests)
+        nnz = int(plan_view.num_tokens)
+        if batch_size == 0 or nnz == 0:
+            return (
+                torch.empty((0, self.config.vocab_size), dtype=self.dtype, device=self.device),
+                torch.empty((0, len(aux_layer_ids) * hidden_size), dtype=self.dtype, device=self.device),
+            )
+
+        if input_ids is None:
+            ids_gpu = self._stage_input_ids(plan_view, nnz)
+        else:
+            ids_gpu = input_ids.to(device=self.device, dtype=torch.int64, non_blocking=True)
+
+        aux_out = torch.empty(
+            (nnz, len(aux_layer_ids) * hidden_size), dtype=self.dtype, device=self.device
+        )
+        aux_targets: dict[int, list[torch.Tensor]] = {}
+        for i, layer_id in enumerate(aux_layer_ids):
+            aux_targets.setdefault(layer_id, []).append(
+                aux_out[:, i * hidden_size : (i + 1) * hidden_size]
+            )
+
+        hidden = self._forward_transformer_layers(
+            ids_gpu,
+            nnz,
+            kv_pool,
+            attention_adapter,
+            kv_store_adapter,
+            plan_view,
+            graph_batch=None,
+            aux_targets=aux_targets,
+        )
+        return self._step_logits(hidden, plan_view, return_all_logits=return_all_logits), aux_out
 
     def _step_logits(
         self, hidden: torch.Tensor, plan_view: PlanView, *, return_all_logits: bool = False
