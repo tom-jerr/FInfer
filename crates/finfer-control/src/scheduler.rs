@@ -190,6 +190,13 @@ pub struct ScheduledStep {
     pub header: PlanHeader,
 }
 
+/// Multi-token decode completion for one request in a width-aware decode step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeCompletion {
+    pub tokens: Vec<u32>,
+    pub stop: bool,
+}
+
 /// Single emitted token produced by [`Scheduler::complete_step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenEmission {
@@ -1093,6 +1100,170 @@ impl<C: CachePort> Scheduler<C> {
         Ok(outcome)
     }
 
+    /// Completes a width-aware `Decode` step where each request reports a block of
+    /// generated tokens plus an engine stop flag.
+    ///
+    /// Validates every completion before mutating request or cache state so a rejected
+    /// completion can be retried with corrected input.
+    pub fn complete_decode_step_blocks(
+        &mut self,
+        step_id: u64,
+        completions: &[DecodeCompletion],
+    ) -> Result<StepOutcome, ScheduleError> {
+        let Some(ring_idx) = self.in_flight.iter().position(|slot| match slot {
+            InFlightSlot::Free => false,
+            InFlightSlot::InFlight { step_id: id, .. } => *id == step_id,
+        }) else {
+            return Err(ScheduleError::UnknownStep(step_id));
+        };
+
+        let taken = std::mem::replace(&mut self.in_flight[ring_idx], InFlightSlot::Free);
+        let InFlightSlot::InFlight {
+            entries,
+            cancel_mask,
+            ..
+        } = taken
+        else {
+            unreachable!("matched InFlight variant above");
+        };
+
+        let validation = if entries.iter().any(|entry| entry.was_prefill) {
+            Err(ScheduleError::InvalidRequest(
+                "complete_decode_step_blocks requires a Decode step",
+            ))
+        } else if completions.len() != entries.len() {
+            Err(ScheduleError::TokenCountMismatch {
+                expected: entries.len(),
+                actual: completions.len(),
+            })
+        } else if completions
+            .iter()
+            .zip(&entries)
+            .any(|(c, e)| c.tokens.is_empty() || c.tokens.len() as u32 > e.q_len)
+        {
+            Err(ScheduleError::InvalidRequest(
+                "decode completion token count out of range",
+            ))
+        } else {
+            Ok(())
+        };
+        if let Err(err) = validation {
+            self.in_flight[ring_idx] = InFlightSlot::InFlight {
+                step_id,
+                entries,
+                cancel_mask,
+            };
+            return Err(err);
+        }
+
+        let mut outcome = StepOutcome {
+            step_id,
+            emitted: Vec::new(),
+            finished: Vec::new(),
+            cancelled: Vec::new(),
+        };
+
+        for (idx, entry) in entries.iter().enumerate() {
+            let bit = 1u64 << idx;
+            let is_cancelled = (cancel_mask & bit) != 0;
+
+            if is_cancelled {
+                self.cache.release_request(entry.handle);
+                outcome.cancelled.push((entry.req_id, entry.handle));
+                continue;
+            }
+
+            let slot_idx = entry.handle.slot.0 as usize;
+            let Some(slot_rec) = self.slots.get_mut(slot_idx) else {
+                self.cache.release_request(entry.handle);
+                continue;
+            };
+            if !slot_rec.matches(entry.handle) {
+                self.cache.release_request(entry.handle);
+                continue;
+            }
+
+            let completion = &completions[idx];
+            let (finished_now, committed_len, kv_tokens) = {
+                let req = slot_rec
+                    .request
+                    .as_mut()
+                    .expect("slot_rec.matches checked is_some");
+
+                let old_anchor = req.last_token();
+                let remaining = req
+                    .max_new_tokens
+                    .saturating_sub(req.generated_tokens.len() as u32);
+                let mut tokens = completion.tokens.clone();
+                let truncated = tokens.len() as u32 > remaining;
+                tokens.truncate(remaining as usize);
+                let finished_now = completion.stop
+                    || truncated
+                    || (req.generated_tokens.len() as u32 + tokens.len() as u32)
+                        >= req.max_new_tokens;
+
+                let committed_len = entry.prev_seq_len + tokens.len() as u32;
+                req.committed_len = committed_len;
+                let mut kv_tokens = Vec::with_capacity(tokens.len());
+                if !tokens.is_empty() {
+                    kv_tokens.push(old_anchor);
+                    kv_tokens.extend_from_slice(&tokens[..tokens.len() - 1]);
+                }
+
+                let last_idx = tokens.len().saturating_sub(1);
+                for (tok_idx, &tok) in tokens.iter().enumerate() {
+                    req.generated_tokens.push(tok);
+                    outcome.emitted.push(TokenEmission {
+                        req_id: req.req_id,
+                        handle: entry.handle,
+                        token_id: tok,
+                        finished: finished_now && tok_idx == last_idx,
+                    });
+                }
+
+                if finished_now {
+                    req.fsm.transition(FsmEvent::Finish)?;
+                }
+                (finished_now, committed_len, kv_tokens)
+            };
+
+            if !kv_tokens.is_empty() {
+                self.cache
+                    .commit_step(entry.handle, committed_len, &kv_tokens);
+            }
+
+            if finished_now {
+                let req = slot_rec.request.take().expect("finished request present");
+                slot_rec.gen = slot_rec.gen.next();
+
+                // Cancel any speculative in-flight successor for this handle, as in
+                // `patch_deferred_decode`, so it drops its extra tokens and releases pages.
+                let mut marked_in_flight = false;
+                for ring_slot in &mut self.in_flight {
+                    if let InFlightSlot::InFlight {
+                        entries: inf_entries,
+                        cancel_mask,
+                        ..
+                    } = ring_slot
+                    {
+                        for (inf_idx, inf_entry) in inf_entries.iter().enumerate() {
+                            if inf_entry.handle == entry.handle {
+                                *cancel_mask |= 1u64 << inf_idx;
+                                marked_in_flight = true;
+                            }
+                        }
+                    }
+                }
+                if !marked_in_flight {
+                    self.cache.release_request(entry.handle);
+                }
+                outcome.finished.push((req.req_id, entry.handle));
+            }
+        }
+
+        Ok(outcome)
+    }
+
     /// Defers token materialization for an in-flight `Decode` step so step `N+1`
     /// can be scheduled immediately while the GPU computes step `N`.
     ///
@@ -1357,10 +1528,12 @@ impl<C: CachePort> Scheduler<C> {
             StepMode::Mixed
         };
         let max_reqs = (self.config.layout.max_batch as usize).min(MAX_STEP_BATCH) - decoding.len();
-        let token_cap = self
+        let decode_token_cap = self
             .config
-            .max_prefill_tokens
-            .min(self.config.layout.max_tokens - decoding.len() as u32);
+            .layout
+            .max_tokens
+            .saturating_sub((decoding.len() as u32).saturating_mul(self.config.decode_verify_width));
+        let token_cap = self.config.max_prefill_tokens.min(decode_token_cap);
 
         let mut candidates: Vec<(usize, bool, u32)> = Vec::new();
         let mut all_tokens_buf = Vec::new();
@@ -1567,18 +1740,20 @@ impl<C: CachePort> Scheduler<C> {
             let req = slot_rec.request.as_ref().expect("decoding present");
             let handle = SlotHandle::new(SlotId(idx as u32), slot_rec.gen);
             let prev_seq_len = req.committed_len;
-            let new_seq_len = prev_seq_len + 1;
-            let last_tok = req.last_token();
+            let width = self.config.decode_verify_width;
+            let new_seq_len = prev_seq_len + width;
+            let mut tokens = vec![0u32; width as usize];
+            tokens[0] = req.last_token();
             draft.push_entry(
                 SlotEntry {
                     handle,
                     req_id: req.req_id,
                     was_prefill: false,
-                    q_len: 1,
+                    q_len: width,
                     prev_seq_len,
                     new_seq_len,
                 },
-                &[last_tok],
+                &tokens,
                 false,
                 None,
             );

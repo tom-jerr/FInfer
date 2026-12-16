@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use finfer_control::coordinator::{EpochDecision, GroupCoordinator, RankAction, StepIntent};
 use finfer_control::fsm::{FsmError, FsmEvent, RequestFSM, RequestState};
 use finfer_control::scheduler::{
-    CacheError, CachePort, InFlightSlot, PageDelta, PlanPayload, PlanTarget, RequestInput,
-    ScheduleError, Scheduler, StepCachePlan, StepReserveItem,
+    CacheError, CachePort, DecodeCompletion, InFlightSlot, PageDelta, PlanPayload, PlanTarget,
+    RequestInput, ScheduleError, Scheduler, StepCachePlan, StepReserveItem,
 };
 use finfer_core::abi::{PlanFlags, PlanHeader, PlanLayout, ABI_VERSION, PLAN_RING_SLOTS};
 use finfer_core::config::{RuntimeConfig, StepMode};
@@ -108,6 +108,7 @@ struct MockCache {
     req_pages: HashMap<SlotHandle, Vec<u32>>,
     release_counts: HashMap<SlotHandle, u32>,
     prefix_match_len: u32,
+    commit_calls: Vec<(SlotHandle, u32, Vec<u32>)>,
 }
 
 impl MockCache {
@@ -119,7 +120,12 @@ impl MockCache {
             req_pages: HashMap::new(),
             release_counts: HashMap::new(),
             prefix_match_len: 0,
+            commit_calls: Vec::new(),
         }
+    }
+
+    fn last_commit(&self) -> Option<&(SlotHandle, u32, Vec<u32>)> {
+        self.commit_calls.last()
     }
 
     fn free_page_count(&self) -> u32 {
@@ -289,6 +295,11 @@ impl CachePort for MockCache {
         }
     }
 
+    fn commit_step(&mut self, handle: SlotHandle, committed_len: u32, step_tokens: &[u32]) {
+        self.commit_calls
+            .push((handle, committed_len, step_tokens.to_vec()));
+    }
+
     fn release_request(&mut self, handle: SlotHandle) {
         *self.release_counts.entry(handle).or_insert(0) += 1;
         if let Some(pages) = self.req_pages.remove(&handle) {
@@ -310,6 +321,19 @@ fn test_config(max_batch: u32, max_prefill_tokens: u32, max_in_flight: usize) ->
         runtime_generation: 7,
         decode_verify_width: 1,
     }
+}
+
+fn test_config_with_width(
+    max_batch: u32,
+    max_prefill_tokens: u32,
+    max_in_flight: usize,
+    width: u32,
+) -> RuntimeConfig {
+    let mut cfg = test_config(max_batch, max_prefill_tokens, max_in_flight);
+    cfg.decode_verify_width = width;
+    let max_tokens = max_prefill_tokens.max(max_batch * width);
+    cfg.layout = PlanLayout::new_core(1, max_batch, max_tokens, 16, 0);
+    cfg
 }
 
 #[test]
@@ -1249,4 +1273,159 @@ fn finfer_control_contains_no_model_or_backend_specific_names() {
             );
         }
     }
+}
+
+#[test]
+fn scheduler_decode_window_plan_and_block_completion_ledger() {
+    let cfg = test_config_with_width(1, 4, 1, 4);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 8));
+    let _h = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![10, 11, 12],
+            max_new_tokens: 8,
+            priority: 0,
+        })
+        .unwrap();
+    let mut target = RecordingTarget::new();
+
+    let prefill = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let p_out = sched.complete_step(prefill.header.step_id, &[100], 0).unwrap();
+    assert_eq!(p_out.emitted[0].token_id, 100);
+
+    let decode = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    assert_eq!(target.last_q_lens, vec![4]);
+    assert_eq!(target.last_seq_lens, vec![7]); // prompt 3 + W 4
+    assert_eq!(target.last_token_ids, vec![100, 0, 0, 0]);
+
+    let out = sched
+        .complete_decode_step_blocks(
+            decode.header.step_id,
+            &[DecodeCompletion {
+                tokens: vec![201, 202, 203],
+                stop: false,
+            }],
+        )
+        .unwrap();
+    let emitted: Vec<(u64, u32, bool)> = out
+        .emitted
+        .iter()
+        .map(|e| (e.req_id.0, e.token_id, e.finished))
+        .collect();
+    assert_eq!(
+        emitted,
+        vec![(1, 201, false), (1, 202, false), (1, 203, false)]
+    );
+    assert_eq!(
+        sched.cache().last_commit(),
+        Some(&(
+            SlotHandle::new(SlotId(0), Generation(1)),
+            6,
+            vec![100, 201, 202]
+        ))
+    );
+
+    let next = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    assert_eq!(target.last_seq_lens, vec![10]); // committed 6 + W 4
+    assert_eq!(target.last_token_ids, vec![203, 0, 0, 0]);
+    assert!(next.header.num_tokens == 4);
+}
+
+#[test]
+fn scheduler_decode_block_truncates_at_max_new_tokens_and_finishes() {
+    let cfg = test_config_with_width(1, 4, 1, 4);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 8));
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(2),
+            prompt_tokens: vec![1, 2, 3],
+            max_new_tokens: 2,
+            priority: 0,
+        })
+        .unwrap();
+    let mut target = RecordingTarget::new();
+    let prefill = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(prefill.header.step_id, &[50], 0).unwrap();
+    let decode = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    let out = sched
+        .complete_decode_step_blocks(
+            decode.header.step_id,
+            &[DecodeCompletion {
+                tokens: vec![60, 61, 62],
+                stop: false,
+            }],
+        )
+        .unwrap();
+    assert_eq!(out.emitted.len(), 1);
+    assert_eq!(
+        (out.emitted[0].token_id, out.emitted[0].finished),
+        (60, true)
+    );
+    assert!(out.finished.contains(&(ReqId(2), h)));
+    assert!(sched.schedule_step(0, &mut target).unwrap().is_none());
+}
+
+#[test]
+fn scheduler_decode_block_rejects_bad_completions_without_state_loss() {
+    let cfg = test_config_with_width(1, 4, 1, 4);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 8));
+    sched
+        .submit(RequestInput {
+            req_id: ReqId(3),
+            prompt_tokens: vec![1, 2, 3],
+            max_new_tokens: 8,
+            priority: 0,
+        })
+        .unwrap();
+    let mut target = RecordingTarget::new();
+    let prefill = sched.schedule_step(0, &mut target).unwrap().unwrap();
+    sched.complete_step(prefill.header.step_id, &[50], 0).unwrap();
+    let decode = sched.schedule_step(0, &mut target).unwrap().unwrap();
+
+    let step_id = decode.header.step_id;
+    assert!(sched
+        .complete_decode_step_blocks(
+            step_id,
+            &[DecodeCompletion {
+                tokens: vec![],
+                stop: false,
+            }],
+        )
+        .is_err());
+    assert!(sched
+        .complete_decode_step_blocks(
+            step_id,
+            &[DecodeCompletion {
+                tokens: vec![1, 2, 3, 4, 5],
+                stop: false,
+            }],
+        )
+        .is_err());
+    assert!(sched
+        .complete_decode_step_blocks(
+            step_id,
+            &[
+                DecodeCompletion {
+                    tokens: vec![1],
+                    stop: false,
+                },
+                DecodeCompletion {
+                    tokens: vec![2],
+                    stop: false,
+                },
+            ],
+        )
+        .is_err());
+
+    let out = sched
+        .complete_decode_step_blocks(
+            step_id,
+            &[DecodeCompletion {
+                tokens: vec![7, 8],
+                stop: true,
+            }],
+        )
+        .unwrap();
+    assert_eq!(out.emitted.len(), 2);
+    assert!(out.emitted.last().unwrap().finished);
 }
