@@ -288,9 +288,8 @@ class EngineBuilder:
         self.enable_mixed_batch = bool(enable_mixed_batch)
         self.enable_overlap = bool(enable_overlap)
         if draft_model is not None:
-            # Phase 1 DSpark only supports the eager, non-overlapped, homogeneous path.
+            # DSpark CUDA Graph capture is deferred; mixed batching stays unsupported.
             self.enable_cuda_graph = False
-            self.enable_overlap = False
             self.enable_mixed_batch = False
             self.prefill_graph_buckets = ()
 
@@ -444,6 +443,12 @@ class EngineBuilder:
         verify_width = 1
         if draft_model is not None:
             self._validate_draft_model(draft_model)
+            if self.enable_overlap and not callable(
+                getattr(self.attention, "prepare_verify_device", None)
+            ):
+                raise ValueError(
+                    "DSpark overlap requires attention adapter with device metadata support"
+                )
             verify_width = int(draft_model.verify_width)
         max_tokens = max(self.max_prefill_tokens, self.max_batch * verify_width)
         prefill_graph_buckets = self.prefill_graph_buckets if self.enable_cuda_graph else ()
@@ -492,9 +497,11 @@ class EngineBuilder:
         local_kv_heads = cfg.num_key_value_heads // tp_size
         max_pages_per_req = (self.max_seq_len + self.page_size - 1) // self.page_size
         if draft_model is not None:
-            # Decode reserves committed_len + verify_width tokens and committed_len <= max_seq_len - 1.
+            # Sync decode reserves committed_len + W; overlap also reserves the deferred
+            # successor's worst-case upper bound (committed_len + 2W).
+            slack = (2 if self.enable_overlap else 1) * verify_width
             max_pages_per_req = (
-                self.max_seq_len + verify_width - 1 + self.page_size - 1
+                self.max_seq_len + slack - 1 + self.page_size - 1
             ) // self.page_size
         ada_attention = self.attention if isinstance(self.attention, AdaLLMFP8AttentionAdapter) else None
         kv_dtype = ada_attention.kv_dtype if ada_attention is not None else self.model.dtype

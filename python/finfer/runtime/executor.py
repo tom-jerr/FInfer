@@ -12,13 +12,14 @@ from finfer.logging_utils import get_logger, set_activity
 from finfer.runtime.kv_pool import KVPool
 from finfer.runtime.plan_ring import PlanRing
 from finfer.specs import RuntimeConfigSpec, StepMode
+from finfer.speculative import TokenBlock, finalize_emitted_tokens
 
 log = get_logger(__name__)
 
 if TYPE_CHECKING:
     from finfer.adapters.base import AttentionAdapter, KVStoreAdapterProtocol
     from finfer.adapters.sampler import SamplerAdapter
-    from finfer.speculative import DSparkRunner, TokenBlock
+    from finfer.speculative import DSparkRunner, DeviceStepHandle
 
 
 @dataclass
@@ -84,6 +85,19 @@ class _PendingDecode:
     event: torch.cuda.Event
 
 
+@dataclass
+class _PendingSpecDecode:
+    step_id: int
+    recs: list[_RequestState]
+    req_ids: list[int]
+    req_slots: list[int]
+    req_gens: list[int]
+    handle: DeviceStepHandle
+    event: torch.cuda.Event
+    buf_idx: int
+    deferred: bool = False
+
+
 class Executor:
     """Drives the continuous-batching step loop over Rust `PyEngineCore` + `PlanRing`."""
 
@@ -105,10 +119,16 @@ class Executor:
         spec_runner: DSparkRunner | None = None,
         max_seq_len: int | None = None,
     ) -> None:
-        if spec_runner is not None and enable_overlap:
-            raise ValueError("DSpark spec_runner requires enable_overlap=False")
         if spec_runner is not None and enable_mixed_batch:
             raise ValueError("DSpark spec_runner requires enable_mixed_batch=False")
+        if (
+            spec_runner is not None
+            and enable_overlap
+            and not callable(getattr(attention, "prepare_verify_device", None))
+        ):
+            raise ValueError(
+                "DSpark overlap requires attention adapter with device metadata support"
+            )
         self.runtime_config = runtime_config
         self.plan_ring = plan_ring  # Kept alive for the entire lifetime of PyEngineCore.
         self.kv_pool = kv_pool
@@ -185,7 +205,7 @@ class Executor:
 
         self.enable_overlap = bool(enable_overlap) and (
             kv_pool.device.type == "cuda"
-        ) and bool(self._decode_graphs)
+        ) and (spec_runner is not None or bool(self._decode_graphs))
         self._future_token_buf = torch.zeros(
             self._max_batch, dtype=torch.int64, device=kv_pool.device
         )
@@ -202,7 +222,13 @@ class Executor:
             else []
         )
         self._pending_decode: _PendingDecode | None = None
+        self._pending_spec_decode: _PendingSpecDecode | None = None
         self._overlap_buf_idx: int = 0
+        self._spec_done_events = (
+            [torch.cuda.Event() for _ in range(2)]
+            if spec_runner is not None and kv_pool.device.type == "cuda"
+            else []
+        )
 
     @torch.no_grad()
     def _capture_decode_graphs(self) -> None:
@@ -313,6 +339,8 @@ class Executor:
 
     def cancel(self, slot: int, generation: int) -> None:
         """Cancels a live request identified by ``(slot, generation)``."""
+        if self._pending_spec_decode is not None:
+            self._drain_pending_spec_decode()
         if self._pending_decode is not None:
             self._drain_pending_decode()
         self.core.cancel_request(int(slot), int(generation))
@@ -434,9 +462,8 @@ class Executor:
 
         return emitted_out
 
-    def _complete_decode_blocks(
-        self, step_id: int, blocks: list[TokenBlock]
-    ) -> list[tuple[int, int, bool]]:
+    @staticmethod
+    def _flatten_blocks(blocks: list[TokenBlock]) -> tuple[list[int], list[int], int]:
         tokens_flat: list[int] = []
         lengths: list[int] = []
         stop_mask = 0
@@ -446,9 +473,11 @@ class Executor:
             lengths.append(len(tokens))
             if block.stop:
                 stop_mask |= 1 << idx
-        emitted = self.core.complete_decode_step_blocks(
-            int(step_id), tokens_flat, lengths, stop_mask
-        )
+        return tokens_flat, lengths, stop_mask
+
+    def _apply_emitted_tokens(
+        self, emitted: list[tuple]
+    ) -> list[tuple[int, int, bool]]:
         emitted_out: list[tuple[int, int, bool]] = []
         for req_id, tok_id, fin_flag in emitted:
             rid = int(req_id)
@@ -463,6 +492,103 @@ class Executor:
                 self._active_by_slot.pop((rec.slot, rec.gen), None)
             emitted_out.append((rid, tid, fin))
         return emitted_out
+
+    def _complete_decode_blocks(
+        self, step_id: int, blocks: list[TokenBlock]
+    ) -> list[tuple[int, int, bool]]:
+        tokens_flat, lengths, stop_mask = self._flatten_blocks(blocks)
+        emitted = self.core.complete_decode_step_blocks(
+            int(step_id), tokens_flat, lengths, stop_mask
+        )
+        return self._apply_emitted_tokens(emitted)
+
+    def _patch_decode_blocks(
+        self, step_id: int, blocks: list[TokenBlock]
+    ) -> list[tuple[int, int, bool]]:
+        tokens_flat, lengths, stop_mask = self._flatten_blocks(blocks)
+        emitted = self.core.patch_deferred_decode_blocks(
+            int(step_id), tokens_flat, lengths, stop_mask
+        )
+        return self._apply_emitted_tokens(emitted)
+
+    def _finalize_device_blocks(
+        self, pending: _PendingSpecDecode
+    ) -> list[TokenBlock]:
+        assert self.spec_runner is not None
+        set_activity("decode overlap wait for GPU event", watch=True)
+        pending.event.synchronize()
+        set_activity("decode overlap read sampled tokens", watch=True)
+        rows, counts = self.spec_runner.read_device_tokens(pending.handle)
+        live_indices: list[int] = []
+        live_remaining: list[int] = []
+        live_ignore: list[bool] = []
+        for idx, rec in enumerate(pending.recs):
+            if (
+                rec.cancelled
+                or rec.finished
+                or self._active_by_slot.get((rec.slot, rec.gen)) != rec.req_id
+            ):
+                continue
+            remaining = rec.max_new_tokens - len(rec.token_ids)
+            if remaining <= 0:
+                continue
+            live_indices.append(idx)
+            live_remaining.append(remaining)
+            live_ignore.append(rec.ignore_eos)
+        finalized = finalize_emitted_tokens(
+            [rows[i] for i in live_indices],
+            [counts[i] for i in live_indices],
+            live_remaining,
+            self.eos_token_ids,
+            ignore_eos=live_ignore,
+        )
+        blocks: list[TokenBlock] = [
+            TokenBlock(tokens=[0], stop=True) for _ in pending.recs
+        ]
+        for idx, block in zip(live_indices, finalized):
+            blocks[idx] = block
+        return blocks
+
+    def _launch_spec_step(
+        self,
+        plan_view,
+        recs: list[_RequestState],
+        *,
+        initial_state: bool,
+        buf_idx: int,
+    ) -> _PendingSpecDecode:
+        assert self.spec_runner is not None
+        set_activity("decode overlap prepare KV metadata", watch=True)
+        self.kv_store.apply_page_deltas(plan_view, self.kv_pool)
+        set_activity(
+            f"decode overlap launch spec step {int(plan_view.step_id)}", watch=True
+        )
+        handle = self.spec_runner.launch_decode_device(
+            plan_view, initial_state=initial_state, buf_idx=buf_idx
+        )
+        event = self._spec_done_events[buf_idx]
+        event.record()
+        return _PendingSpecDecode(
+            step_id=int(plan_view.step_id),
+            recs=recs,
+            req_ids=[r.req_id for r in recs],
+            req_slots=[r.slot for r in recs],
+            req_gens=[r.gen for r in recs],
+            handle=handle,
+            event=event,
+            buf_idx=buf_idx,
+            deferred=False,
+        )
+
+    def _drain_pending_spec_decode(self) -> list[tuple[int, int, bool]]:
+        prev = self._pending_spec_decode
+        if prev is None:
+            return []
+        self._pending_spec_decode = None
+        blocks = self._finalize_device_blocks(prev)
+        if prev.deferred:
+            return self._patch_decode_blocks(prev.step_id, blocks)
+        return self._complete_decode_blocks(prev.step_id, blocks)
 
     def _drain_pending_decode(self) -> list[tuple[int, int, bool]]:
         prev = self._pending_decode
@@ -552,10 +678,82 @@ class Executor:
         )
 
     @torch.no_grad()
+    def _step_overlap_spec(self, epoch: int) -> list[tuple[int, int, bool]] | None:
+        assert self.spec_runner is not None
+        prev = self._pending_spec_decode
+        if prev is not None:
+            can_overlap = (
+                len(self._active_by_slot) == len(prev.recs)
+                and all(
+                    (not r.cancelled)
+                    and (not r.finished)
+                    and self._active_by_slot.get((r.slot, r.gen)) == r.req_id
+                    for r in prev.recs
+                )
+            )
+            if not can_overlap:
+                return self._drain_pending_spec_decode()
+
+            self.core.complete_decode_deferred_blocks(prev.step_id)
+            prev.deferred = True
+            hdr = self.core.schedule_step(int(epoch), allow_mixed=False)
+            if hdr is None:
+                self._pending_spec_decode = None
+                blocks = self._finalize_device_blocks(prev)
+                return self._patch_decode_blocks(prev.step_id, blocks)
+            ring_slot = hdr[0]
+            plan_view = self.plan_ring.view(ring_slot, hdr)
+            req_slots = plan_view.req_slots.tolist()
+            req_gens = plan_view.req_generations.tolist()
+            if (
+                plan_view.is_prefill
+                or req_slots != prev.req_slots
+                or req_gens != prev.req_gens
+            ):
+                # Never leave N deferred: patch N, then run the scheduled step synchronously.
+                self._pending_spec_decode = None
+                blocks = self._finalize_device_blocks(prev)
+                emitted = self._patch_decode_blocks(prev.step_id, blocks)
+                emitted.extend(self._execute_scheduled_sync(plan_view))
+                return emitted
+            recs = [
+                self._requests[self._active_by_slot[(int(s), int(g))]]
+                for s, g in zip(req_slots, req_gens)
+            ]
+            self._pending_spec_decode = self._launch_spec_step(
+                plan_view,
+                recs,
+                initial_state=False,
+                buf_idx=1 - prev.buf_idx,
+            )
+            blocks = self._finalize_device_blocks(prev)
+            return self._patch_decode_blocks(prev.step_id, blocks)
+
+        hdr = self.core.schedule_step(int(epoch), allow_mixed=False)
+        if hdr is None:
+            return None
+        ring_slot = hdr[0]
+        plan_view = self.plan_ring.view(ring_slot, hdr)
+        if plan_view.is_prefill:
+            return self._execute_scheduled_sync(plan_view)
+        req_slots = plan_view.req_slots.tolist()
+        req_gens = plan_view.req_generations.tolist()
+        recs = [
+            self._requests[self._active_by_slot[(int(s), int(g))]]
+            for s, g in zip(req_slots, req_gens)
+        ]
+        self._pending_spec_decode = self._launch_spec_step(
+            plan_view, recs, initial_state=True, buf_idx=0
+        )
+        return []
+
+    @torch.no_grad()
     def step_overlap_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:
         """Single-thread ZOS depth=1 overlap step: launches N+1 before syncing step N."""
         if not self.enable_overlap:
             return self.step_with_outputs(epoch)
+        if self.spec_runner is not None:
+            return self._step_overlap_spec(epoch)
 
         prev = self._pending_decode
         if prev is not None:
@@ -796,6 +994,8 @@ class Executor:
     @torch.no_grad()
     def step_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:
         """Schedules, executes, samples, completes one step, and returns emitted tokens (or ``None`` if idle)."""
+        if self._pending_spec_decode is not None:
+            return self._drain_pending_spec_decode()
         if self._pending_decode is not None:
             return self._drain_pending_decode()
         hdr = self.core.schedule_step(int(epoch), allow_mixed=self.enable_mixed_batch)
@@ -811,7 +1011,11 @@ class Executor:
 
     def run_until_done(self, *, overlap: bool = False) -> None:
         """Steps continuously until no live requests remain in `PyEngineCore`."""
-        while self.core.live_requests() > 0 or self._pending_decode is not None:
+        while (
+            self.core.live_requests() > 0
+            or self._pending_decode is not None
+            or self._pending_spec_decode is not None
+        ):
             if overlap and self.enable_overlap:
                 res = self.step_overlap_with_outputs()
                 progressed = res is not None
@@ -915,6 +1119,7 @@ class Executor:
                 }
             )
         pending = self._pending_decode
+        pending_spec = self._pending_spec_decode
         return {
             "live_requests": self.live_requests(),
             "active_slots": len(self._active_by_slot),
@@ -930,6 +1135,15 @@ class Executor:
                 "step_id": int(pending.step_id),
                 "n_req": int(pending.n_req),
                 "req_ids": [int(x) for x in pending.req_ids],
+            },
+            "pending_spec_decode": None
+            if pending_spec is None
+            else {
+                "step_id": int(pending_spec.step_id),
+                "n_req": len(pending_spec.recs),
+                "req_ids": [int(x) for x in pending_spec.req_ids],
+                "buf_idx": int(pending_spec.buf_idx),
+                "deferred": bool(pending_spec.deferred),
             },
             "requests": active_requests,
         }

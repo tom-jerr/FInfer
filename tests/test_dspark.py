@@ -1330,6 +1330,7 @@ def test_builder_counts_draft_weight_in_vram_budget() -> None:
             model=Qwen3(_QWEN3_06B, device="cpu"),
             draft_model=_HugeDraftStub(),
             attention=TorchRefAttention(),
+            enable_overlap=False,
         ).build()
     assert _HugeDraftStub.load_called is False
 
@@ -1380,6 +1381,7 @@ def test_builder_draft_page_table_includes_verify_window_slack(monkeypatch) -> N
         max_seq_len=64,
         max_prefill_tokens=32,
         page_size=16,
+        enable_overlap=False,
     ).build()
     try:
         ex = engine.executor
@@ -1399,6 +1401,63 @@ def test_builder_draft_page_table_includes_verify_window_slack(monkeypatch) -> N
             ex.submit([1, 2, 3], max_new_tokens=62, temperature=0.0)
     finally:
         engine.close()
+
+
+class _OverlapAttention(TorchRefAttention):
+    def prepare_verify_device(self, batch: int, max_q_len: int = 8) -> None:
+        pass
+
+
+@pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")
+def test_builder_dspark_overlap_requires_device_metadata_attention() -> None:
+    model = Qwen3(_QWEN3_06B, device="cpu")
+    with pytest.raises(
+        ValueError,
+        match="DSpark overlap requires attention adapter with device metadata support",
+    ):
+        EngineBuilder(
+            model=model,
+            draft_model=_SmallDraftStub(),
+            attention=TorchRefAttention(),
+            enable_overlap=True,
+        ).build()
+
+
+@pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")
+def test_builder_draft_overlap_page_table_slack(monkeypatch) -> None:
+    assert (56 + 2 * 8 - 1 + 16 - 1) // 16 == 5
+    assert (56 + 8 - 1 + 16 - 1) // 16 == 4
+    for enable_overlap, expected_pages in ((True, 5), (False, 4)):
+        model = Qwen3(_QWEN3_06B, device="cpu")
+        monkeypatch.setattr(model, "load_weights", lambda *args, **kwargs: None)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *args, **kwargs: 0)
+        attention = _OverlapAttention() if enable_overlap else TorchRefAttention()
+        engine = EngineBuilder(
+            model=model,
+            draft_model=_SmallDraftStub(),
+            attention=attention,
+            max_batch=2,
+            max_seq_len=56,
+            max_prefill_tokens=32,
+            page_size=16,
+            enable_overlap=enable_overlap,
+        ).build()
+        try:
+            ex = engine.executor
+            assert ex.kv_pool.max_pages_per_req == expected_pages
+            assert ex.spec_runner.draft_kv_pool.max_pages_per_req == expected_pages
+            assert tuple(ex.kv_pool.page_table_gpu.shape) == (2, expected_pages)
+            assert tuple(ex.spec_runner.draft_kv_pool.page_table_gpu.shape) == (
+                2,
+                expected_pages,
+            )
+            assert ex.runtime_config.layout.max_page_updates == 2 * expected_pages
+            assert ex._max_seq_len == 56
+            ex.submit([1, 2, 3], max_new_tokens=53, temperature=0.0)
+            with pytest.raises(ValueError, match="max_seq_len"):
+                ex.submit([1, 2, 3], max_new_tokens=54, temperature=0.0)
+        finally:
+            engine.close()
 
 
 @pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")
@@ -1429,7 +1488,7 @@ def test_builder_rejects_multi_gpu_draft_model() -> None:
         ).build()
 
 
-def test_executor_rejects_spec_runner_with_overlap_or_mixed_batch() -> None:
+def test_executor_spec_runner_requires_mixed_batch_false_and_device_metadata() -> None:
     dummy = object()
     base = dict(
         runtime_config=dummy,
@@ -1441,7 +1500,10 @@ def test_executor_rejects_spec_runner_with_overlap_or_mixed_batch() -> None:
         sampler=dummy,
         spec_runner=dummy,
     )
-    with pytest.raises(ValueError, match="enable_overlap=False"):
+    with pytest.raises(
+        ValueError,
+        match="DSpark overlap requires attention adapter with device metadata support",
+    ):
         Executor(**base, enable_overlap=True, enable_mixed_batch=False)
     with pytest.raises(ValueError, match="enable_mixed_batch=False"):
         Executor(**base, enable_overlap=False, enable_mixed_batch=True)
@@ -1466,13 +1528,15 @@ def test_dspark_qwen3_4b_greedy_matches_non_speculative() -> None:
             vram_budget_gb=5.5,
         )
         if draft_model is None:
-            # Non-spec baseline only; the spec build below uses defaults to prove
-            # EngineBuilder forces eager/no-overlap/no-mixed for DSpark.
             kwargs.update(
                 enable_cuda_graph=False,
                 enable_overlap=False,
                 enable_mixed_batch=False,
             )
+        else:
+            # Phase 1 greedy gate: explicit non-overlap spec path (Phase 2 overlap
+            # parity is covered by the dedicated overlap tests below).
+            kwargs.update(enable_overlap=False, enable_mixed_batch=False)
         engine = EngineBuilder(**kwargs).build()
         return engine
 
@@ -1497,3 +1561,153 @@ def test_dspark_qwen3_4b_greedy_matches_non_speculative() -> None:
     spec = spec_engine.outputs(rid).token_ids
     spec_engine.close()
     assert spec == baseline
+
+
+def _dspark_4b_engine(
+    *,
+    max_batch: int = 2,
+    max_seq_len: int = 64,
+    max_prefill_tokens: int = 32,
+):
+    return EngineBuilder(
+        model=Qwen3(_TARGET_DIR, device="cuda"),
+        draft_model=DSparkDraftModel(_DRAFT_DIR),
+        max_batch=max_batch,
+        max_seq_len=max_seq_len,
+        max_prefill_tokens=max_prefill_tokens,
+        vram_budget_gb=5.5,
+    ).build()
+
+
+_DSPARK_4B_SKIP = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not Path(_TARGET_DIR).is_dir()
+    or not Path(_DRAFT_DIR).is_dir(),
+    reason="CUDA and Qwen3-4B target/draft checkpoints required",
+)
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_overlap_matches_sync_greedy() -> None:
+    import gc
+
+    prompts = [list(range(11, 67)), list(range(12, 67))]
+    assert [len(p) for p in prompts] == [56, 55]
+
+    sync_engine = _dspark_4b_engine()
+    try:
+        ex = sync_engine.executor
+        assert ex.enable_overlap is True
+        rids = [
+            sync_engine.submit(
+                p, max_new_tokens=8, temperature=0.0, top_k=1, ignore_eos=True
+            )[0]
+            for p in prompts
+        ]
+        sync_engine.run_until_done(overlap=False)
+        sync_tokens = [sync_engine.outputs(r).token_ids for r in rids]
+        assert all(len(tokens) == 8 for tokens in sync_tokens)
+    finally:
+        sync_engine.close()
+        del sync_engine
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    overlap_engine = _dspark_4b_engine()
+    try:
+        ex = overlap_engine.executor
+        assert ex.enable_overlap is True
+        expected_pages = (64 + 2 * 8 - 1 + 16 - 1) // 16
+        assert expected_pages == 5
+        assert ex.kv_pool.max_pages_per_req == expected_pages
+        assert ex.spec_runner.draft_kv_pool.max_pages_per_req == expected_pages
+        assert tuple(ex.kv_pool.page_table_gpu.shape) == (2, expected_pages)
+        rids = [
+            overlap_engine.submit(
+                p, max_new_tokens=8, temperature=0.0, top_k=1, ignore_eos=True
+            )[0]
+            for p in prompts
+        ]
+        overlap_engine.run_until_done(overlap=True)
+        overlap_tokens = [overlap_engine.outputs(r).token_ids for r in rids]
+        assert overlap_tokens == sync_tokens
+        assert overlap_engine.live_requests() == 0
+        assert overlap_engine.active_pages() == 0
+        assert overlap_engine.free_pages() == overlap_engine.total_pages()
+        assert ex.core.leaked_pages() == 0
+        assert ex._pending_spec_decode is None
+    finally:
+        overlap_engine.close()
+        del overlap_engine
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_overlap_handles_short_finish_and_cancel() -> None:
+    import gc
+
+    prompts = [list(range(11, 19)), list(range(21, 29))]
+
+    def build():
+        return _dspark_4b_engine(
+            max_batch=2, max_seq_len=32, max_prefill_tokens=32
+        )
+
+    sync_engine = build()
+    try:
+        rids = [
+            sync_engine.submit(
+                p, max_new_tokens=2, temperature=0.0, top_k=1, ignore_eos=True
+            )[0]
+            for p in prompts
+        ]
+        sync_engine.run_until_done(overlap=False)
+        sync_tokens = [sync_engine.outputs(r).token_ids for r in rids]
+        assert all(len(tokens) == 2 for tokens in sync_tokens)
+    finally:
+        sync_engine.close()
+        del sync_engine
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    overlap_engine = build()
+    try:
+        ex = overlap_engine.executor
+        rids = [
+            overlap_engine.submit(
+                p, max_new_tokens=2, temperature=0.0, top_k=1, ignore_eos=True
+            )[0]
+            for p in prompts
+        ]
+        overlap_engine.run_until_done(overlap=True)
+        overlap_tokens = [overlap_engine.outputs(r).token_ids for r in rids]
+        assert overlap_tokens == sync_tokens
+        assert overlap_engine.live_requests() == 0
+        assert overlap_engine.active_pages() == 0
+        assert overlap_engine.free_pages() == overlap_engine.total_pages()
+        assert ex.core.leaked_pages() == 0
+        assert ex._pending_spec_decode is None
+
+        # Cancel a request while its first overlap decode step is pending.
+        rid, slot, gen = overlap_engine.submit(
+            prompts[0], max_new_tokens=16, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        prefill_out = overlap_engine.step_overlap_with_outputs()
+        assert prefill_out is not None
+        launched = overlap_engine.step_overlap_with_outputs()
+        assert launched == []
+        assert ex._pending_spec_decode is not None
+        overlap_engine.cancel(slot, gen)
+        assert ex._pending_spec_decode is None
+        out = overlap_engine.outputs(rid)
+        assert out.cancelled is True
+        assert overlap_engine.live_requests() == 0
+        assert overlap_engine.active_pages() == 0
+        assert overlap_engine.free_pages() == overlap_engine.total_pages()
+        assert ex.core.leaked_pages() == 0
+    finally:
+        overlap_engine.close()
+        del overlap_engine
+        gc.collect()
+        torch.cuda.empty_cache()
