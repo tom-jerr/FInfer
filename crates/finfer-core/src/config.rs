@@ -31,6 +31,10 @@ impl StepMode {
     }
 }
 
+fn default_decode_verify_width() -> u32 {
+    1
+}
+
 /// Frozen configuration passed once from startup assembly into the Rust control plane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeConfig {
@@ -43,12 +47,32 @@ pub struct RuntimeConfig {
     pub states: Vec<StateSpec>,
     pub sync_rule: SyncRule,
     pub runtime_generation: u64,
+    #[serde(default = "default_decode_verify_width")]
+    pub decode_verify_width: u32,
 }
 
 impl RuntimeConfig {
     /// Validates layout invariants, scheduling limits, and synchronization rules.
     pub fn validate(&self) -> Result<(), ContractError> {
         self.layout.validate()?;
+        if self.decode_verify_width == 0 {
+            return Err(ContractError::InvalidConfig {
+                detail: "decode_verify_width must be >= 1".to_string(),
+            });
+        }
+        if self.layout.max_tokens
+            < self
+                .layout
+                .max_batch
+                .saturating_mul(self.decode_verify_width)
+        {
+            return Err(ContractError::InvalidConfig {
+                detail: format!(
+                    "layout.max_tokens {} < max_batch {} * decode_verify_width {}",
+                    self.layout.max_tokens, self.layout.max_batch, self.decode_verify_width
+                ),
+            });
+        }
         if self.layout.max_batch == 0 {
             return Err(ContractError::InvalidConfig {
                 detail: "layout.max_batch must be >= 1".to_string(),

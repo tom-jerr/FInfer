@@ -110,6 +110,7 @@ fn make_single_state_config() -> RuntimeConfig {
         }],
         sync_rule: SyncRule::default(),
         runtime_generation: 1,
+        decode_verify_width: 1,
     }
 }
 
@@ -169,6 +170,7 @@ fn make_hybrid_3state_config() -> RuntimeConfig {
         ],
         sync_rule: SyncRule::default(),
         runtime_generation: 1,
+        decode_verify_width: 1,
     }
 }
 

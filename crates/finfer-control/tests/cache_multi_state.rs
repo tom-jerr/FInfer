@@ -556,6 +556,7 @@ fn scheduler_with_cache_manager_recompute_preemption_and_rollback() {
         states: specs.clone(),
         sync_rule: SyncRule::default(),
         runtime_generation: 1,
+        decode_verify_width: 1,
     };
 
     let cache = CacheManager::new(specs.clone(), true);
@@ -803,6 +804,7 @@ fn scheduler_full_prompt_hit_aligns_down_and_inflight_cancel_skips_radix() {
         states: specs.clone(),
         sync_rule: SyncRule::default(),
         runtime_generation: 1,
+        decode_verify_width: 1,
     };
 
     let mut sched = Scheduler::new(cfg, CacheManager::new(specs, true));
@@ -1238,6 +1240,7 @@ fn deferred_decode_overlap_and_mid_pipeline_eos_cancellation() {
         states: specs.clone(),
         sync_rule: SyncRule::default(),
         runtime_generation: 1,
+        decode_verify_width: 1,
     };
 
     let mut sched = Scheduler::new(cfg, CacheManager::new(specs, true));

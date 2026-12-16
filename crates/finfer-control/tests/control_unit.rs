@@ -308,6 +308,7 @@ fn test_config(max_batch: u32, max_prefill_tokens: u32, max_in_flight: usize) ->
         states: Vec::new(),
         sync_rule: SyncRule::default(),
         runtime_generation: 7,
+        decode_verify_width: 1,
     }
 }
 

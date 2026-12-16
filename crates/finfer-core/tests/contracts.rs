@@ -244,6 +244,7 @@ fn ids_state_and_runtime_config_roundtrip() {
         states: vec![spec],
         sync_rule: SyncRule::default(),
         runtime_generation: 1,
+        decode_verify_width: 1,
     };
     assert!(cfg.validate().is_ok());
 
@@ -289,6 +290,30 @@ fn plan_layout_handles_zero_state_ops_and_extensions() {
     // Overlapping extension must fail
     with_ext.extensions[0].layout.offset = with_ext.core.req_slots.offset;
     assert!(with_ext.validate().is_err());
+}
+
+#[test]
+fn runtime_config_validates_decode_verify_width_and_token_capacity() {
+    let layout = PlanLayout::new_core(0, 2, 8, 16, 0);
+    let mut cfg = RuntimeConfig {
+        layout: layout.clone(),
+        max_prefill_tokens: 8,
+        max_in_flight: 1,
+        decode_headroom_pages: 0,
+        recompute_cost_per_token: 4,
+        cost_gate_enabled: true,
+        states: vec![],
+        sync_rule: SyncRule::default(),
+        runtime_generation: 1,
+        decode_verify_width: 0,
+    };
+    assert!(cfg.validate().is_err());
+
+    cfg.decode_verify_width = 4;
+    assert!(cfg.validate().is_ok());
+
+    cfg.layout = PlanLayout::new_core(0, 2, 7, 16, 0);
+    assert!(cfg.validate().is_err());
 }
 
 #[test]

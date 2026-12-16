@@ -81,6 +81,7 @@ fn build_qwen3_config(num_pages: u32, max_batch: u32, max_prefill_tokens: u32) -
         }],
         sync_rule: SyncRule::default(),
         runtime_generation: 1,
+        decode_verify_width: 1,
     }
 }
 

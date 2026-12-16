@@ -38,6 +38,7 @@ def _make_test_config(
     num_pages: int = 32,
     page_size: int = 4,
     runtime_generation: int = 9,
+    decode_verify_width: int = 1,
 ) -> RuntimeConfigSpec:
     layout = PlanLayoutSpec.new_core(
         layout_id=7,
@@ -67,7 +68,14 @@ def _make_test_config(
         cost_gate_enabled=True,
         states=[kv_spec],
         runtime_generation=runtime_generation,
+        decode_verify_width=decode_verify_width,
     )
+
+
+def test_runtime_config_spec_includes_decode_verify_width() -> None:
+    cfg = _make_test_config(decode_verify_width=1)
+    assert cfg.decode_verify_width == 1
+    assert cfg.to_dict()["decode_verify_width"] == 1
 
 
 def test_review_focus_1_buffer_and_layout_validation() -> None:

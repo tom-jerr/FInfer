@@ -410,6 +410,7 @@ class RuntimeConfigSpec:
     states: Sequence[StateSpec] = ()
     sync_rule: SyncRule = field(default_factory=SyncRule)
     runtime_generation: int = 1
+    decode_verify_width: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -422,6 +423,7 @@ class RuntimeConfigSpec:
             "states": [s.to_dict() for s in self.states],
             "sync_rule": self.sync_rule.to_dict(),
             "runtime_generation": int(self.runtime_generation),
+            "decode_verify_width": int(self.decode_verify_width),
         }
 
     def to_json(self) -> str:
