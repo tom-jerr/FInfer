@@ -429,52 +429,21 @@ class DSparkDraftModel:
                 draft_kv_pool.page_size,
             )
 
-    def forward_block_hidden(
+    def _forward_block_layers(
         self,
-        anchor_tokens: torch.Tensor,
-        context_lens: torch.Tensor,
-        req_slots: torch.Tensor,
+        x: torch.Tensor,
+        block_positions: torch.Tensor,
+        req: torch.Tensor,
+        phys: torch.Tensor,
+        offsets: torch.Tensor,
+        valid: torch.Tensor,
         page_table_gpu: torch.Tensor,
         draft_kv_pool: KVPool,
     ) -> torch.Tensor:
-        # ponytail: explicit PyTorch non-causal attention and KV gather in Phase 1;
-        # Phase 2 replaces this with FlashInfer non-causal paged attention + CUDA Graph.
         cfg = self.config
-        if self._shared_embed_tokens is None:
-            raise ValueError("shared target embed_tokens are not attached")
-        if self.norm is None:
-            raise ValueError("DSpark draft weights are not loaded")
-        gamma = cfg.gamma
-        anchor = anchor_tokens.reshape(-1).to(torch.long)
-        bs = int(anchor.shape[0])
-        device = anchor.device
-        ctx_lens = context_lens.reshape(-1).to(torch.long)
-        req = req_slots.reshape(-1).to(torch.long)
-
-        input_ids = torch.full(
-            (bs, gamma), self.mask_token_id, dtype=torch.long, device=device
-        )
-        input_ids[:, 0] = anchor
-        x = F.embedding(input_ids, self._shared_embed_tokens)
-        block_positions = ctx_lens[:, None] + torch.arange(gamma, device=device)[None, :]
-
-        # Context positions are already in draft KV; block K/V are written per layer below.
-        # ponytail: CPU read of max context length for eager Phase 1; Phase 2 fixed graph width.
-        max_len = int(ctx_lens.max().item()) + gamma
-        page_capacity = int(page_table_gpu.shape[1]) * int(draft_kv_pool.page_size)
-        if max_len > page_capacity:
-            raise ValueError(
-                f"DSpark block context_len+gamma ({max_len}) exceeds page-table capacity "
-                f"{page_table_gpu.shape[1]} pages * {draft_kv_pool.page_size} = {page_capacity}"
-            )
-        pos_idx = torch.arange(max_len, device=device)
-        valid = pos_idx[None, :] < (ctx_lens[:, None] + gamma)
-        logical = pos_idx // draft_kv_pool.page_size
-        offsets = pos_idx % draft_kv_pool.page_size
-        phys = page_table_gpu[req[:, None], logical[None, :].expand(bs, max_len)].to(
-            torch.long
-        )
-
+        assert self.norm is not None
+        bs = int(x.shape[0])
+        gamma = int(x.shape[1])
         kv_heads = cfg.num_key_value_heads
         head_dim = cfg.head_dim
         repeat = cfg.num_attention_heads // kv_heads
@@ -520,6 +489,185 @@ class DSparkDraftModel:
             up = F.linear(h2, layer.mlp.up_proj.weight)
             x = x + F.linear(F.silu(gate) * up, layer.mlp.down_proj.weight)
         return _rmsnorm(x, self.norm.weight, cfg.rms_norm_eps)
+
+    def forward_block_hidden(
+        self,
+        anchor_tokens: torch.Tensor,
+        context_lens: torch.Tensor,
+        req_slots: torch.Tensor,
+        page_table_gpu: torch.Tensor,
+        draft_kv_pool: KVPool,
+    ) -> torch.Tensor:
+        # ponytail: explicit PyTorch non-causal attention and KV gather in Phase 1;
+        # Phase 2 replaces this with FlashInfer non-causal paged attention + CUDA Graph.
+        cfg = self.config
+        if self._shared_embed_tokens is None:
+            raise ValueError("shared target embed_tokens are not attached")
+        if self.norm is None:
+            raise ValueError("DSpark draft weights are not loaded")
+        gamma = cfg.gamma
+        anchor = anchor_tokens.reshape(-1).to(torch.long)
+        bs = int(anchor.shape[0])
+        device = anchor.device
+        ctx_lens = context_lens.reshape(-1).to(torch.long)
+        req = req_slots.reshape(-1).to(torch.long)
+
+        input_ids = torch.full(
+            (bs, gamma), self.mask_token_id, dtype=torch.long, device=device
+        )
+        input_ids[:, 0] = anchor
+        x = F.embedding(input_ids, self._shared_embed_tokens)
+        block_positions = ctx_lens[:, None] + torch.arange(gamma, device=device)[None, :]
+
+        # Context positions are already in draft KV; block K/V are written per layer below.
+        # ponytail: CPU read of max context length for eager Phase 1; Phase 2 fixed graph width.
+        max_len = int(ctx_lens.max().item()) + gamma
+        page_capacity = int(page_table_gpu.shape[1]) * int(draft_kv_pool.page_size)
+        if max_len > page_capacity:
+            raise ValueError(
+                f"DSpark block context_len+gamma ({max_len}) exceeds page-table capacity "
+                f"{page_table_gpu.shape[1]} pages * {draft_kv_pool.page_size} = {page_capacity}"
+            )
+        pos_idx = torch.arange(max_len, device=device)
+        valid = pos_idx[None, :] < (ctx_lens[:, None] + gamma)
+        logical = pos_idx // draft_kv_pool.page_size
+        offsets = pos_idx % draft_kv_pool.page_size
+        phys = page_table_gpu[req[:, None], logical[None, :].expand(bs, max_len)].to(
+            torch.long
+        )
+        return self._forward_block_layers(
+            x, block_positions, req, phys, offsets, valid, page_table_gpu, draft_kv_pool
+        )
+
+    def forward_block_hidden_device(
+        self,
+        anchor_tokens: torch.Tensor,
+        context_lens: torch.Tensor,
+        req_slots: torch.Tensor,
+        page_table_gpu: torch.Tensor,
+        draft_kv_pool: KVPool,
+    ) -> torch.Tensor:
+        """Fixed-capacity non-causal draft block forward using only device tensor ops."""
+        # ponytail: eager PyTorch fixed-capacity attention; Phase 3/4 can replace with
+        # FlashInfer non-causal paged attention + CUDA Graph once correctness gates pass.
+        cfg = self.config
+        if self._shared_embed_tokens is None:
+            raise ValueError("shared target embed_tokens are not attached")
+        if self.norm is None:
+            raise ValueError("DSpark draft weights are not loaded")
+        gamma = cfg.gamma
+        anchor = anchor_tokens.reshape(-1).to(torch.long)
+        bs = int(anchor.shape[0])
+        device = anchor.device
+        ctx_lens = context_lens.reshape(-1).to(device=device, dtype=torch.long)
+        req = req_slots.reshape(-1).to(device=device, dtype=torch.long)
+        if int(ctx_lens.shape[0]) != bs or int(req.shape[0]) != bs:
+            raise ValueError(
+                f"anchor/context_lens/req_slots batch mismatch: {bs}, "
+                f"{int(ctx_lens.shape[0])}, {int(req.shape[0])}"
+            )
+        page_size = int(draft_kv_pool.page_size)
+        capacity = int(page_table_gpu.shape[1]) * page_size
+        if capacity < gamma:
+            raise ValueError(
+                f"DSpark block gamma ({gamma}) exceeds page-table capacity "
+                f"{page_table_gpu.shape[1]} pages * {page_size} = {capacity}"
+            )
+        input_ids = torch.full(
+            (bs, gamma), self.mask_token_id, dtype=torch.long, device=device
+        )
+        input_ids[:, 0] = anchor
+        x = F.embedding(input_ids, self._shared_embed_tokens)
+        block_positions = ctx_lens[:, None] + torch.arange(
+            gamma, dtype=torch.long, device=device
+        )[None, :]
+        width = capacity
+        pos_idx = torch.arange(width, dtype=torch.long, device=device)
+        valid = pos_idx[None, :] < (ctx_lens[:, None] + gamma)
+        logical = pos_idx // page_size
+        offsets = pos_idx % page_size
+        req_grid = req[:, None].expand(bs, width)
+        phys = page_table_gpu[req_grid, logical[None, :].expand(bs, width)].to(
+            torch.long
+        )
+        phys = torch.where(valid, phys, torch.zeros_like(phys))
+        return self._forward_block_layers(
+            x, block_positions, req, phys, offsets, valid, page_table_gpu, draft_kv_pool
+        )
+
+    def write_context_kv_device(
+        self,
+        packed_aux: torch.Tensor,
+        context_lens: torch.Tensor,
+        counts: torch.Tensor,
+        req_slots: torch.Tensor,
+        page_table_gpu: torch.Tensor,
+        draft_kv_pool: KVPool,
+    ) -> None:
+        """Writes fixed bs*W context KV grid; invalid rows target the scratch page only."""
+        # ponytail: explicit projection + fixed-grid scatter; fuse into a graph/kernel in Phase 4.
+        cfg = self.config
+        if self.fc is None or self.hidden_norm is None:
+            raise ValueError("DSpark draft weights are not loaded")
+        req = req_slots.reshape(-1)
+        bs = int(req.shape[0])
+        if bs == 0:
+            return
+        ctx_lens = context_lens.reshape(-1)
+        cnt = counts.reshape(-1)
+        if int(ctx_lens.shape[0]) != bs or int(cnt.shape[0]) != bs:
+            raise ValueError(
+                f"context_lens/counts/req_slots batch mismatch: "
+                f"{int(ctx_lens.shape[0])}, {int(cnt.shape[0])}, {bs}"
+            )
+        rows = int(packed_aux.shape[0])
+        if rows % bs != 0:
+            raise ValueError(
+                f"packed_aux rows {rows} must be divisible by batch {bs}"
+            )
+        width = rows // bs
+        device = packed_aux.device
+        ctx_lens = ctx_lens.to(device=device, dtype=torch.long)
+        cnt = cnt.to(device=device, dtype=torch.long)
+        req = req.to(device=device, dtype=torch.long)
+        col = torch.arange(width, dtype=torch.long, device=device)
+        row_grid = (
+            torch.arange(bs, dtype=torch.long, device=device)[:, None] * width
+            + col[None, :]
+        )
+        valid = col[None, :] < cnt[:, None]
+        src_rows = torch.where(valid, row_grid, torch.zeros_like(row_grid))
+        aux_rows = packed_aux.index_select(0, src_rows.reshape(-1))
+        positions_grid = ctx_lens[:, None] + col[None, :]
+        page_size = int(draft_kv_pool.page_size)
+        scratch = int(draft_kv_pool.scratch_page_id)
+        logical = torch.where(
+            valid, positions_grid // page_size, torch.zeros_like(positions_grid)
+        )
+        req_grid = req[:, None].expand(bs, width)
+        phys_valid = page_table_gpu[req_grid, logical].to(torch.long)
+        scratch_grid = torch.full(
+            (bs, width), scratch, dtype=torch.long, device=device
+        )
+        phys = torch.where(valid, phys_valid, scratch_grid)
+        offsets = torch.where(
+            valid, positions_grid % page_size, torch.zeros_like(positions_grid)
+        )
+        positions = positions_grid.reshape(-1)
+        phys_flat = phys.reshape(-1)
+        offsets_flat = offsets.reshape(-1)
+        ctx = self.project_target_hidden(aux_rows)
+        kv_heads = cfg.num_key_value_heads
+        head_dim = cfg.head_dim
+        for layer_idx, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            k = F.linear(ctx, attn.k_proj.weight).view(-1, kv_heads, head_dim)
+            k = _rmsnorm(k, attn.k_norm.weight, cfg.rms_norm_eps)
+            k = _apply_neox_rope(k, positions, cfg.rope_theta)
+            v = F.linear(ctx, attn.v_proj.weight).view(-1, kv_heads, head_dim)
+            cache = draft_kv_pool.kv_cache[layer_idx]
+            cache[phys_flat, 0, offsets_flat] = k.to(cache.dtype)
+            cache[phys_flat, 1, offsets_flat] = v.to(cache.dtype)
 
     def compute_base_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         if self._shared_lm_head is None:

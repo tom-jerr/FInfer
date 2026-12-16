@@ -17,6 +17,63 @@ class TokenBlock:
     stop: bool
 
 
+@dataclass
+class DeviceStepHandle:
+    """Handle to one asynchronously launched device decode step."""
+
+    step_id: int
+    req_slots: list[int]
+    req_gens: list[int]
+    req_ids: list[int]
+    buf_idx: int
+    tokens: torch.Tensor
+    counts: torch.Tensor
+
+    @property
+    def num_requests(self) -> int:
+        return int(self.tokens.shape[0])
+
+
+@dataclass
+class DSparkDeviceState:
+    """Per-slot device state and double-buffered decode outputs for overlap."""
+
+    context_len: torch.Tensor
+    anchor: torch.Tensor
+    out_tokens: tuple[torch.Tensor, torch.Tensor]
+    out_counts: tuple[torch.Tensor, torch.Tensor]
+    req_slots_buf: torch.Tensor
+    tmp_seq: torch.Tensor
+    tmp_tokens: torch.Tensor
+
+
+def _cpu_int_list(values: Any) -> list[int]:
+    if values is None:
+        return []
+    if isinstance(values, torch.Tensor):
+        return [int(v) for v in values.reshape(-1)]
+    return [int(v) for v in values]
+
+
+def _truncate_emitted(
+    emitted: list[int],
+    remaining: int,
+    eos_token_ids: frozenset[int],
+    ignore_eos: bool,
+) -> TokenBlock:
+    stop = False
+    if len(emitted) > remaining:
+        emitted = emitted[:remaining]
+        stop = True
+    if not ignore_eos:
+        for j, tok in enumerate(emitted):
+            if tok in eos_token_ids:
+                emitted = emitted[: j + 1]
+                stop = True
+                break
+    return TokenBlock(tokens=emitted, stop=stop)
+
+
 def greedy_accept(
     draft_tokens: torch.Tensor, target_logits: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -48,6 +105,47 @@ def greedy_accept(
     accepted = matches.cumprod(dim=1).sum(dim=1)
     bonus = target_argmax[torch.arange(bs, device=device), accepted]
     return accepted, bonus
+
+
+def greedy_accept_tokens_gpu(
+    draft_tokens: torch.Tensor, target_logits: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fixed-shape greedy verification returning padded token rows and counts."""
+    if draft_tokens.ndim != 2:
+        raise ValueError(
+            f"draft_tokens must be 2D [bs, gamma], got {tuple(draft_tokens.shape)}"
+        )
+    if target_logits.ndim != 3:
+        raise ValueError(
+            f"target_logits must be 3D [bs, gamma+1, vocab], got {tuple(target_logits.shape)}"
+        )
+    bs = int(draft_tokens.shape[0])
+    gamma = int(draft_tokens.shape[1])
+    if int(target_logits.shape[0]) != bs or int(target_logits.shape[1]) != gamma + 1:
+        raise ValueError(
+            "target_logits shape must be [bs, gamma+1, vocab], got "
+            f"{tuple(target_logits.shape)} for bs={bs}, gamma={gamma}"
+        )
+    device = target_logits.device
+    draft = draft_tokens.to(device=device, dtype=torch.long)
+    target_argmax = target_logits.argmax(dim=-1)
+    if gamma == 0:
+        accepted = torch.zeros(bs, dtype=torch.long, device=device)
+    else:
+        matches = (draft == target_argmax[:, :gamma]).to(torch.long)
+        accepted = matches.cumprod(dim=1).sum(dim=1)
+    counts = (accepted + 1).to(torch.int32)
+    bonus = target_argmax[torch.arange(bs, device=device), accepted]
+    width = gamma + 1
+    tokens = torch.zeros((bs, width), dtype=torch.long, device=device)
+    if gamma > 0:
+        cols = torch.arange(gamma, device=device)
+        draft_mask = cols[None, :] < accepted[:, None]
+        tokens[:, :gamma] = torch.where(
+            draft_mask, draft, torch.zeros_like(draft)
+        )
+    tokens.scatter_(1, accepted[:, None], bonus[:, None])
+    return tokens, counts
 
 
 def finalize_tokens(
@@ -84,17 +182,46 @@ def finalize_tokens(
             raise ValueError(f"remaining_new_tokens[{i}] must be > 0, got {remaining}")
 
         emitted = [int(tok) for tok in draft_i[:accepted]] + [int(bonus[i])]
-        stop = False
-        if len(emitted) > remaining:
-            emitted = emitted[:remaining]
-            stop = True
-        if not ignore_flags[i]:
-            for j, tok in enumerate(emitted):
-                if tok in eos_token_ids:
-                    emitted = emitted[: j + 1]
-                    stop = True
-                    break
-        blocks.append(TokenBlock(tokens=emitted, stop=stop))
+        blocks.append(
+            _truncate_emitted(emitted, remaining, eos_token_ids, ignore_flags[i])
+        )
+    return blocks
+
+
+def finalize_emitted_tokens(
+    tokens_rows: list[list[int]],
+    counts: list[int],
+    remaining: list[int],
+    eos_token_ids: frozenset[int],
+    ignore_eos: list[bool] | None = None,
+) -> list[TokenBlock]:
+    """Builds emitted token blocks from padded token rows and acceptance counts."""
+    count = len(tokens_rows)
+    if len(counts) != count or len(remaining) != count:
+        raise ValueError("tokens_rows, counts, and remaining lengths differ")
+    if ignore_eos is None:
+        ignore_flags = [False] * count
+    else:
+        if len(ignore_eos) != count:
+            raise ValueError("ignore_eos length must match tokens_rows")
+        ignore_flags = [bool(flag) for flag in ignore_eos]
+    blocks: list[TokenBlock] = []
+    for i in range(count):
+        row = tokens_rows[i]
+        n = int(counts[i])
+        if n < 1 or n > len(row):
+            raise ValueError(
+                f"counts[{i}]={n} out of range 1..{len(row)}"
+            )
+        remaining_i = int(remaining[i])
+        if remaining_i <= 0:
+            raise ValueError(
+                f"remaining_new_tokens[{i}] must be > 0, got {remaining_i}"
+            )
+        emitted = [int(tok) for tok in row[:n]]
+        blocks.append(
+            _truncate_emitted(emitted, remaining_i, eos_token_ids, ignore_flags[i])
+        )
     return blocks
 
 
@@ -119,6 +246,45 @@ class DSparkRunner:
         self.target_attention = target_attention
         self.target_kv_store = target_kv_store
         self.eos_token_ids = frozenset(int(t) for t in eos_token_ids)
+
+        width = self.verify_width
+        max_batch = max(
+            1,
+            int(
+                getattr(
+                    target_kv_pool,
+                    "max_batch",
+                    getattr(draft_kv_pool, "max_batch", 1),
+                )
+            ),
+        )
+        device = getattr(target_kv_pool, "device", getattr(draft_kv_pool, "device", torch.device("cpu")))
+        self.device_state = DSparkDeviceState(
+            context_len=torch.zeros(max_batch, dtype=torch.int64, device=device),
+            anchor=torch.zeros(max_batch, dtype=torch.int64, device=device),
+            out_tokens=(
+                torch.zeros((max_batch, width), dtype=torch.int64, device=device),
+                torch.zeros((max_batch, width), dtype=torch.int64, device=device),
+            ),
+            out_counts=(
+                torch.zeros(max_batch, dtype=torch.int32, device=device),
+                torch.zeros(max_batch, dtype=torch.int32, device=device),
+            ),
+            req_slots_buf=torch.zeros(max_batch, dtype=torch.int64, device=device),
+            tmp_seq=torch.zeros(max_batch, dtype=torch.int64, device=device),
+            tmp_tokens=torch.zeros(max_batch * width, dtype=torch.int64, device=device),
+        )
+        pin = bool(getattr(device, "type", str(device)) == "cuda")
+        self._pinned_tokens = tuple(
+            torch.zeros(
+                (max_batch, width), dtype=torch.int64, pin_memory=pin
+            )
+            for _ in range(2)
+        )
+        self._pinned_counts = tuple(
+            torch.zeros(max_batch, dtype=torch.int32, pin_memory=pin)
+            for _ in range(2)
+        )
 
     @property
     def verify_width(self) -> int:
@@ -266,3 +432,159 @@ class DSparkRunner:
                 self.draft_kv_pool,
             )
         return blocks
+
+
+    @torch.no_grad()
+    def launch_decode_device(
+        self,
+        plan_view: PlanView,
+        *,
+        initial_state: bool,
+        buf_idx: int,
+    ) -> DeviceStepHandle:
+        """Launches draft + verify + KV injection on the current stream without host sync."""
+        # ponytail: eager device launch; Phase 4 graph buckets can wrap this once metadata is
+        # graph-safe (Phase 3 dynamic verify_lens stays GPU-generated).
+        if buf_idx not in (0, 1):
+            raise ValueError(f"buf_idx must be 0 or 1, got {buf_idx}")
+        width = self.verify_width
+        gamma = width - 1
+        batch = int(plan_view.num_requests)
+        if int(plan_view.num_tokens) != batch * width:
+            raise ValueError(
+                f"plan_view.num_tokens {int(plan_view.num_tokens)} != "
+                f"num_requests*verify_width {batch * width}"
+            )
+        req_slots_cpu = plan_view.req_slots.reshape(-1)
+        if int(req_slots_cpu.shape[0]) != batch:
+            raise ValueError(
+                f"req_slots length {int(req_slots_cpu.shape[0])} != num_requests {batch}"
+            )
+        req_gens = _cpu_int_list(getattr(plan_view, "req_generations", None))
+        req_ids = _cpu_int_list(getattr(plan_view, "req_ids", None))
+        state = self.device_state
+        out_tokens = state.out_tokens[buf_idx][:batch]
+        out_counts = state.out_counts[buf_idx][:batch]
+        if batch == 0:
+            return DeviceStepHandle(
+                step_id=int(plan_view.step_id),
+                req_slots=[],
+                req_gens=req_gens,
+                req_ids=req_ids,
+                buf_idx=buf_idx,
+                tokens=out_tokens,
+                counts=out_counts,
+            )
+        req_dev = state.req_slots_buf[:batch]
+        req_dev.copy_(req_slots_cpu, non_blocking=True)
+
+        if initial_state:
+            seq_lens_cpu = plan_view.seq_lens.reshape(-1)
+            if int(seq_lens_cpu.shape[0]) != batch:
+                raise ValueError(
+                    f"seq_lens length {int(seq_lens_cpu.shape[0])} != num_requests {batch}"
+                )
+            token_ids_cpu = plan_view.token_ids.reshape(-1)
+            if int(token_ids_cpu.shape[0]) != batch * width:
+                raise ValueError(
+                    f"token_ids length {int(token_ids_cpu.shape[0])} != "
+                    f"num_requests*verify_width {batch * width}"
+                )
+            state.tmp_seq[:batch].copy_(seq_lens_cpu, non_blocking=True)
+            state.tmp_seq[:batch].sub_(width)
+            state.tmp_tokens[: batch * width].copy_(token_ids_cpu, non_blocking=True)
+            ctx_dev = state.tmp_seq[:batch]
+            anchors_dev = state.tmp_tokens[: batch * width].view(batch, width)[:, 0]
+            state.context_len.index_copy_(0, req_dev, ctx_dev)
+            state.anchor.index_copy_(0, req_dev, anchors_dev)
+        else:
+            ctx_dev = state.context_len.index_select(0, req_dev)
+            anchors_dev = state.anchor.index_select(0, req_dev)
+
+        page_table = self.target_kv_pool.page_table_gpu
+        hidden = self.draft_model.forward_block_hidden_device(
+            anchors_dev,
+            ctx_dev,
+            req_dev,
+            page_table,
+            self.draft_kv_pool,
+        )
+        base_logits = self.draft_model.compute_base_logits(hidden)
+        draft_tokens = self.draft_model.sample_markov_greedy(anchors_dev, base_logits)
+        if int(draft_tokens.shape[0]) != batch or int(draft_tokens.shape[1]) != gamma:
+            raise ValueError(
+                f"draft_tokens must have shape [{batch}, {gamma}], got "
+                f"{tuple(draft_tokens.shape)}"
+            )
+        verify_ids = torch.cat(
+            [anchors_dev[:, None], draft_tokens.to(device=hidden.device, dtype=torch.long)],
+            dim=1,
+        ).reshape(-1)
+        kv_prepare = getattr(self.target_kv_store, "prepare_verify_device", None)
+        if kv_prepare is None:
+            raise ValueError(
+                "target_kv_store does not support prepare_verify_device"
+            )
+        kv_prepare(plan_view, self.target_kv_pool, ctx_dev, q_len=width)
+        attn_prepare = getattr(self.target_attention, "prepare_verify_device", None)
+        if attn_prepare is None:
+            raise ValueError(
+                "DSpark overlap requires attention adapter with device metadata support"
+            )
+        attn_prepare(batch, max_q_len=width)
+        logits, aux_hidden = self.target_model.forward_step_with_hidden(
+            plan_view,
+            self.target_kv_pool,
+            self.target_attention,
+            self.target_kv_store,
+            self.target_layer_ids,
+            input_ids=verify_ids,
+            return_all_logits=True,
+        )
+        if int(logits.shape[0]) != batch * width:
+            raise ValueError(
+                f"target logits rows {int(logits.shape[0])} != "
+                f"num_requests*verify_width {batch * width}"
+            )
+        target_logits = logits.reshape(batch, width, -1)
+        tokens, counts = greedy_accept_tokens_gpu(draft_tokens, target_logits)
+        out_tokens.copy_(tokens)
+        out_counts.copy_(counts)
+
+        self.draft_model.write_context_kv_device(
+            aux_hidden,
+            ctx_dev,
+            counts,
+            req_dev,
+            page_table,
+            self.draft_kv_pool,
+        )
+        counts_long = counts.to(torch.int64)
+        state.context_len.index_add_(0, req_dev, counts_long)
+        row_idx = torch.arange(batch, device=state.context_len.device)
+        new_anchors = tokens[row_idx, counts_long - 1]
+        state.anchor.index_copy_(0, req_dev, new_anchors)
+
+        return DeviceStepHandle(
+            step_id=int(plan_view.step_id),
+            req_slots=_cpu_int_list(req_slots_cpu),
+            req_gens=req_gens,
+            req_ids=req_ids,
+            buf_idx=buf_idx,
+            tokens=out_tokens,
+            counts=out_counts,
+        )
+
+    def read_device_tokens(
+        self, handle: DeviceStepHandle
+    ) -> tuple[list[list[int]], list[int]]:
+        """Copies a launched step's output buffers to pinned host and returns lists."""
+        batch = int(handle.tokens.shape[0])
+        buf_idx = int(handle.buf_idx)
+        tokens_pin = self._pinned_tokens[buf_idx][:batch]
+        counts_pin = self._pinned_counts[buf_idx][:batch]
+        tokens_pin.copy_(handle.tokens)
+        counts_pin.copy_(handle.counts)
+        rows = [[int(t) for t in row] for row in tokens_pin.tolist()]
+        counts = [int(c) for c in counts_pin.tolist()]
+        return rows, counts

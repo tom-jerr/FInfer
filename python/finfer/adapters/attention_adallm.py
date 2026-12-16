@@ -45,6 +45,11 @@ class AdaLLMFP8AttentionAdapter:
         self._batch = bucket_batch
         self._max_q_len = 0
 
+    def prepare_verify_device(self, batch: int, max_q_len: int = 8) -> None:
+        """Selects verify attention geometry for device-filled shared metadata."""
+        self._batch = int(batch)
+        self._max_q_len = int(max_q_len)
+
     def prepare(
         self, plan: PlanView, _kv_pool: KVPool, *, pad_to_batch: int | None = None,
         shared_meta: tuple[PagedMetadataWorkspace, int, int] | None = None,

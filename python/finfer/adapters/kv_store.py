@@ -134,6 +134,110 @@ class KVStoreAdapter:
         self._prepared_pin_slot = pin_slot
         self._prepared_for_graph = use_graph_pad
 
+    def prepare_verify_device(
+        self,
+        plan_view: PlanView,
+        kv_pool: KVPool,
+        context_lens_gpu: torch.Tensor,
+        q_len: int = 8,
+    ) -> None:
+        """Fills static metadata buffers on device from GPU context lengths."""
+        # ponytail: eager per-step device metadata fill; CUDA Graph capture is a follow-up.
+        batch = int(plan_view.num_requests)
+        width = int(q_len)
+        step_id = int(plan_view.step_id)
+        if width <= 0:
+            raise ValueError(f"q_len must be > 0, got {width}")
+        if batch == 0:
+            self._prepared_key = (id(kv_pool), step_id, 0, 0)
+            self._prepared_batch = 0
+            self._prepared_nnz = 0
+            self._prepared_total_pages = 0
+            self._prepared_for_graph = False
+            self._prepared_is_decode_fast = False
+            return
+        ctx = context_lens_gpu.reshape(-1)
+        if int(ctx.shape[0]) != batch:
+            raise ValueError(
+                f"context_lens_gpu length {int(ctx.shape[0])} != num_requests {batch}"
+            )
+        device = self._meta.device
+        page_size = int(kv_pool.page_size)
+        page_table = kv_pool.page_table_gpu
+        max_pages_per_req = int(page_table.shape[1])
+        if max_pages_per_req <= 0:
+            raise ValueError("page_table_gpu must have at least one logical page column")
+        nnz = batch * width
+        meta = self._meta
+        meta.ensure_capacity(
+            batch, batch * max_pages_per_req + 1, nnz, device
+        )
+        capacity = int(meta.kv_indices_gpu.numel())
+        if capacity < batch * max_pages_per_req + 1:
+            raise ValueError(
+                f"kv_indices capacity {capacity} cannot hold "
+                f"{batch * max_pages_per_req} pages plus scratch slot"
+            )
+        scratch_slot = capacity - 1
+        ctx_i32 = ctx.to(device=device, dtype=torch.int32)
+        req_slots = meta.req_slots_gpu[:batch]
+        req_slots.copy_(plan_view.req_slots[:batch], non_blocking=True)
+
+        seq_lens = ctx_i32 + width
+        meta.seq_lens_gpu[:batch].copy_(seq_lens)
+        meta.qo_indptr_gpu[: batch + 1].copy_(
+            torch.arange(
+                0, (batch + 1) * width, width, dtype=torch.int32, device=device
+            )
+        )
+        meta.kv_last_page_len_gpu[:batch].copy_(
+            ((seq_lens - 1) % page_size) + 1
+        )
+        pages_per_req = (seq_lens + page_size - 1) // page_size
+        meta.pages_per_req_gpu[:batch].copy_(pages_per_req)
+        indptr = meta.kv_indptr_gpu[: batch + 1]
+        indptr[0].zero_()
+        indptr[1 : batch + 1].copy_(
+            torch.cumsum(pages_per_req, dim=0, dtype=torch.int32)
+        )
+
+        tok_pos = (
+            ctx_i32[:, None]
+            + torch.arange(width, dtype=torch.int32, device=device)[None, :]
+        ).reshape(-1)
+        meta.tok_pos_gpu[:nnz].copy_(tok_pos)
+        batch_idx = torch.arange(
+            batch, dtype=torch.int32, device=device
+        ).repeat_interleave(width)
+        meta.tok_batch_idx_gpu[:nnz].copy_(batch_idx)
+
+        req_idx = torch.arange(batch, dtype=torch.long, device=device)
+        req_grid = req_idx[:, None].expand(batch, max_pages_per_req)
+        j_grid = torch.arange(
+            max_pages_per_req, dtype=torch.long, device=device
+        )[None, :].expand(batch, max_pages_per_req)
+        valid = j_grid < pages_per_req.to(torch.long)[:, None]
+        dest_valid = indptr[:batch].to(torch.long)[:, None] + j_grid
+        dest = torch.where(
+            valid, dest_valid, torch.full_like(dest_valid, scratch_slot)
+        )
+        logical = torch.where(valid, j_grid, torch.zeros_like(j_grid))
+        phys = page_table[
+            req_slots.to(torch.long)[:, None].expand(batch, max_pages_per_req),
+            logical,
+        ]
+        src = torch.where(
+            valid, phys, torch.full_like(phys, int(kv_pool.scratch_page_id))
+        )
+        meta.kv_indices_gpu.index_copy_(0, dest.reshape(-1), src.reshape(-1))
+
+        self._prepared_key = (id(kv_pool), step_id, batch, nnz)
+        self._prepared_batch = batch
+        self._prepared_nnz = nnz
+        self._prepared_total_pages = capacity
+        self._prepared_for_graph = False
+        self._prepared_is_decode_fast = False
+
     def prepare_graph_capture(self, kv_pool: KVPool, bucket_batch: int) -> None:
         """Seeds static metadata buffers with dummy scratch-page entries for CUDA Graph capture."""
         b = int(bucket_batch)

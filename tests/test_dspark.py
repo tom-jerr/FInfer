@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import inspect
 import json
 import sys
 from types import SimpleNamespace
@@ -25,7 +26,14 @@ from finfer import (
     TensorParallel,
     TorchRefAttention,
 )
-from finfer.speculative import DSparkRunner, TokenBlock, finalize_tokens, greedy_accept
+from finfer.speculative import (
+    DSparkRunner,
+    TokenBlock,
+    finalize_emitted_tokens,
+    finalize_tokens,
+    greedy_accept,
+    greedy_accept_tokens_gpu,
+)
 
 _QWEN3_06B = "/home/lzy/models/Qwen3-0.6B"
 _DSPARK_4B = "/home/lzy/models/Qwen3-4B-DSpark-block7"
@@ -192,21 +200,30 @@ def test_dspark_config_requires_checkpoint_keys(tmp_path: Path) -> None:
         DSparkConfig.from_json(path / "config.json")
 
 
-def _tiny_draft_with_shared(root: Path) -> DSparkDraftModel:
+def _tiny_draft_with_shared(
+    root: Path,
+    *,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> DSparkDraftModel:
     path = write_tiny_dspark_checkpoint(root)
-    draft = DSparkDraftModel(path, device="cpu", dtype=torch.float32)
+    draft = DSparkDraftModel(path, device=device, dtype=dtype)
     draft.load_weights()
     with safe_open(str(path / "model.safetensors"), framework="pt") as handle:
-        embed = handle.get_tensor("embed_tokens.weight").clone()
-        lm_weight = handle.get_tensor("lm_head.weight").clone()
-    lm_head = torch.nn.Linear(16, 32, bias=False, dtype=torch.float32)
+        embed = handle.get_tensor("embed_tokens.weight").clone().to(device=device, dtype=dtype)
+        lm_weight = handle.get_tensor("lm_head.weight").clone().to(device=device, dtype=dtype)
+    lm_head = torch.nn.Linear(16, 32, bias=False, dtype=dtype, device=device)
     with torch.no_grad():
         lm_head.weight.copy_(lm_weight)
     draft.attach_shared_modules(embed, lm_head)
     return draft
 
 
-def _tiny_kv_pool() -> KVPool:
+def _tiny_kv_pool(
+    *,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> KVPool:
     pool = KVPool(
         num_layers=2,
         num_kv_heads=1,
@@ -215,11 +232,11 @@ def _tiny_kv_pool() -> KVPool:
         page_size=4,
         max_batch=2,
         max_pages_per_req=8,
-        dtype=torch.float32,
-        device="cpu",
+        dtype=dtype,
+        device=device,
     )
-    pool.page_table_gpu[0, :4] = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
-    pool.page_table_gpu[1, :4] = torch.tensor([4, 5, 6, 7], dtype=torch.int32)
+    pool.page_table_gpu[0, :4] = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=device)
+    pool.page_table_gpu[1, :4] = torch.tensor([4, 5, 6, 7], dtype=torch.int32, device=device)
     return pool
 
 
@@ -455,6 +472,221 @@ def test_dspark_block_forward_masks_per_request_context_len(
         assert torch.allclose(
             pool.kv_cache[0, page, 1, off], layer0_v[rel], atol=1e-4
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_block_forward_device_matches_cpu(tmp_path: Path) -> None:
+    device = torch.device("cuda")
+    draft = _tiny_draft_with_shared(tmp_path / "dspark", device=device)
+    pool = _tiny_kv_pool(device=device)
+    g = torch.Generator().manual_seed(13)
+    packed_a = torch.randn(6, 32, generator=g, dtype=torch.float32).to(device)
+    packed_b = torch.randn(2, 32, generator=g, dtype=torch.float32).to(device)
+    draft.write_context_kv(
+        packed_a,
+        torch.arange(6, dtype=torch.long, device=device),
+        torch.zeros(6, dtype=torch.long, device=device),
+        pool.page_table_gpu,
+        pool,
+    )
+    draft.write_context_kv(
+        packed_b,
+        torch.arange(2, dtype=torch.long, device=device),
+        torch.ones(2, dtype=torch.long, device=device),
+        pool.page_table_gpu,
+        pool,
+    )
+    scratch_before = pool.kv_cache[:, pool.scratch_page_id].clone()
+
+    anchors = torch.tensor([5, 7], dtype=torch.long, device=device)
+    context_lens = torch.tensor([6, 2], dtype=torch.long, device=device)
+    req_slots = torch.tensor([0, 1], dtype=torch.long, device=device)
+
+    device_out = draft.forward_block_hidden_device(
+        anchors, context_lens, req_slots, pool.page_table_gpu, pool
+    )
+    device_kv = pool.kv_cache.clone()
+    cpu_out = draft.forward_block_hidden(
+        anchors, context_lens, req_slots, pool.page_table_gpu, pool
+    )
+    assert device_out.shape == (2, 3, 16)
+    assert torch.allclose(device_out, cpu_out, atol=1e-4)
+    assert torch.allclose(pool.kv_cache, device_kv, atol=1e-5)
+    # Block KV writes land on mapped physical pages, never on the scratch page.
+    assert torch.equal(pool.kv_cache[:, pool.scratch_page_id], scratch_before)
+    # Static capacity check only: page table capacity must hold the whole block.
+    small_pool = KVPool(
+        num_layers=2,
+        num_kv_heads=1,
+        head_dim=8,
+        num_pages=1,
+        page_size=2,
+        max_batch=1,
+        max_pages_per_req=1,
+        dtype=torch.float32,
+        device=device,
+    )
+    small_pool.page_table_gpu[0, :] = 0
+    with pytest.raises(ValueError, match="capacity"):
+        draft.forward_block_hidden_device(
+            torch.tensor([5], dtype=torch.long, device=device),
+            torch.tensor([0], dtype=torch.long, device=device),
+            torch.tensor([0], dtype=torch.long, device=device),
+            small_pool.page_table_gpu,
+            small_pool,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_write_context_kv_device_matches_cpu(tmp_path: Path) -> None:
+    device = torch.device("cuda")
+    draft = _tiny_draft_with_shared(tmp_path / "dspark", device=device)
+    pool_dev = _tiny_kv_pool(device=device)
+    pool_ref = _tiny_kv_pool(device=device)
+    g = torch.Generator().manual_seed(29)
+    sentinel = torch.randn(pool_dev.kv_cache.shape, generator=g, dtype=torch.float32).to(device)
+    pool_dev.kv_cache.copy_(sentinel)
+    pool_ref.kv_cache.copy_(sentinel)
+
+    packed = torch.randn(2 * 4, 32, generator=g, dtype=torch.float32).to(device)
+    context_lens = torch.tensor([5, 7], dtype=torch.long, device=device)
+    counts = torch.tensor([3, 1], dtype=torch.int32, device=device)
+    req_slots = torch.tensor([1, 0], dtype=torch.long, device=device)
+
+    valid_rows = torch.tensor([0, 1, 2, 4], dtype=torch.long, device=device)
+    valid_positions = torch.tensor([5, 6, 7, 7], dtype=torch.long, device=device)
+    valid_slots = torch.tensor([1, 1, 1, 0], dtype=torch.long, device=device)
+    draft.write_context_kv(
+        packed.index_select(0, valid_rows),
+        valid_positions,
+        valid_slots,
+        pool_ref.page_table_gpu,
+        pool_ref,
+    )
+    draft.write_context_kv_device(
+        packed, context_lens, counts, req_slots, pool_dev.page_table_gpu, pool_dev
+    )
+
+    live = slice(0, pool_dev.num_pages)
+    assert torch.allclose(pool_dev.kv_cache[:, live], pool_ref.kv_cache[:, live], atol=1e-4)
+    # Scratch page is the only place invalid grid columns may write.
+    expected_scratch = sentinel[:, pool_dev.scratch_page_id].clone()
+    assert not torch.equal(pool_dev.kv_cache[:, pool_dev.scratch_page_id], expected_scratch)
+
+
+def test_greedy_accept_tokens_gpu_matches_reference() -> None:
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    draft = torch.tensor(
+        [[3, 4, 5], [7, 8, 9], [3, 4, 5], [1, 2, 3]], dtype=torch.long
+    )
+    target_argmax = torch.tensor(
+        [[3, 4, 5, 9], [6, 8, 9, 6], [3, 9, 7, 2], [1, 2, 3, 4]],
+        dtype=torch.long,
+    )
+    vocab = 10
+    logits = torch.full((4, 4, vocab), -10.0)
+    logits.scatter_(2, target_argmax.unsqueeze(-1), 10.0)
+    accepted, bonus = greedy_accept(draft, logits)
+    expected_counts = (accepted + 1).to(torch.int32)
+    expected_tokens = torch.zeros((4, 4), dtype=torch.long)
+    for row in range(4):
+        a = int(accepted[row].item())
+        expected_tokens[row, :a] = draft[row, :a]
+        expected_tokens[row, a] = bonus[row]
+
+    for dev in devices:
+        tokens, counts = greedy_accept_tokens_gpu(draft.to(dev), logits.to(dev))
+        assert tokens.dtype == torch.int64
+        assert counts.dtype == torch.int32
+        assert tokens.shape == (4, 4)
+        assert counts.shape == (4,)
+        assert tokens.tolist() == expected_tokens.tolist()
+        assert counts.tolist() == expected_counts.tolist()
+        assert tokens.tolist() == [[3, 4, 5, 9], [6, 0, 0, 0], [3, 9, 0, 0], [1, 2, 3, 4]]
+        assert counts.tolist() == [4, 1, 2, 4]
+
+
+def test_finalize_emitted_tokens_eos_remaining_ignore_eos() -> None:
+    blocks = finalize_emitted_tokens(
+        tokens_rows=[[3, 4, 5, 0], [7, 8, 0, 0]],
+        counts=[3, 1],
+        remaining=[10, 10],
+        eos_token_ids=frozenset({4}),
+    )
+    assert blocks[0].tokens == [3, 4]
+    assert blocks[0].stop is True
+    assert blocks[1].tokens == [7]
+    assert blocks[1].stop is False
+
+    blocks = finalize_emitted_tokens(
+        tokens_rows=[[3, 4, 5, 0], [7, 8, 0, 0]],
+        counts=[3, 2],
+        remaining=[10, 1],
+        eos_token_ids=frozenset(),
+    )
+    assert blocks[0].tokens == [3, 4, 5]
+    assert blocks[0].stop is False
+    assert blocks[1].tokens == [7]
+    assert blocks[1].stop is True
+
+    blocks = finalize_emitted_tokens(
+        tokens_rows=[[3, 4, 5, 9]],
+        counts=[4],
+        remaining=[10],
+        eos_token_ids=frozenset({4}),
+        ignore_eos=[True],
+    )
+    assert blocks[0].tokens == [3, 4, 5, 9]
+    assert blocks[0].stop is False
+
+    blocks = finalize_emitted_tokens(
+        tokens_rows=[[3, 4, 5, 9]],
+        counts=[4],
+        remaining=[10],
+        eos_token_ids=frozenset({9}),
+    )
+    assert blocks[0].tokens == [3, 4, 5, 9]
+    assert blocks[0].stop is True
+
+    with pytest.raises(ValueError):
+        finalize_emitted_tokens([[]], [0], [5], frozenset())
+    with pytest.raises(ValueError):
+        finalize_emitted_tokens([[1, 2]], [3], [5], frozenset())
+    with pytest.raises(ValueError):
+        finalize_emitted_tokens([[1, 2]], [1], [0], frozenset())
+    with pytest.raises(ValueError):
+        finalize_emitted_tokens(
+            [[1, 2]], [1], [5], frozenset(), ignore_eos=[False, True]
+        )
+
+
+def test_dspark_device_paths_have_no_host_sync_or_dynamic_shape_ops() -> None:
+    from finfer.adapters.attention_adallm import AdaLLMFP8AttentionAdapter
+    from finfer.adapters.kv_store import KVStoreAdapter
+    from finfer.models.dspark import DSparkDraftModel
+    from finfer.speculative.dspark import greedy_accept_tokens_gpu as accept_fn
+
+    functions = [
+        DSparkDraftModel.forward_block_hidden_device,
+        DSparkDraftModel.write_context_kv_device,
+        DSparkDraftModel._forward_block_layers,
+        accept_fn,
+        DSparkRunner.launch_decode_device,
+        KVStoreAdapter.prepare_verify_device,
+        AdaLLMFP8AttentionAdapter.prepare_verify_device,
+    ]
+    forbidden = (
+        ".item(",
+        ".tolist(",
+        ".cpu(",
+        ".numpy(",
+        "masked_select",
+        "nonzero(",
+    )
+    for fn in functions:
+        src = inspect.getsource(fn)
+        for token in forbidden:
+            assert token not in src, f"{fn.__qualname__} contains {token!r}"
 
 
 def test_dspark_context_writes_reject_out_of_capacity_positions(tmp_path: Path) -> None:
@@ -710,6 +942,231 @@ def _runner(
         eos_token_ids=eos_token_ids,
     )
     return runner, target_pool, draft_pool
+
+
+class _DeviceStatePool:
+    def __init__(self, device: torch.device, max_batch: int = 4) -> None:
+        self.device = device
+        self.max_batch = max_batch
+        self.max_pages_per_req = 8
+        self.page_size = 4
+        self.num_pages = 8
+        self.scratch_page_id = 8
+        self.page_table_gpu = torch.zeros((max_batch, 8), dtype=torch.int32, device=device)
+
+
+class _DeviceRecordingDraft:
+    verify_width = 4
+    target_layer_ids = (0,)
+
+    def __init__(self, draft_tokens: torch.Tensor) -> None:
+        self.draft_tokens = draft_tokens
+        self.block_calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self.kv_calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    def forward_block_hidden_device(
+        self, anchor_tokens, context_lens, req_slots, page_table_gpu, draft_kv_pool
+    ) -> torch.Tensor:
+        self.block_calls.append(
+            (anchor_tokens.clone(), context_lens.clone(), req_slots.clone())
+        )
+        return torch.zeros(
+            (int(anchor_tokens.shape[0]), 3, 4), device=anchor_tokens.device
+        )
+
+    def compute_base_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        return torch.zeros(
+            (int(hidden.shape[0]), 3, 8), device=hidden.device
+        )
+
+    def sample_markov_greedy(self, anchor_tokens, base_logits) -> torch.Tensor:
+        return self.draft_tokens.to(device=base_logits.device, dtype=torch.long)
+
+    def write_context_kv_device(
+        self, packed_aux, context_lens, counts, req_slots, page_table_gpu, draft_kv_pool
+    ) -> None:
+        self.kv_calls.append(
+            (
+                packed_aux.clone(),
+                context_lens.clone(),
+                counts.clone(),
+                req_slots.clone(),
+            )
+        )
+
+
+class _DeviceRecordingTarget:
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.next_argmax = torch.zeros((2, 4), dtype=torch.long, device=device)
+        self.last_input_ids: torch.Tensor | None = None
+        self.last_aux: torch.Tensor | None = None
+        self.last_return_all_logits: bool | None = None
+
+    def forward_step_with_hidden(
+        self,
+        plan_view,
+        kv_pool,
+        attention_adapter,
+        kv_store_adapter,
+        aux_layer_ids,
+        *,
+        input_ids=None,
+        return_all_logits=False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert input_ids is not None
+        self.last_input_ids = input_ids.clone()
+        self.last_return_all_logits = bool(return_all_logits)
+        n = int(input_ids.shape[0])
+        vocab = 16
+        logits = torch.full((n, vocab), -10.0, device=self.device)
+        rows = torch.arange(n, device=self.device)
+        logits[rows, self.next_argmax.reshape(-1)] = 10.0
+        aux = torch.arange(n * 4, dtype=torch.float32, device=self.device).reshape(n, 4)
+        aux = aux + int(plan_view.step_id) * 1000.0
+        self.last_aux = aux.clone()
+        return logits, aux
+
+
+class _DeviceRecordingKVStore:
+    def __init__(self) -> None:
+        self.calls: list[tuple[int, torch.Tensor, int]] = []
+
+    def prepare_verify_device(self, plan_view, kv_pool, context_lens_gpu, q_len=8):
+        self.calls.append(
+            (int(plan_view.step_id), context_lens_gpu.clone(), int(q_len))
+        )
+
+
+class _DeviceRecordingAttention:
+    def __init__(self) -> None:
+        self.calls: list[tuple[int, int]] = []
+
+    def prepare_verify_device(self, batch: int, max_q_len: int = 8) -> None:
+        self.calls.append((int(batch), int(max_q_len)))
+
+
+def _pinned_plan_view(
+    *,
+    step_id: int,
+    token_ids: list[int],
+    seq_lens: list[int],
+    req_slots: list[int],
+    width: int,
+) -> SimpleNamespace:
+    batch = len(seq_lens)
+    return SimpleNamespace(
+        step_id=step_id,
+        num_requests=batch,
+        num_tokens=len(token_ids),
+        token_ids=torch.tensor(token_ids, dtype=torch.int32, pin_memory=True),
+        q_lens=torch.tensor([width] * batch, dtype=torch.int32, pin_memory=True),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32, pin_memory=True),
+        req_slots=torch.tensor(req_slots, dtype=torch.int32, pin_memory=True),
+        req_generations=torch.tensor([1] * batch, dtype=torch.int32, pin_memory=True),
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_runner_launch_decode_device_state_and_double_buffering() -> None:
+    device = torch.device("cuda")
+    target_pool = _DeviceStatePool(device)
+    draft_pool = _DeviceStatePool(device)
+    draft = _DeviceRecordingDraft(
+        torch.tensor([[3, 4, 5], [7, 8, 9]], dtype=torch.long, device=device)
+    )
+    target = _DeviceRecordingTarget(device)
+    kv_store = _DeviceRecordingKVStore()
+    attention = _DeviceRecordingAttention()
+    runner = DSparkRunner(
+        target_model=target,
+        draft_model=draft,
+        target_kv_pool=target_pool,
+        draft_kv_pool=draft_pool,
+        target_attention=attention,
+        target_kv_store=kv_store,
+        eos_token_ids=frozenset(),
+    )
+
+    # Batch rows map to slots [2, 0]; context_lens = seq_lens - W = [3, 1].
+    plan1 = _pinned_plan_view(
+        step_id=5,
+        token_ids=[10, 99, 99, 99, 20, 99, 99, 99],
+        seq_lens=[7, 5],
+        req_slots=[2, 0],
+        width=4,
+    )
+    target.next_argmax = torch.tensor(
+        [[3, 4, 5, 9], [1, 8, 9, 6]], dtype=torch.long, device=device
+    )
+    handle1 = runner.launch_decode_device(plan1, initial_state=True, buf_idx=0)
+    assert handle1.step_id == 5
+    assert handle1.buf_idx == 0
+    assert list(handle1.req_slots) == [2, 0]
+    assert list(handle1.req_gens) == [1, 1]
+    assert tuple(handle1.tokens.shape) == (2, 4)
+    assert tuple(handle1.counts.shape) == (2,)
+    assert handle1.tokens.dtype == torch.int64
+    assert handle1.counts.dtype == torch.int32
+
+    # Launch N+1 without reading N; provisional plan lengths/tokens must be ignored.
+    draft.draft_tokens = torch.tensor(
+        [[2, 6, 1], [8, 4, 0]], dtype=torch.long, device=device
+    )
+    target.next_argmax = torch.tensor(
+        [[2, 6, 1, 7], [8, 4, 0, 3]], dtype=torch.long, device=device
+    )
+    plan2 = _pinned_plan_view(
+        step_id=6,
+        token_ids=[0, 0, 0, 0, 0, 0, 0, 0],
+        seq_lens=[999, 999],
+        req_slots=[2, 0],
+        width=4,
+    )
+    handle2 = runner.launch_decode_device(plan2, initial_state=False, buf_idx=1)
+    assert handle2.step_id == 6
+    assert handle2.buf_idx == 1
+
+    torch.cuda.synchronize()
+    tokens1, counts1 = runner.read_device_tokens(handle1)
+    tokens2, counts2 = runner.read_device_tokens(handle2)
+    assert tokens1 == [[3, 4, 5, 9], [1, 0, 0, 0]]
+    assert counts1 == [4, 1]
+    assert tokens2 == [[2, 6, 1, 7], [8, 4, 0, 3]]
+    assert counts2 == [4, 4]
+
+    a1, c1, s1 = draft.block_calls[0]
+    a2, c2, s2 = draft.block_calls[1]
+    assert a1.tolist() == [10, 20]
+    assert c1.tolist() == [3, 1]
+    assert s1.tolist() == [2, 0]
+    assert a2.tolist() == [9, 1]
+    assert c2.tolist() == [7, 2]
+    assert s2.tolist() == [2, 0]
+
+    assert target.last_input_ids is not None
+    assert target.last_input_ids.tolist() == [9, 2, 6, 1, 1, 8, 4, 0]
+    assert target.last_return_all_logits is True
+
+    assert kv_store.calls[0][0] == 5
+    assert kv_store.calls[0][1].tolist() == [3, 1]
+    assert kv_store.calls[0][2] == 4
+    assert kv_store.calls[1][0] == 6
+    assert kv_store.calls[1][1].tolist() == [7, 2]
+    assert attention.calls == [(2, 4), (2, 4)]
+
+    aux1, ctx1, cnt1, slot1 = draft.kv_calls[0]
+    assert torch.equal(aux1, target.last_aux - 1000.0)
+    assert ctx1.tolist() == [3, 1]
+    assert cnt1.tolist() == [4, 1]
+    assert slot1.tolist() == [2, 0]
+    _, ctx2, cnt2, _ = draft.kv_calls[1]
+    assert ctx2.tolist() == [7, 2]
+    assert cnt2.tolist() == [4, 4]
+
+    state = runner.device_state
+    assert state.context_len.tolist() == [6, 0, 11, 0]
+    assert state.anchor.tolist() == [3, 0, 7, 0]
 
 
 def test_dspark_runner_decode_step_reads_anchor_offsets_and_injects_committed_rows() -> None:

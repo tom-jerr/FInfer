@@ -921,6 +921,88 @@ def test_decode_plan_with_q_lens_gt_one_prepares_positions_and_matches_ref() -> 
     assert _cosine_sim(out, out_ref) >= 0.999
 
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_kv_store_device_metadata_matches_cpu_metadata() -> None:
+    device = torch.device("cuda")
+    page_size = 4
+    q_len = 4
+    kv_pool = KVPool(
+        num_layers=2,
+        num_kv_heads=1,
+        head_dim=8,
+        num_pages=16,
+        page_size=page_size,
+        max_batch=2,
+        max_pages_per_req=4,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    kv_store = KVStoreAdapter(
+        rope_theta=1_000_000.0,
+        max_batch=2,
+        max_tokens=64,
+        max_pages_per_req=4,
+        device=device,
+        kv_dtype=torch.bfloat16,
+    )
+    plan = _make_plan_view(
+        step_id=12,
+        step_mode=StepMode.DECODE,
+        req_slots=[0, 1],
+        q_lens=[q_len, q_len],
+        seq_lens=[5 + q_len, 7 + q_len],
+        page_delta_req_slots=[0, 0, 0, 1, 1, 1],
+        page_delta_logical_pages=[0, 1, 2, 0, 1, 2],
+        page_delta_physical_pages=[5, 1, 7, 0, 3, 9],
+    )
+    kv_store.apply_page_deltas(plan, kv_pool)
+
+    kv_store.prepare(plan, kv_pool)
+    meta = kv_store.metadata
+    total_pages = int(meta.kv_indptr_gpu[2].item())
+    expected_qo = meta.qo_indptr_gpu[:3].clone()
+    expected_kv_indptr = meta.kv_indptr_gpu[:3].clone()
+    expected_last = meta.kv_last_page_len_gpu[:2].clone()
+    expected_indices = meta.kv_indices_gpu[:total_pages].clone()
+    expected_tok_pos = meta.tok_pos_gpu[: 2 * q_len].clone()
+    expected_tok_batch = meta.tok_batch_idx_gpu[: 2 * q_len].clone()
+
+    context_lens_gpu = torch.tensor([5, 7], dtype=torch.long, device=device)
+    kv_store.prepare_verify_device(plan, kv_pool, context_lens_gpu, q_len=q_len)
+
+    assert torch.equal(meta.qo_indptr_gpu[:3], expected_qo)
+    assert torch.equal(meta.kv_indptr_gpu[:3], expected_kv_indptr)
+    assert torch.equal(meta.kv_last_page_len_gpu[:2], expected_last)
+    assert torch.equal(meta.kv_indices_gpu[:total_pages], expected_indices)
+    assert torch.equal(meta.tok_pos_gpu[: 2 * q_len], expected_tok_pos)
+    assert torch.equal(meta.tok_batch_idx_gpu[: 2 * q_len], expected_tok_batch)
+    assert expected_qo.tolist() == [0, 4, 8]
+    assert expected_kv_indptr.tolist() == [0, 3, 6]
+    assert expected_last.tolist() == [1, 3]
+    assert expected_tok_pos.tolist() == [5, 6, 7, 8, 7, 8, 9, 10]
+    assert expected_tok_batch.tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
+    assert kv_store._prepared_key == (id(kv_pool), 12, 2, 2 * q_len)
+    assert kv_store._prepared_batch == 2
+    assert kv_store._prepared_nnz == 2 * q_len
+    assert kv_store._prepared_for_graph is False
+    assert kv_store._prepared_is_decode_fast is False
+    assert kv_store._prepared_total_pages == meta.kv_indices_gpu.numel()
+
+
+def test_adallm_prepare_verify_device_sets_batch_and_max_q_len() -> None:
+    adapters = pytest.importorskip("finfer.adapters.attention_adallm")
+    adapter = adapters.AdaLLMFP8AttentionAdapter.__new__(
+        adapters.AdaLLMFP8AttentionAdapter
+    )
+    adapter.prepare_verify_device(batch=2, max_q_len=8)
+    assert adapter._batch == 2
+    assert adapter._max_q_len == 8
+    adapter.prepare_verify_device(1, 4)
+    assert adapter._batch == 1
+    assert adapter._max_q_len == 4
+
+
 def test_adallm_prepare_uses_prefill_path_for_multi_token_decode_plan() -> None:
     adapters = pytest.importorskip("finfer.adapters.attention_adallm")
     adapter = adapters.AdaLLMFP8AttentionAdapter.__new__(
