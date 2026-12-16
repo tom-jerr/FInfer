@@ -14,7 +14,7 @@ from safetensors.torch import save_file
 import torch
 import torch.nn.functional as F
 
-from finfer import DSparkConfig, DSparkDraftModel, EngineBuilder, Qwen3
+from finfer import DSparkConfig, DSparkDraftModel, EngineBuilder, KVPool, Qwen3
 
 _QWEN3_06B = "/home/lzy/models/Qwen3-0.6B"
 _DSPARK_4B = "/home/lzy/models/Qwen3-4B-DSpark-block7"
@@ -177,6 +177,292 @@ def test_dspark_config_requires_checkpoint_keys(tmp_path: Path) -> None:
     (path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     with pytest.raises(ValueError, match="block_size"):
         DSparkConfig.from_json(path / "config.json")
+
+
+def _tiny_draft_with_shared(root: Path) -> DSparkDraftModel:
+    path = write_tiny_dspark_checkpoint(root)
+    draft = DSparkDraftModel(path, device="cpu", dtype=torch.float32)
+    draft.load_weights()
+    with safe_open(str(path / "model.safetensors"), framework="pt") as handle:
+        embed = handle.get_tensor("embed_tokens.weight").clone()
+        lm_weight = handle.get_tensor("lm_head.weight").clone()
+    lm_head = torch.nn.Linear(16, 32, bias=False, dtype=torch.float32)
+    with torch.no_grad():
+        lm_head.weight.copy_(lm_weight)
+    draft.attach_shared_modules(embed, lm_head)
+    return draft
+
+
+def _tiny_kv_pool() -> KVPool:
+    pool = KVPool(
+        num_layers=2,
+        num_kv_heads=1,
+        head_dim=8,
+        num_pages=8,
+        page_size=4,
+        max_batch=2,
+        max_pages_per_req=8,
+        dtype=torch.float32,
+        device="cpu",
+    )
+    pool.page_table_gpu[0, :4] = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    pool.page_table_gpu[1, :4] = torch.tensor([4, 5, 6, 7], dtype=torch.int32)
+    return pool
+
+
+def _ref_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    x32 = x.float()
+    return (x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps) * weight.float()).to(x.dtype)
+
+
+def _ref_rope(x: torch.Tensor, positions: torch.Tensor, theta: float) -> torch.Tensor:
+    head_dim = x.shape[-1]
+    inv_freq = 1.0 / (
+        theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+    )
+    freqs = positions.float()[..., None] * inv_freq
+    emb = torch.cat([freqs, freqs], dim=-1)
+    cos = emb.cos()[..., None, :]
+    sin = emb.sin()[..., None, :]
+    rot = torch.cat([-x[..., head_dim // 2 :], x[..., : head_dim // 2]], dim=-1)
+    return (x.float() * cos + rot.float() * sin).to(x.dtype)
+
+
+def _ref_context_kv(
+    draft: DSparkDraftModel, packed_aux: torch.Tensor, positions: torch.Tensor
+) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+    cfg = draft.config
+    ctx = _ref_rmsnorm(
+        F.linear(packed_aux, draft.fc.weight),
+        draft.hidden_norm.weight,
+        cfg.rms_norm_eps,
+    )
+    pairs = []
+    for layer in draft.layers:
+        attn = layer.self_attn
+        k = F.linear(ctx, attn.k_proj.weight).view(
+            -1, cfg.num_key_value_heads, cfg.head_dim
+        )
+        k = _ref_rope(
+            _ref_rmsnorm(k, attn.k_norm.weight, cfg.rms_norm_eps),
+            positions,
+            cfg.rope_theta,
+        )
+        v = F.linear(ctx, attn.v_proj.weight).view(
+            -1, cfg.num_key_value_heads, cfg.head_dim
+        )
+        pairs.append((k, v))
+    return ctx, pairs
+
+
+def _ref_block_hidden(
+    draft: DSparkDraftModel,
+    packed_aux: torch.Tensor,
+    context_positions: torch.Tensor,
+    anchor_token: int,
+    *,
+    context_len: int,
+    causal: bool,
+) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+    cfg = draft.config
+    embed = draft._shared_embed_tokens
+    _, ctx_pairs = _ref_context_kv(draft, packed_aux, context_positions)
+    input_ids = torch.full((cfg.gamma,), draft.mask_token_id, dtype=torch.long)
+    input_ids[0] = anchor_token
+    x = F.embedding(input_ids, embed)
+    positions = context_len + torch.arange(cfg.gamma)
+    scale = cfg.head_dim**-0.5
+    repeat = cfg.num_attention_heads // cfg.num_key_value_heads
+    block_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for layer_idx, layer in enumerate(draft.layers):
+        attn = layer.self_attn
+        h = _ref_rmsnorm(x, layer.input_layernorm.weight, cfg.rms_norm_eps)
+        q = F.linear(h, attn.q_proj.weight).view(
+            cfg.gamma, cfg.num_attention_heads, cfg.head_dim
+        )
+        q = _ref_rope(
+            _ref_rmsnorm(q, attn.q_norm.weight, cfg.rms_norm_eps),
+            positions,
+            cfg.rope_theta,
+        )
+        k = F.linear(h, attn.k_proj.weight).view(
+            cfg.gamma, cfg.num_key_value_heads, cfg.head_dim
+        )
+        k = _ref_rope(
+            _ref_rmsnorm(k, attn.k_norm.weight, cfg.rms_norm_eps),
+            positions,
+            cfg.rope_theta,
+        )
+        v = F.linear(h, attn.v_proj.weight).view(
+            cfg.gamma, cfg.num_key_value_heads, cfg.head_dim
+        )
+        block_kv.append((k, v))
+        ctx_k, ctx_v = ctx_pairs[layer_idx]
+        all_k = torch.cat([ctx_k, k], dim=0).repeat_interleave(repeat, dim=1)
+        all_v = torch.cat([ctx_v, v], dim=0).repeat_interleave(repeat, dim=1)
+        scores = torch.einsum("qhd,khd->qhk", q, all_k) * scale
+        if causal:
+            k_pos = torch.arange(context_len + cfg.gamma)[None, :]
+            mask = k_pos <= positions[:, None]
+            scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        attn_out = torch.einsum("qhk,khd->qhd", probs, all_v).reshape(
+            cfg.gamma, cfg.num_attention_heads * cfg.head_dim
+        )
+        x = x + F.linear(attn_out, attn.o_proj.weight)
+        h2 = _ref_rmsnorm(x, layer.post_attention_layernorm.weight, cfg.rms_norm_eps)
+        gate = F.linear(h2, layer.mlp.gate_proj.weight)
+        up = F.linear(h2, layer.mlp.up_proj.weight)
+        x = x + F.linear(F.silu(gate) * up, layer.mlp.down_proj.weight)
+    return _ref_rmsnorm(x, draft.norm.weight, cfg.rms_norm_eps), block_kv
+
+
+def test_dspark_context_kv_matches_manual_projection(tmp_path: Path) -> None:
+    draft = _tiny_draft_with_shared(tmp_path / "dspark")
+    pool = _tiny_kv_pool()
+    g = torch.Generator().manual_seed(7)
+    packed_aux = torch.randn(6, 32, generator=g, dtype=torch.float32)
+    positions = torch.arange(6, dtype=torch.long)
+    req_slots = torch.zeros(6, dtype=torch.long)
+
+    draft.write_context_kv(
+        packed_aux, positions, req_slots, pool.page_table_gpu, pool
+    )
+
+    expected_ctx, expected_kv = _ref_context_kv(draft, packed_aux, positions)
+    assert torch.allclose(
+        draft.project_target_hidden(packed_aux), expected_ctx, atol=1e-4
+    )
+    for layer_idx, (exp_k, exp_v) in enumerate(expected_kv):
+        for i in range(6):
+            pos = int(positions[i])
+            page = int(pool.page_table_gpu[int(req_slots[i]), pos // pool.page_size])
+            off = pos % pool.page_size
+            assert torch.allclose(
+                pool.kv_cache[layer_idx, page, 0, off], exp_k[i], atol=1e-4
+            )
+            assert torch.allclose(
+                pool.kv_cache[layer_idx, page, 1, off], exp_v[i], atol=1e-4
+            )
+
+
+def test_dspark_block_forward_is_non_causal_and_writes_block_kv(
+    tmp_path: Path,
+) -> None:
+    draft = _tiny_draft_with_shared(tmp_path / "dspark")
+    pool = _tiny_kv_pool()
+    g = torch.Generator().manual_seed(7)
+    packed_aux = torch.randn(6, 32, generator=g, dtype=torch.float32)
+    context_positions = torch.arange(6, dtype=torch.long)
+    context_req_slots = torch.zeros(6, dtype=torch.long)
+    draft.write_context_kv(
+        packed_aux, context_positions, context_req_slots, pool.page_table_gpu, pool
+    )
+
+    actual = draft.forward_block_hidden(
+        anchor_tokens=torch.tensor([5]),
+        context_lens=torch.tensor([6]),
+        req_slots=torch.tensor([0]),
+        page_table_gpu=pool.page_table_gpu,
+        draft_kv_pool=pool,
+    )
+
+    ref_non_causal, block_kv = _ref_block_hidden(
+        draft, packed_aux, context_positions, 5, context_len=6, causal=False
+    )
+    ref_causal, _ = _ref_block_hidden(
+        draft, packed_aux, context_positions, 5, context_len=6, causal=True
+    )
+    assert actual.shape == (1, 3, 16)
+    assert torch.allclose(actual[0], ref_non_causal, atol=1e-4)
+    assert not torch.allclose(ref_non_causal, ref_causal, atol=1e-3)
+    logits = draft.compute_base_logits(actual)
+    assert logits.shape == (1, 3, 32)
+    assert torch.allclose(logits, draft._shared_lm_head(actual), atol=1e-5)
+
+    layer0_k, layer0_v = block_kv[0]
+    for rel, pos in enumerate(range(6, 9)):
+        page = int(pool.page_table_gpu[0, pos // pool.page_size])
+        off = pos % pool.page_size
+        assert torch.allclose(
+            pool.kv_cache[0, page, 0, off], layer0_k[rel], atol=1e-4
+        )
+        assert torch.allclose(
+            pool.kv_cache[0, page, 1, off], layer0_v[rel], atol=1e-4
+        )
+
+
+def test_dspark_block_forward_masks_per_request_context_len(
+    tmp_path: Path,
+) -> None:
+    draft = _tiny_draft_with_shared(tmp_path / "dspark")
+    pool = _tiny_kv_pool()
+    g = torch.Generator().manual_seed(13)
+    packed_a = torch.randn(6, 32, generator=g, dtype=torch.float32)
+    packed_b = torch.randn(2, 32, generator=g, dtype=torch.float32)
+    draft.write_context_kv(
+        packed_a,
+        torch.arange(6, dtype=torch.long),
+        torch.zeros(6, dtype=torch.long),
+        pool.page_table_gpu,
+        pool,
+    )
+    draft.write_context_kv(
+        packed_b,
+        torch.arange(2, dtype=torch.long),
+        torch.ones(2, dtype=torch.long),
+        pool.page_table_gpu,
+        pool,
+    )
+
+    actual = draft.forward_block_hidden(
+        anchor_tokens=torch.tensor([5, 7]),
+        context_lens=torch.tensor([6, 2]),
+        req_slots=torch.tensor([0, 1]),
+        page_table_gpu=pool.page_table_gpu,
+        draft_kv_pool=pool,
+    )
+
+    ref_a, _ = _ref_block_hidden(
+        draft, packed_a, torch.arange(6), 5, context_len=6, causal=False
+    )
+    ref_b, block_kv_b = _ref_block_hidden(
+        draft, packed_b, torch.arange(2), 7, context_len=2, causal=False
+    )
+    assert actual.shape == (2, 3, 16)
+    assert torch.allclose(actual[0], ref_a, atol=1e-4)
+    assert torch.allclose(actual[1], ref_b, atol=1e-4)
+    layer0_k, layer0_v = block_kv_b[0]
+    for rel, pos in enumerate(range(2, 5)):
+        page = int(pool.page_table_gpu[1, pos // pool.page_size])
+        off = pos % pool.page_size
+        assert torch.allclose(
+            pool.kv_cache[0, page, 0, off], layer0_k[rel], atol=1e-4
+        )
+        assert torch.allclose(
+            pool.kv_cache[0, page, 1, off], layer0_v[rel], atol=1e-4
+        )
+
+
+def test_dspark_markov_greedy_sampling(tmp_path: Path) -> None:
+    draft = _tiny_draft_with_shared(tmp_path / "dspark")
+    g = torch.Generator().manual_seed(11)
+    base_logits = torch.randn(1, 3, 32, generator=g, dtype=torch.float32)
+    anchor = torch.tensor([5], dtype=torch.long)
+
+    actual = draft.sample_markov_greedy(anchor, base_logits)
+
+    prev = anchor
+    steps = []
+    for step in range(3):
+        w1 = draft.markov_head.markov_w1.weight[prev]
+        bias = F.linear(w1, draft.markov_head.markov_w2.weight)
+        token = (base_logits[:, step] + bias).argmax(dim=-1)
+        steps.append(token)
+        prev = token
+    expected = torch.stack(steps, dim=1)
+    assert actual.shape == (1, 3)
+    assert torch.equal(actual, expected)
 
 
 @pytest.mark.skipif(not Path(_DSPARK_4B).is_dir(), reason="Qwen3-4B DSpark checkpoint missing")
