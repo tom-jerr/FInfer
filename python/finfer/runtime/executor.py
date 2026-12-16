@@ -515,10 +515,10 @@ class Executor:
         self, pending: _PendingSpecDecode
     ) -> list[TokenBlock]:
         assert self.spec_runner is not None
-        set_activity("decode overlap wait for GPU event", watch=True)
-        pending.event.synchronize()
-        set_activity("decode overlap read sampled tokens", watch=True)
-        rows, counts = self.spec_runner.read_device_tokens(pending.handle)
+        set_activity("decode overlap read sampled tokens (side stream)", watch=True)
+        rows, counts = self.spec_runner.read_device_tokens(
+            pending.handle, after_event=pending.event
+        )
         live_indices: list[int] = []
         live_remaining: list[int] = []
         live_ignore: list[bool] = []

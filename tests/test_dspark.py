@@ -28,6 +28,7 @@ from finfer import (
 )
 from finfer.speculative import (
     DSparkRunner,
+    DeviceStepHandle,
     TokenBlock,
     finalize_emitted_tokens,
     finalize_tokens,
@@ -1167,6 +1168,46 @@ def test_dspark_runner_launch_decode_device_state_and_double_buffering() -> None
     state = runner.device_state
     assert state.context_len.tolist() == [6, 0, 11, 0]
     assert state.anchor.tolist() == [3, 0, 7, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_read_device_tokens_side_stream_ignores_later_main_stream_work() -> None:
+    device = torch.device("cuda")
+    pool = _DeviceStatePool(device)
+    runner = DSparkRunner(
+        target_model=object(),
+        draft_model=SimpleNamespace(verify_width=4, target_layer_ids=(0,)),
+        target_kv_pool=pool,
+        draft_kv_pool=pool,
+        target_attention=object(),
+        target_kv_store=object(),
+        eos_token_ids=frozenset(),
+    )
+    tokens = torch.tensor(
+        [[3, 4, 5, 9], [1, 0, 0, 0]], dtype=torch.int64, device=device
+    )
+    counts = torch.tensor([4, 1], dtype=torch.int32, device=device)
+    handle = DeviceStepHandle(
+        step_id=1,
+        req_slots=[0],
+        req_gens=[1],
+        req_ids=[1],
+        buf_idx=0,
+        tokens=tokens,
+        counts=counts,
+    )
+    done_n = torch.cuda.Event()
+    done_n.record()
+    # Simulate N+1 kernels queued behind N on the main stream.
+    torch.cuda._sleep(1_000_000_000)
+    done_n1 = torch.cuda.Event()
+    done_n1.record()
+    rows, counts_out = runner.read_device_tokens(handle, after_event=done_n)
+    assert rows == [[3, 4, 5, 9], [1, 0, 0, 0]]
+    assert counts_out == [4, 1]
+    assert runner._copy_done_events[0].query() is True
+    assert done_n1.query() is False
+    torch.cuda.synchronize()
 
 
 def test_dspark_runner_decode_step_reads_anchor_offsets_and_injects_committed_rows() -> None:

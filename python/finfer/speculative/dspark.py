@@ -258,7 +258,9 @@ class DSparkRunner:
                 )
             ),
         )
-        device = getattr(target_kv_pool, "device", getattr(draft_kv_pool, "device", torch.device("cpu")))
+        device = torch.device(
+            getattr(target_kv_pool, "device", getattr(draft_kv_pool, "device", torch.device("cpu")))
+        )
         self.device_state = DSparkDeviceState(
             context_len=torch.zeros(max_batch, dtype=torch.int64, device=device),
             anchor=torch.zeros(max_batch, dtype=torch.int64, device=device),
@@ -274,7 +276,7 @@ class DSparkRunner:
             tmp_seq=torch.zeros(max_batch, dtype=torch.int64, device=device),
             tmp_tokens=torch.zeros(max_batch * width, dtype=torch.int64, device=device),
         )
-        pin = bool(getattr(device, "type", str(device)) == "cuda")
+        pin = device.type == "cuda"
         self._pinned_tokens = tuple(
             torch.zeros(
                 (max_batch, width), dtype=torch.int64, pin_memory=pin
@@ -285,6 +287,14 @@ class DSparkRunner:
             torch.zeros(max_batch, dtype=torch.int32, pin_memory=pin)
             for _ in range(2)
         )
+        self._copy_stream: torch.cuda.Stream | None = None
+        self._copy_done_events: tuple[torch.cuda.Event, ...] = ()
+        if pin:
+            with torch.cuda.device(device):
+                # Side stream so D2H readback of N depends only on N's event, not on
+                # N+1 kernels already queued on the main stream.
+                self._copy_stream = torch.cuda.Stream(device=device)
+                self._copy_done_events = tuple(torch.cuda.Event() for _ in range(2))
 
     @property
     def verify_width(self) -> int:
@@ -576,15 +586,37 @@ class DSparkRunner:
         )
 
     def read_device_tokens(
-        self, handle: DeviceStepHandle
+        self,
+        handle: DeviceStepHandle,
+        *,
+        after_event: torch.cuda.Event | None = None,
     ) -> tuple[list[list[int]], list[int]]:
-        """Copies a launched step's output buffers to pinned host and returns lists."""
+        """Copies a launched step's output buffers to pinned host and returns lists.
+
+        ``after_event`` orders the copy only behind that event on a side stream, so
+        later kernels already queued on the main stream do not block host readback.
+        """
         batch = int(handle.tokens.shape[0])
         buf_idx = int(handle.buf_idx)
         tokens_pin = self._pinned_tokens[buf_idx][:batch]
         counts_pin = self._pinned_counts[buf_idx][:batch]
-        tokens_pin.copy_(handle.tokens)
-        counts_pin.copy_(handle.counts)
+        if self._copy_stream is not None:
+            copy_stream = self._copy_stream
+            if after_event is not None:
+                copy_stream.wait_event(after_event)
+            else:
+                copy_stream.wait_stream(
+                    torch.cuda.current_stream(handle.tokens.device)
+                )
+            with torch.cuda.stream(copy_stream):
+                tokens_pin.copy_(handle.tokens, non_blocking=True)
+                counts_pin.copy_(handle.counts, non_blocking=True)
+            done = self._copy_done_events[buf_idx]
+            done.record(copy_stream)
+            done.synchronize()
+        else:
+            tokens_pin.copy_(handle.tokens)
+            counts_pin.copy_(handle.counts)
         rows = [[int(t) for t in row] for row in tokens_pin.tolist()]
         counts = [int(c) for c in counts_pin.tolist()]
         return rows, counts
