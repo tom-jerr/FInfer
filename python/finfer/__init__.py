@@ -11,7 +11,7 @@ from finfer.adapters import (
     TorchRefAttentionAdapter,
 )
 from finfer.builder import Engine, EngineBuilder
-from finfer.models import Qwen3
+from finfer.models import DSparkConfig, DSparkDraftModel, Qwen3
 from finfer.parallel import (
     AttentionDP,
     CommGroupSpec,
@@ -61,6 +61,8 @@ __all__ = [
     "CommGroupSpec",
     "CoreOffsets",
     "CoreOffsetsSpec",
+    "DSparkConfig",
+    "DSparkDraftModel",
     "DeviceMesh",
     "Engine",
     "EngineBuilder",
