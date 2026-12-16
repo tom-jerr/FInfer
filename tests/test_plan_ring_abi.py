@@ -419,3 +419,87 @@ def test_zero_state_ops_layout_and_batch_full_rejection() -> None:
     assert core.complete_step(view.step_id, [99, 100], 0) == [(1, 99, 1), (2, 100, 1)]
     assert core.live_requests() == 0
     assert core.available_pages(0) == 32
+
+
+def test_pyengine_complete_decode_step_blocks_roundtrip() -> None:
+    cfg = _make_test_config(
+        max_batch=2,
+        max_tokens=16,
+        max_prefill_tokens=8,
+        max_page_updates=16,
+        num_pages=16,
+        page_size=4,
+        decode_verify_width=4,
+    )
+    ring = PlanRing(cfg.layout)
+    core = _finfer_core.PyEngineCore(
+        cfg.to_json(), ring.ptr, ring.ring_bytes, ring.slot_bytes, ring.num_slots
+    )
+    _slot, _gen = core.submit_request(7, [10, 11, 12], 8)
+
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan = ring.view(hdr[0], hdr)
+    prefill_emitted = core.complete_step(plan.step_id, [100], 0)
+    assert prefill_emitted == [(7, 100, 0)]
+
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan = ring.view(hdr[0], hdr)
+    assert plan.is_decode
+    assert plan.q_lens.tolist() == [4]
+    assert plan.token_ids.tolist() == [100, 0, 0, 0]
+    emitted = core.complete_decode_step_blocks(plan.step_id, [201, 202, 203], [3], 0)
+    assert emitted == [(7, 201, 0), (7, 202, 0), (7, 203, 0)]
+
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    next_plan = ring.view(hdr[0], hdr)
+    assert next_plan.seq_lens.tolist() == [10]  # prompt 3 + emitted 3 + W 4
+    assert next_plan.token_ids.tolist()[0] == 203
+
+
+def test_pyengine_complete_decode_step_blocks_validation_is_atomic() -> None:
+    cfg = _make_test_config(
+        max_batch=2,
+        max_tokens=16,
+        max_prefill_tokens=8,
+        max_page_updates=16,
+        num_pages=16,
+        page_size=4,
+        decode_verify_width=4,
+    )
+    ring = PlanRing(cfg.layout)
+    core = _finfer_core.PyEngineCore(
+        cfg.to_json(), ring.ptr, ring.ring_bytes, ring.slot_bytes, ring.num_slots
+    )
+    request_id = 5
+    core.submit_request(request_id, [10, 11, 12], 8)
+
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan = ring.view(hdr[0], hdr)
+    assert core.complete_step(plan.step_id, [100], 0) == [(request_id, 100, 0)]
+
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan = ring.view(hdr[0], hdr)
+    assert plan.is_decode
+
+    with pytest.raises(ValueError):
+        core.complete_decode_step_blocks(plan.step_id, [201, 202], [3], 0)
+    with pytest.raises(ValueError):
+        core.complete_decode_step_blocks(plan.step_id, [201], [2], 0)
+    with pytest.raises(ValueError):
+        core.complete_decode_step_blocks(plan.step_id, [], [], 0)
+
+    emitted = core.complete_decode_step_blocks(plan.step_id, [201, 202], [2], 0)
+    assert emitted == [(request_id, 201, 0), (request_id, 202, 0)]
+
+    hdr = core.schedule_step(0)
+    assert hdr is not None
+    plan = ring.view(hdr[0], hdr)
+    assert core.complete_decode_step_blocks(plan.step_id, [203], [1], 1) == [
+        (request_id, 203, 1)
+    ]
+    assert core.live_requests() == 0
