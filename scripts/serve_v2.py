@@ -137,6 +137,12 @@ def main() -> None:
     ap.add_argument("--prefill-graph-buckets", nargs="+", type=int, default=(),
                     help="Capture breakable prefill graphs at the listed token counts")
     ap.add_argument("--no-overlap", action="store_true")
+    ap.add_argument("--draft-model", default=None)
+    ap.add_argument("--draft-sps-json", default=None)
+    ap.add_argument("--draft-kv-update", choices=["all", "last"], default="all")
+    ap.add_argument("--spec-burst-steps", type=int, default=1)
+    ap.add_argument("--cuda-graph-buckets", nargs="+", type=int, default=None)
+    ap.add_argument("--max-pages", type=int, default=None)
     ap.add_argument("--api-key", default=os.environ.get("FINFER_API_KEY", ""),
                     help="require this API key for /v1/* (or set FINFER_API_KEY)")
     args = ap.parse_args()
@@ -260,6 +266,18 @@ def main() -> None:
             worker_cmd.extend(["--prefill-graph-buckets", *map(str, args.prefill_graph_buckets)])
         if args.no_overlap:
             worker_cmd.append("--no-overlap")
+        if args.draft_model:
+            worker_cmd.extend(["--draft-model", str(args.draft_model)])
+        if args.draft_sps_json:
+            worker_cmd.extend(["--draft-sps-json", str(args.draft_sps_json)])
+        if args.draft_kv_update != "all":
+            worker_cmd.extend(["--draft-kv-update", str(args.draft_kv_update)])
+        if int(args.spec_burst_steps) != 1:
+            worker_cmd.extend(["--spec-burst-steps", str(args.spec_burst_steps)])
+        if args.cuda_graph_buckets:
+            worker_cmd.extend(["--cuda-graph-buckets", *map(str, args.cuda_graph_buckets)])
+        if args.max_pages is not None:
+            worker_cmd.extend(["--max-pages", str(args.max_pages)])
         eng_proc = subprocess.Popen(worker_cmd, env=env_worker)
         log.info("spawned worker pid=%d (%s)", eng_proc.pid, eng_addr)
 

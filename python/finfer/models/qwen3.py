@@ -62,6 +62,10 @@ class _PrefillGraph:
     buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     segments: tuple[torch.cuda.CUDAGraph, ...]
     hidden: torch.Tensor
+    aux_hidden: torch.Tensor
+    last_indices: torch.Tensor
+    last_hidden: torch.Tensor
+    logits: torch.Tensor
 
 
 class _Qwen3Layer(nn.Module):
@@ -512,6 +516,9 @@ class Qwen3:
     def allocate_scratch(self, max_tokens: int) -> None:
         """Pre-allocates static GPU scratch tensors up to `max_tokens`."""
         cap = max(1, int(max_tokens))
+        # Verify capture may request fewer rows than prefill. Keep captured pointers stable.
+        if self._attn_out_buf is not None and self._attn_out_buf.shape[0] >= cap:
+            return
         self._input_ids_buf = torch.zeros(cap, dtype=torch.int64, device=self.device)
         self._attn_out_buf = torch.zeros(
             (cap, self.num_qo_heads, self.head_dim), dtype=self.dtype, device=self.device
@@ -624,22 +631,28 @@ class Qwen3:
         plan_view: PlanView | None,
         *,
         graph_batch: int | None = None,
+        graph_verify: tuple[int, int] | None = None,
         aux_targets: dict[int, list[torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         q, k, v, out = self._get_qkv_attn_bufs(nnz)
         segments = self._transformer_segments(ids_gpu, q, k, v, out, aux_targets=aux_targets)
         num_layers = len(self.layers)
+        is_graph = graph_batch is not None or graph_verify is not None
         for layer_idx in range(num_layers):
-            if graph_batch is None:
+            if not is_graph:
                 set_activity(f"model forward layer {layer_idx + 1}/{num_layers} ({nnz} tokens)", watch=True)
             next(segments)
-            if graph_batch is None:
-                kv_store_adapter.append_kv(q, k, v, plan_view, kv_pool, layer_idx, apply_rope=True)
-            else:
+            if graph_verify is not None:
+                kv_store_adapter.append_kv(
+                    q, k, v, None, kv_pool, layer_idx, apply_rope=True, graph_verify=graph_verify
+                )
+            elif graph_batch is not None:
                 kv_store_adapter.append_kv(
                     q, k, v, None, kv_pool, layer_idx, apply_rope=True, graph_batch=graph_batch
                 )
-            if graph_batch is None:
+            else:
+                kv_store_adapter.append_kv(q, k, v, plan_view, kv_pool, layer_idx, apply_rope=True)
+            if not is_graph:
                 set_activity(
                     f"attention forward layer {layer_idx + 1}/{num_layers} ({nnz} tokens)", watch=True
                 )
@@ -648,8 +661,21 @@ class Qwen3:
         assert hidden is not None
         return hidden
 
+    def _aux_targets(
+        self, aux_out: torch.Tensor, aux_layer_ids: tuple[int, ...]
+    ) -> dict[int, list[torch.Tensor]]:
+        targets: dict[int, list[torch.Tensor]] = {}
+        width = self.config.hidden_size
+        for i, layer_id in enumerate(aux_layer_ids):
+            if not 0 <= layer_id < len(self.layers):
+                raise ValueError(f"aux layer id {layer_id} out of range for {len(self.layers)} layers")
+            targets.setdefault(layer_id, []).append(aux_out[:, i * width : (i + 1) * width])
+        return targets
+
     @torch.no_grad()
-    def capture_prefill_graphs(self, buckets: tuple[int, ...]) -> tuple[_PrefillGraph, ...]:
+    def capture_prefill_graphs(
+        self, buckets: tuple[int, ...], *, aux_layer_ids: tuple[int, ...] = (), max_batch: int = 0,
+    ) -> tuple[_PrefillGraph, ...]:
         """Captures fixed token buckets, with KV append and attention between segments."""
         graphs = []
         with torch.cuda.device(self.device):
@@ -657,17 +683,29 @@ class Qwen3:
             stream = torch.cuda.Stream(device=self.device)
             stream.wait_stream(current)
             with torch.cuda.stream(stream):
+                # All buckets replay serially. Only live rows are consumed before the next step.
+                cap = max(buckets, default=0)
+                batch = min(max_batch, cap)
+                width = self.config.hidden_size
+                aux = torch.empty(
+                    (cap, len(aux_layer_ids) * width), dtype=self.dtype, device=self.device
+                )
+                indices = torch.empty(batch, dtype=torch.int32, device=self.device)
+                selected = aux.new_empty((batch, width))
+                logits = aux.new_empty((batch, self.config.vocab_size))
                 for bucket in buckets:
-                    input_ids = torch.zeros(bucket, dtype=torch.int64, device=self.device)
+                    # Match the pinned PlanRing dtype to avoid a temporary CUDA cast on replay.
+                    input_ids = torch.zeros(bucket, dtype=torch.int32, device=self.device)
                     buffers = self._get_qkv_attn_bufs(bucket)
                     buffers[-1].zero_()
-                    for _ in self._transformer_segments(input_ids, *buffers):
+                    targets = self._aux_targets(aux[:bucket], aux_layer_ids)
+                    for _ in self._transformer_segments(input_ids, *buffers, aux_targets=targets):
                         pass
                     stream.synchronize()
 
                     # ponytail: share memory in capture order within each bucket.
                     pool = torch.cuda.graph_pool_handle()
-                    stages = self._transformer_segments(input_ids, *buffers)
+                    stages = self._transformer_segments(input_ids, *buffers, aux_targets=targets)
                     segments = []
                     for _ in range(len(self.layers) + 1):
                         graph = torch.cuda.CUDAGraph()
@@ -678,7 +716,9 @@ class Qwen3:
                             graph.capture_end()
                         segments.append(graph)
                     assert hidden is not None
-                    graphs.append(_PrefillGraph(input_ids, buffers, tuple(segments), hidden))
+                    graphs.append(_PrefillGraph(
+                        input_ids, buffers, tuple(segments), hidden, aux[:bucket], indices, selected, logits
+                    ))
             current.wait_stream(stream)
         return tuple(graphs)
 
@@ -693,14 +733,31 @@ class Qwen3:
     ) -> torch.Tensor:
         nnz = plan_view.num_tokens
         graph.input_ids[:nnz].copy_(plan_view.token_ids, non_blocking=True)
-        # Padded rows flow through token-wise layers only. They never access KV or produce logits.
+        # NVFP4 activation scales reduce over the whole bucket. Duplicate a live row so
+        # stale padding cannot change the maximum. Only real rows touch attention and KV.
+        pad = self.is_nvfp4 and nnz < graph.input_ids.numel()
+        if pad:
+            graph.input_ids[nnz:].copy_(graph.input_ids[:1])
         q, k, v, out = (buf[:nnz] for buf in graph.buffers)
         for layer_idx in range(len(self.layers)):
             graph.segments[layer_idx].replay()
             kv_store_adapter.append_kv(q, k, v, plan_view, kv_pool, layer_idx, apply_rope=True)
             attention_adapter.forward(q, k, v, kv_pool, layer_idx, out)
+            if pad:
+                graph.buffers[-1][nnz:].copy_(out[:1])
         graph.segments[-1].replay()
-        return self._step_logits(graph.hidden[:nnz], plan_view)
+        batch = plan_view.num_requests
+        if not graph.last_indices.numel():
+            return self._step_logits(graph.hidden[:nnz], plan_view)
+        if batch == 1:
+            selected = graph.hidden[nnz - 1 : nnz]
+        else:
+            indices = graph.last_indices[:batch]
+            selected = graph.last_hidden[:batch]
+            torch.sub(kv_store_adapter.metadata.qo_indptr_gpu[1 : batch + 1], 1, out=indices)
+            torch.index_select(graph.hidden, 0, indices, out=selected)
+        assert self.lm_head is not None
+        return self.lm_head(selected, out=graph.logits[:batch])
 
     @torch.no_grad()
     def forward_step_decode_graph(
@@ -724,6 +781,34 @@ class Qwen3:
             graph_batch=bucket_batch,
         )
         logits_out_buf.copy_(self.lm_head(hidden))
+
+    @torch.no_grad()
+    def forward_step_verify_graph(
+        self,
+        batch: int,
+        nnz: int,
+        input_ids_buf: torch.Tensor,
+        logits_out_buf: torch.Tensor,
+        aux_out_buf: torch.Tensor,
+        kv_pool: KVPool,
+        attention_adapter: AttentionAdapter,
+        kv_store_adapter: KVStoreAdapterProtocol,
+        aux_layer_ids: tuple[int, ...],
+    ) -> None:
+        """Executes fixed-shape speculative verify pass over static buffers for CUDA Graph capture."""
+        assert self.lm_head is not None
+        aux_targets = self._aux_targets(aux_out_buf[:nnz], aux_layer_ids)
+        hidden = self._forward_transformer_layers(
+            input_ids_buf[:nnz],
+            nnz,
+            kv_pool,
+            attention_adapter,
+            kv_store_adapter,
+            None,
+            graph_verify=(batch, nnz),
+            aux_targets=aux_targets,
+        )
+        logits_out_buf[:nnz].copy_(self.lm_head(hidden))
 
     @torch.no_grad()
     def forward_step(
@@ -780,12 +865,6 @@ class Qwen3:
         return_all_logits: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Like `forward_step`, also returning raw residual states after `aux_layer_ids` layers."""
-        num_layers = len(self.layers)
-        for layer_id in aux_layer_ids:
-            if layer_id < 0 or layer_id >= num_layers:
-                raise ValueError(
-                    f"aux layer id {layer_id} out of range for {num_layers} layers"
-                )
         if not self._weights_loaded:
             raise RuntimeError("Qwen3 weights are not loaded; call load_weights() or EngineBuilder.build()")
         assert self.embed_tokens is not None
@@ -813,11 +892,7 @@ class Qwen3:
         aux_out = torch.empty(
             (nnz, len(aux_layer_ids) * hidden_size), dtype=self.dtype, device=self.device
         )
-        aux_targets: dict[int, list[torch.Tensor]] = {}
-        for i, layer_id in enumerate(aux_layer_ids):
-            aux_targets.setdefault(layer_id, []).append(
-                aux_out[:, i * hidden_size : (i + 1) * hidden_size]
-            )
+        aux_targets = self._aux_targets(aux_out, aux_layer_ids)
 
         hidden = self._forward_transformer_layers(
             ids_gpu,

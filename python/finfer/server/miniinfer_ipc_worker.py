@@ -291,7 +291,7 @@ def _warmup_engine(engine, max_prefill_tokens: int, max_context_len: int) -> Non
     _, s0, g0 = engine.submit([1, 2, 3, 4], max_new_tokens=2, ignore_eos=True)
     while engine.live_requests() > 0:
         engine.step()
-    warm_len = min(2048, max_prefill_tokens, max_context_len - 2)
+    warm_len = min(2048, max_prefill_tokens, max_context_len - 8)
     if warm_len >= 16:
         prompt = [100 + (i % 512) for i in range(warm_len)]
         _, s1, g1 = engine.submit(prompt, max_new_tokens=2, ignore_eos=True)
@@ -385,6 +385,12 @@ def main() -> None:
     ap.add_argument("--no-cuda-graph", action="store_true")
     ap.add_argument("--prefill-graph-buckets", nargs="+", type=int, default=())
     ap.add_argument("--no-overlap", action="store_true")
+    ap.add_argument("--draft-model", default=None)
+    ap.add_argument("--draft-sps-json", default=None)
+    ap.add_argument("--draft-kv-update", choices=["all", "last"], default="all")
+    ap.add_argument("--spec-burst-steps", type=int, default=1)
+    ap.add_argument("--cuda-graph-buckets", nargs="+", type=int, default=None)
+    ap.add_argument("--max-pages", type=int, default=None)
     args = ap.parse_args()
     setup_logging("finfer-worker")
     log.debug(
@@ -421,6 +427,22 @@ def main() -> None:
     )
 
     model = Qwen3(args.model, dtype=dtype_map[args.dtype], device="cuda")
+    draft_model = None
+    draft_planner = None
+    if args.draft_model:
+        from finfer import DSparkDraftModel
+
+        draft_model = DSparkDraftModel(args.draft_model)
+        if args.draft_sps_json:
+            from finfer.speculative import DSparkBudgetPlanner, SpsCostTable
+
+            sps_tbl = SpsCostTable.from_json(args.draft_sps_json)
+            gamma = int(draft_model.config.gamma)
+            draft_planner = DSparkBudgetPlanner(
+                gamma=gamma,
+                width=gamma + 1,
+                sps_table=sps_tbl,
+            )
     engine = EngineBuilder(
         model=model,
         parallel=SingleGPU(),
@@ -429,9 +451,15 @@ def main() -> None:
         max_prefill_tokens=int(args.max_prefill_tokens),
         page_size=int(args.page_size),
         vram_budget_gb=vram_budget_gb,
+        max_pages=args.max_pages,
         enable_cuda_graph=not args.no_cuda_graph,
+        cuda_graph_buckets=args.cuda_graph_buckets,
         prefill_graph_buckets=args.prefill_graph_buckets,
         enable_overlap=not args.no_overlap,
+        draft_model=draft_model,
+        draft_budget_planner=draft_planner,
+        draft_kv_update=str(args.draft_kv_update),
+        spec_burst_steps=int(args.spec_burst_steps),
     ).build()
 
     warmup_started = time.perf_counter()
@@ -586,7 +614,11 @@ def main() -> None:
                 debug_requested = False
                 last_scheduler_debug = now
 
-            if engine.live_requests() == 0:
+            if (
+                engine.live_requests() == 0
+                and engine.executor._pending_decode is None
+                and engine.executor._pending_spec_decode is None
+            ):
                 continue
 
             set_activity(

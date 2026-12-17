@@ -5,6 +5,7 @@ from finfer.speculative.dspark import (
     DSparkDeviceState,
     DSparkRunner,
     DeviceStepHandle,
+    SpsCostTable,
     TokenBlock,
     allocate_verify_lens,
     finalize_emitted_tokens,
@@ -13,6 +14,9 @@ from finfer.speculative.dspark import (
     greedy_accept_tokens_capped_gpu,
     greedy_accept_tokens_gpu,
     greedy_accept_tokens_packed_gpu,
+    logits_to_probs,
+    stochastic_accept_tokens_gpu,
+    stochastic_accept_tokens_packed_gpu,
     verify_logit_margins,
 )
 
@@ -21,6 +25,7 @@ __all__ = [
     "DSparkDeviceState",
     "DSparkRunner",
     "DeviceStepHandle",
+    "SpsCostTable",
     "TokenBlock",
     "allocate_verify_lens",
     "finalize_emitted_tokens",
@@ -29,5 +34,8 @@ __all__ = [
     "greedy_accept_tokens_capped_gpu",
     "greedy_accept_tokens_gpu",
     "greedy_accept_tokens_packed_gpu",
+    "logits_to_probs",
+    "stochastic_accept_tokens_gpu",
+    "stochastic_accept_tokens_packed_gpu",
     "verify_logit_margins",
 ]

@@ -6,6 +6,7 @@ import flashinfer
 import torch
 
 from finfer.adapters.base import PagedMetadataWorkspace
+from finfer.kernels.adallm import dspark_prepare_verify_meta
 from finfer.kernels.adallm.ops import fp8_paged_kv_append
 from finfer.runtime.kv_pool import KVPool
 from finfer.runtime.plan_ring import PlanView
@@ -46,6 +47,9 @@ class KVStoreAdapter:
         self._prepared_pin_slot: int = 0
         self._prepared_for_graph: bool = False
         self._prepared_is_decode_fast: bool = False
+        self._verify_req_slots_i64 = torch.zeros(
+            max_batch, dtype=torch.int64, device=self._meta.device
+        )
 
     @property
     def metadata(self) -> PagedMetadataWorkspace:
@@ -137,16 +141,21 @@ class KVStoreAdapter:
 
     def prepare_verify_device(
         self,
-        plan_view: PlanView,
+        plan_view: PlanView | None,
         kv_pool: KVPool,
         context_lens_gpu: torch.Tensor,
         q_len: int = 8,
+        *,
+        req_slots_gpu: torch.Tensor | None = None,
+        stopped_gpu: torch.Tensor | None = None,
+        anchors_gpu: torch.Tensor | None = None,
+        draft_tokens_gpu: torch.Tensor | None = None,
+        verify_ids_out: torch.Tensor | None = None,
     ) -> None:
         """Fills static metadata buffers on device from GPU context lengths."""
-        # ponytail: eager per-step device metadata fill; CUDA Graph capture is a follow-up.
-        batch = int(plan_view.num_requests)
+        batch = int(req_slots_gpu.numel()) if req_slots_gpu is not None else int(plan_view.num_requests)  # type: ignore[union-attr]
         width = int(q_len)
-        step_id = int(plan_view.step_id)
+        step_id = -1 if plan_view is None else int(plan_view.step_id)
         if width <= 0:
             raise ValueError(f"q_len must be > 0, got {width}")
         if batch == 0:
@@ -181,6 +190,49 @@ class KVStoreAdapter:
                 f"kv_indices capacity {capacity} cannot hold "
                 f"{batch * max_pages_per_req} pages plus scratch slot"
             )
+        if device.type == "cuda" and ctx.is_cuda and batch <= 128:
+            if req_slots_gpu is not None:
+                req_i64 = req_slots_gpu.reshape(-1)
+                if req_i64.dtype != torch.int64:
+                    req_i64 = req_i64.to(torch.int64)
+            else:
+                assert plan_view is not None
+                if self._verify_req_slots_i64.numel() < batch:
+                    self._verify_req_slots_i64 = torch.zeros(batch, dtype=torch.int64, device=device)
+                req_i64 = self._verify_req_slots_i64[:batch]
+                req_i64.copy_(plan_view.req_slots[:batch], non_blocking=True)
+            ctx_i64 = ctx if ctx.dtype == torch.int64 else ctx.to(torch.int64)
+            pt = page_table if page_table.dtype == torch.int32 else page_table.to(torch.int32)
+            dspark_prepare_verify_meta(
+                ctx_i64,
+                req_i64,
+                pt,
+                meta.qo_indptr_gpu,
+                meta.kv_indptr_gpu,
+                meta.seq_lens_gpu,
+                meta.kv_last_page_len_gpu,
+                meta.pages_per_req_gpu,
+                meta.req_slots_gpu,
+                meta.kv_indices_gpu,
+                meta.tok_pos_gpu,
+                meta.tok_batch_idx_gpu,
+                verify_lens=None,
+                stopped=stopped_gpu,
+                anchors=anchors_gpu,
+                draft_tokens=draft_tokens_gpu,
+                verify_ids_out=verify_ids_out,
+                width=width,
+                total_rows=nnz,
+                page_size=page_size,
+                scratch_page_id=int(kv_pool.scratch_page_id),
+            )
+            self._prepared_key = (id(kv_pool), step_id, batch, nnz)
+            self._prepared_batch = batch
+            self._prepared_nnz = nnz
+            self._prepared_total_pages = capacity
+            self._prepared_for_graph = req_slots_gpu is not None
+            self._prepared_is_decode_fast = False
+            return
         scratch_slot = capacity - 1
         ctx_i32 = ctx.to(device=device, dtype=torch.int32)
         req_slots = meta.req_slots_gpu[:batch]
@@ -243,16 +295,22 @@ class KVStoreAdapter:
 
     def prepare_verify_device_packed(
         self,
-        plan_view: PlanView,
+        plan_view: PlanView | None,
         kv_pool: KVPool,
         context_lens_gpu: torch.Tensor,
         verify_lens_gpu: torch.Tensor,
         total_rows: int,
+        *,
+        width: int | None = None,
+        req_slots_gpu: torch.Tensor | None = None,
+        stopped_gpu: torch.Tensor | None = None,
+        anchors_gpu: torch.Tensor | None = None,
+        draft_tokens_gpu: torch.Tensor | None = None,
+        verify_ids_out: torch.Tensor | None = None,
     ) -> None:
         """Fills packed verify metadata on device from GPU context/verify lengths."""
-        # ponytail: eager per-step device metadata fill; graph buckets follow in Phase 4.
-        batch = int(plan_view.num_requests)
-        step_id = int(plan_view.step_id)
+        batch = int(req_slots_gpu.numel()) if req_slots_gpu is not None else int(plan_view.num_requests)  # type: ignore[union-attr]
+        step_id = -1 if plan_view is None else int(plan_view.step_id)
         if batch == 0:
             self._prepared_key = (id(kv_pool), step_id, 0, 0)
             self._prepared_batch = 0
@@ -282,6 +340,9 @@ class KVStoreAdapter:
         if max_pages_per_req <= 0:
             raise ValueError("page_table_gpu must have at least one logical page column")
         meta = self._meta
+        meta.ensure_capacity(
+            batch, batch * max_pages_per_req + 1, total_rows + 1, device
+        )
         capacity = int(meta.kv_indices_gpu.numel())
         if capacity < batch * max_pages_per_req + 1:
             raise ValueError(
@@ -294,6 +355,63 @@ class KVStoreAdapter:
                 f"token metadata capacity {token_capacity} cannot hold "
                 f"{total_rows} packed rows plus scratch slot"
             )
+        if width is None:
+            q_lens = getattr(plan_view, "q_lens", None) if plan_view is not None else None
+            max_q_len = 0
+            if q_lens is not None and int(q_lens.shape[0]) >= batch:
+                for value in q_lens[:batch]:
+                    max_q_len = max(max_q_len, int(value))
+            width = max(max_q_len, 1)
+        else:
+            width = int(width)
+        if total_rows > batch * width:
+            raise ValueError(
+                f"total_rows {total_rows} exceeds batch*verify_width {batch * width}"
+            )
+        if device.type == "cuda" and ctx.is_cuda and batch <= 128:
+            if req_slots_gpu is not None:
+                req_i64 = req_slots_gpu.reshape(-1)
+                if req_i64.dtype != torch.int64:
+                    req_i64 = req_i64.to(torch.int64)
+            else:
+                assert plan_view is not None
+                if self._verify_req_slots_i64.numel() < batch:
+                    self._verify_req_slots_i64 = torch.zeros(batch, dtype=torch.int64, device=device)
+                req_i64 = self._verify_req_slots_i64[:batch]
+                req_i64.copy_(plan_view.req_slots[:batch], non_blocking=True)
+            ctx_i64 = ctx if ctx.dtype == torch.int64 else ctx.to(torch.int64)
+            vl_i32 = verify_lens_in if verify_lens_in.dtype == torch.int32 else verify_lens_in.to(torch.int32)
+            pt = page_table if page_table.dtype == torch.int32 else page_table.to(torch.int32)
+            dspark_prepare_verify_meta(
+                ctx_i64,
+                req_i64,
+                pt,
+                meta.qo_indptr_gpu,
+                meta.kv_indptr_gpu,
+                meta.seq_lens_gpu,
+                meta.kv_last_page_len_gpu,
+                meta.pages_per_req_gpu,
+                meta.req_slots_gpu,
+                meta.kv_indices_gpu,
+                meta.tok_pos_gpu,
+                meta.tok_batch_idx_gpu,
+                verify_lens=vl_i32,
+                stopped=stopped_gpu,
+                anchors=anchors_gpu,
+                draft_tokens=draft_tokens_gpu,
+                verify_ids_out=verify_ids_out,
+                width=width,
+                total_rows=total_rows,
+                page_size=page_size,
+                scratch_page_id=int(kv_pool.scratch_page_id),
+            )
+            self._prepared_key = (id(kv_pool), step_id, batch, total_rows)
+            self._prepared_batch = batch
+            self._prepared_nnz = total_rows
+            self._prepared_total_pages = capacity
+            self._prepared_for_graph = req_slots_gpu is not None
+            self._prepared_is_decode_fast = False
+            return
         scratch_slot = capacity - 1
         token_scratch = token_capacity - 1
 
@@ -344,18 +462,6 @@ class KVStoreAdapter:
         )
         meta.kv_indices_gpu.index_copy_(0, dest.reshape(-1), src.reshape(-1))
 
-        q_lens = getattr(plan_view, "q_lens", None)
-        max_q_len = 0
-        if q_lens is not None and int(q_lens.shape[0]) >= batch:
-            for value in q_lens[:batch]:
-                max_q_len = max(max_q_len, int(value))
-        # Packed grid width is the verify window W (from plan q_lens), never
-        # total_rows: using total_rows makes the grid bs * B = bs^2 * W.
-        width = max(max_q_len, 1)
-        if total_rows > batch * width:
-            raise ValueError(
-                f"total_rows {total_rows} exceeds batch*verify_width {batch * width}"
-            )
         col = torch.arange(width, dtype=torch.long, device=device)
         verify_long = verify_i32.to(torch.long)
         grid_valid = col[None, :] < verify_long[:, None]
@@ -431,9 +537,15 @@ class KVStoreAdapter:
         *,
         apply_rope: bool = True,
         graph_batch: int | None = None,
+        graph_verify: tuple[int, int] | None = None,
     ) -> None:
         """Applies in-place RoPE to ``(q, k)`` and appends ``(k, v)`` into ``kv_pool``."""
-        if graph_batch is not None:
+        if graph_verify is not None:
+            batch_size = int(graph_verify[0])
+            nnz = int(graph_verify[1])
+            use_full_indices = True
+            is_decode_fast = False
+        elif graph_batch is not None:
             batch_size = int(graph_batch)
             nnz = int(graph_batch)
             use_full_indices = True

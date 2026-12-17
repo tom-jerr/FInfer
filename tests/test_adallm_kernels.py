@@ -736,3 +736,327 @@ def test_qwen3_compressed_tensors_nvfp4_e2e_parity(tmp_path: Path) -> None:
         e_bf.close()
         if e_nv_eager is not None:
             e_nv_eager.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("ctx_lens_list", [[1], [15], [16], [17, 35]])
+def test_dspark_draft_paged_attn_matches_torch_ref(ctx_lens_list: list[int]) -> None:
+    from finfer.kernels.adallm import dspark_draft_paged_attn
+
+    torch.manual_seed(42)
+    device = "cuda"
+    bs = len(ctx_lens_list)
+    gamma = 7
+    qo_heads, kv_heads, head_dim = 32, 8, 128
+    page_size, max_pages_per_req, num_pages = 16, 8, 32
+
+    kv_cache = torch.zeros(
+        (num_pages + 1, 2, page_size, kv_heads, head_dim),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    # Populate context KV with deterministic random values at unique physical pages
+    page_table = torch.zeros((bs, max_pages_per_req), dtype=torch.int32, device=device)
+    next_page = 1
+    for b, cl in enumerate(ctx_lens_list):
+        pages_needed = (cl + gamma + page_size - 1) // page_size
+        for lp in range(pages_needed):
+            page_table[b, lp] = next_page
+            kv_cache[next_page].copy_(
+                torch.randn((2, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+            )
+            next_page += 1
+    kv_cache_ref = kv_cache.clone()
+
+    q = torch.randn((bs * gamma, qo_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    k_blk = torch.randn((bs * gamma, kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    v_blk = torch.randn((bs * gamma, kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    req_slots = torch.arange(bs, dtype=torch.int64, device=device)
+    ctx_lens = torch.tensor(ctx_lens_list, dtype=torch.int64, device=device)
+
+    actual = dspark_draft_paged_attn(
+        q, k_blk, v_blk, kv_cache, page_table, req_slots, ctx_lens, scratch_page_id=num_pages
+    )
+
+    # PyTorch FP32 reference
+    ref_out = []
+    repeat = qo_heads // kv_heads
+    for b, cl in enumerate(ctx_lens_list):
+        total = cl + gamma
+        for g in range(gamma):
+            pos = cl + g
+            phys = int(page_table[b, pos // page_size].item())
+            off = pos % page_size
+            kv_cache_ref[phys, 0, off].copy_(k_blk[b * gamma + g])
+            kv_cache_ref[phys, 1, off].copy_(v_blk[b * gamma + g])
+        k_list, v_list = [], []
+        for t in range(total):
+            phys = int(page_table[b, t // page_size].item())
+            off = t % page_size
+            k_list.append(kv_cache_ref[phys, 0, off])
+            v_list.append(kv_cache_ref[phys, 1, off])
+        kb = torch.stack(k_list, dim=0).repeat_interleave(repeat, dim=1).float()
+        vb = torch.stack(v_list, dim=0).repeat_interleave(repeat, dim=1).float()
+        qb = q[b * gamma : (b + 1) * gamma].float().permute(1, 0, 2)
+        scores = torch.matmul(qb, kb.permute(1, 2, 0)) * (head_dim**-0.5)
+        probs = torch.softmax(scores, dim=-1)
+        out_b = torch.matmul(probs, vb.permute(1, 0, 2)).permute(1, 0, 2)
+        ref_out.append(out_b.to(torch.bfloat16))
+    expected = torch.cat(ref_out, dim=0)
+
+    assert torch.equal(kv_cache, kv_cache_ref)
+    assert (actual.float() - expected.float()).abs().max().item() < 6e-3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_markov_greedy_step_matches_torch() -> None:
+    from finfer.kernels.adallm import dspark_markov_greedy_step
+
+    torch.manual_seed(7)
+    device = "cuda"
+    bs, vocab, rank = 2, 16384, 256
+    base_logits = torch.randn((bs, vocab), dtype=torch.bfloat16, device=device)
+    w1 = torch.randn((vocab, rank), dtype=torch.bfloat16, device=device) * 0.1
+    w2 = torch.randn((vocab, rank), dtype=torch.bfloat16, device=device) * 0.1
+    prev = torch.tensor([11, 5123], dtype=torch.int64, device=device)
+    out = torch.empty(bs, dtype=torch.int64, device=device)
+    pvals = torch.empty((bs, 256), dtype=torch.float32, device=device)
+    pidx = torch.empty((bs, 256), dtype=torch.int32, device=device)
+
+    dspark_markov_greedy_step(base_logits, w1, w2, prev, out, pvals, pidx)
+    expected = (base_logits + F.linear(w1[prev], w2)).argmax(dim=-1)
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_fused_ctx_kv_write_matches_flashinfer_ref() -> None:
+    import flashinfer
+    from finfer.kernels.adallm import dspark_fused_ctx_kv_write
+
+    torch.manual_seed(99)
+    device = "cuda"
+    bs, width, num_layers, kv_heads, head_dim = 2, 8, 5, 8, 128
+    page_size, max_pages_per_req, num_pages = 16, 4, 16
+    eps, theta = 1e-6, 1_000_000.0
+
+    kv_all = torch.randn((bs * width, num_layers, 2, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    k_norm_w = torch.rand((num_layers, head_dim), dtype=torch.bfloat16, device=device) + 0.5
+    kv_cache = torch.zeros((num_layers, num_pages + 1, 2, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    kv_cache_ref = kv_cache.clone()
+    page_table = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.int32, device=device)
+    req_slots = torch.tensor([0, 1], dtype=torch.int64, device=device)
+    ctx_lens = torch.tensor([13, 2], dtype=torch.int64, device=device)
+    counts = torch.tensor([5, 0], dtype=torch.int32, device=device)
+
+    dspark_fused_ctx_kv_write(
+        kv_all, k_norm_w, kv_cache, page_table, req_slots, ctx_lens, counts,
+        width=width, eps=eps, rope_theta=theta, scratch_page_id=num_pages,
+    )
+
+    # Reference: only row 0..4 of req 0 written; req 1 has count=0 -> untouched!
+    for col in range(5):
+        pos = torch.tensor([13 + col], dtype=torch.int32, device=device)
+        phys = int(page_table[0, (13 + col) // page_size].item())
+        off = (13 + col) % page_size
+        for l in range(num_layers):
+            k = kv_all[col, l, 0:1].contiguous()
+            k = flashinfer.norm.rmsnorm(k, k_norm_w[l], eps=eps)
+            flashinfer.rope.apply_rope_pos_ids_inplace(k[:, :0, :], k, pos, interleave=False, rope_theta=theta)
+            kv_cache_ref[l, phys, 0, off].copy_(k[0])
+            kv_cache_ref[l, phys, 1, off].copy_(kv_all[col, l, 1])
+
+    assert (kv_cache.float() - kv_cache_ref.float()).abs().max().item() < 5e-3
+    assert torch.equal(kv_cache[:, num_pages], torch.zeros_like(kv_cache[:, num_pages]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_prepare_meta_and_accept_truncate_eos_and_stopped() -> None:
+    from finfer.kernels.adallm import dspark_greedy_accept_truncate, dspark_prepare_verify_meta
+
+    device = "cuda"
+    bs, gamma, width, vocab = 2, 7, 8, 128
+    max_batch, max_pages_per_req, page_size, scratch = 2, 4, 16, 15
+    page_table = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.int32, device=device)
+    ctx_lens = torch.tensor([10, 20], dtype=torch.int64, device=device)
+    req_slots = torch.tensor([0, 1], dtype=torch.int64, device=device)
+    stopped = torch.tensor([0, 1], dtype=torch.uint8, device=device)
+    verify_lens = torch.tensor([4, 2], dtype=torch.int32, device=device)
+    anchors = torch.tensor([100, 200], dtype=torch.int64, device=device)
+    draft_tokens = torch.tensor([[10, 11, 12, 13, 14, 15, 16], [20, 21, 22, 23, 24, 25, 26]], dtype=torch.int64, device=device)
+
+    qo = torch.empty(bs + 1, dtype=torch.int32, device=device)
+    kvi = torch.empty(bs + 1, dtype=torch.int32, device=device)
+    sl = torch.empty(bs, dtype=torch.int32, device=device)
+    last_l = torch.empty(bs, dtype=torch.int32, device=device)
+    ppr = torch.empty(bs, dtype=torch.int32, device=device)
+    rso = torch.empty(bs, dtype=torch.int32, device=device)
+    kv_indices = torch.empty(bs * max_pages_per_req + 1, dtype=torch.int32, device=device)
+    tok_pos = torch.empty(6 + 1, dtype=torch.int32, device=device)
+    tok_b = torch.empty(6 + 1, dtype=torch.int32, device=device)
+    v_ids = torch.empty(6, dtype=torch.int64, device=device)
+
+    dspark_prepare_verify_meta(
+        ctx_lens, req_slots, page_table, qo, kvi, sl, last_l, ppr, rso,
+        kv_indices, tok_pos, tok_b,
+        verify_lens=verify_lens, stopped=stopped, anchors=anchors, draft_tokens=draft_tokens,
+        verify_ids_out=v_ids, width=width, total_rows=6, page_size=page_size, scratch_page_id=scratch,
+    )
+    assert qo.tolist() == [0, 4, 6]
+    assert kvi.tolist() == [0, 1, 2]
+    assert kv_indices[:2].tolist() == [1, scratch]
+    assert v_ids.tolist() == [100, 10, 11, 12, 0, 0]
+
+    # Req 0 matches 10, EOS=11 at draft pos 1 -> raw_count would be 4 if 12 matched,
+    # but EOS=11 stops at eff=2!
+    logits = torch.full((6, vocab), -10.0, dtype=torch.bfloat16, device=device)
+    logits[0, 10] = 5.0; logits[0, 1] = 2.0  # margin = 3.0
+    logits[1, 11] = 6.0; logits[1, 2] = 4.0  # margin = 2.0 (EOS!)
+    logits[2, 12] = 7.0; logits[2, 3] = 1.0
+    logits[3, 99] = 8.0; logits[3, 4] = 0.0
+    logits[4, 50] = 5.0
+    logits[5, 51] = 5.0
+
+    max_cl = torch.tensor([100, 100], dtype=torch.int64, device=device)
+    ignore_eos = torch.tensor([0, 0], dtype=torch.uint8, device=device)
+    eos_ids = torch.tensor([11], dtype=torch.int64, device=device)
+    anchor_buf = anchors.clone()
+    out_tok = torch.empty((bs, width), dtype=torch.int64, device=device)
+    out_cnt = torch.empty(bs, dtype=torch.int32, device=device)
+    eff_cnt = torch.empty(bs, dtype=torch.int32, device=device)
+    margins = torch.empty(6, dtype=torch.float32, device=device)
+    v1 = torch.empty((6, 64), dtype=torch.float32, device=device)
+    i1 = torch.empty((6, 64), dtype=torch.int32, device=device)
+    v2 = torch.empty((6, 64), dtype=torch.float32, device=device)
+    am = torch.empty(6, dtype=torch.int64, device=device)
+
+    dspark_greedy_accept_truncate(
+        logits, draft_tokens, req_slots, ctx_lens, anchor_buf,
+        out_tok, out_cnt, eff_cnt, margins, v1, i1, v2, am,
+        qo_indptr=qo, verify_lens=verify_lens,
+        max_committed_len=max_cl, ignore_eos=ignore_eos, eos_ids=eos_ids, num_eos=1,
+        stopped=stopped, update_state=True,
+    )
+    assert out_cnt.tolist() == [4, 1]
+    assert eff_cnt.tolist() == [2, 0]
+    assert ctx_lens.tolist() == [12, 20]
+    assert stopped.tolist() == [1, 1]
+    assert abs(margins[0].item() - 3.0) < 1e-3
+    assert abs(margins[1].item() - 2.0) < 1e-3
+
+
+def test_dspark_persistent_while_switch_graph_and_ring() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from finfer.kernels.adallm import DSparkMappedRing, DSparkPersistentGraph
+
+    dev = torch.device("cuda")
+    max_steps, bs, width, gamma = 8, 1, 8, 7
+    ring = DSparkMappedRing(max_steps=max_steps, max_bs=bs, width=width)
+    try:
+        conf = torch.zeros((bs, gamma), dtype=torch.float32, device=dev)
+        req_slots = torch.tensor([0], dtype=torch.int64, device=dev)
+        stopped = torch.zeros(2, dtype=torch.uint8, device=dev)
+        tiers = torch.tensor([2, 8], dtype=torch.int32, device=dev)
+        tier_sps = torch.tensor([40.0, 32.0], dtype=torch.float32, device=dev)
+        force_tier = torch.tensor([-1], dtype=torch.int32, device=dev)
+        sel_tier = torch.zeros(1, dtype=torch.int32, device=dev)
+        out_tokens = torch.zeros((bs, width), dtype=torch.int64, device=dev)
+        raw_counts = torch.ones(bs, dtype=torch.int32, device=dev)
+        eff_counts = torch.ones(bs, dtype=torch.int32, device=dev)
+        verify_vl = torch.zeros(bs, dtype=torch.int32, device=dev)
+        out_margins = torch.full((bs * width,), 0.75, dtype=torch.float32, device=dev)
+        ctx_len = torch.zeros(2, dtype=torch.int64, device=dev)
+        alloc_tokens = torch.tensor([100], dtype=torch.int64, device=dev)
+        step_idx_dev = torch.zeros(1, dtype=torch.int32, device=dev)
+        max_steps_dev = torch.tensor([4], dtype=torch.int32, device=dev)
+
+        stream = torch.cuda.Stream(device=dev)
+        g_draft = torch.cuda.CUDAGraph(keep_graph=True)
+        g_b0 = torch.cuda.CUDAGraph(keep_graph=True)
+        g_b1 = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.stream(stream):
+            with torch.cuda.graph(g_draft, stream=stream):
+                high = (ctx_len[0] % 2 == 0).to(torch.float32)
+                conf.fill_(0.1).add_(high * 0.89)
+            with torch.cuda.graph(g_b0, stream=stream):
+                verify_vl.fill_(2)
+                eff_counts.fill_(1)
+                raw_counts.fill_(1)
+                out_tokens[:, 0].copy_(ctx_len[0] + 100)
+                ctx_len[:1].add_(1)
+            with torch.cuda.graph(g_b1, stream=stream):
+                verify_vl.fill_(8)
+                eff_counts.fill_(2)
+                raw_counts.fill_(2)
+                out_tokens[:, 0].copy_(ctx_len[0] + 200)
+                out_tokens[:, 1].copy_(ctx_len[0] + 201)
+                ctx_len[:1].add_(2)
+        stream.synchronize()
+
+        pg = DSparkPersistentGraph(
+            g_draft_raw=g_draft.raw_cuda_graph(),
+            g_branch_raws=[g_b0.raw_cuda_graph(), g_b1.raw_cuda_graph()],
+            conf=conf,
+            req_slots=req_slots,
+            stopped=stopped,
+            tiers=tiers,
+            tier_sps=tier_sps,
+            force_tier_idx=force_tier,
+            selected_tier_out=sel_tier,
+            out_tokens=out_tokens,
+            raw_counts=raw_counts,
+            eff_counts=eff_counts,
+            verify_lens=verify_vl,
+            out_margins=out_margins,
+            context_len=ctx_len,
+            alloc_tokens=alloc_tokens,
+            step_idx_dev=step_idx_dev,
+            max_steps_dev=max_steps_dev,
+            ring_dev_ptr=ring.dev_ptr,
+            bs=bs,
+            gamma=gamma,
+            width=width,
+            stream=stream,
+        )
+        try:
+            # 1) Dynamic SWITCH inside WHILE: ctx=11 (odd) -> step0 picks tier0 (+1->12 even), steps1..3 pick tier1 (+2 each -> 18).
+            ctx_len[0] = 11
+            step_idx_dev.zero_()
+            ring.reset()
+            pg.launch(stream)
+            stream.synchronize()
+            assert ring.gpu_done_step == 4
+            assert ring.exit_reason == 1  # max_steps
+            assert ctx_len[0].item() == 18
+            s0 = ring.read_step(0, bs)
+            s1 = ring.read_step(1, bs)
+            assert s0["tier_idx"] == 0 and s0["eff_counts"] == [1] and s0["tokens_by_req"] == [[111]]
+            assert s1["tier_idx"] == 1 and s1["eff_counts"] == [2] and s1["tokens_by_req"] == [[212, 213]]
+            assert abs(s1["min_margin"] - 0.75) < 1e-5
+
+            # 2) Page-limit early exit: ctx starts at 10, alloc_tokens=20 -> step0(12, 12+8<=20), step1(14, 14+8>20 exits!).
+            ctx_len[0] = 10
+            alloc_tokens[0] = 20
+            max_steps_dev[0] = 8
+            step_idx_dev.zero_()
+            ring.reset()
+            pg.launch(stream)
+            stream.synchronize()
+            assert ring.gpu_done_step == 2
+            assert ring.exit_reason == 3  # page_limit
+            assert ctx_len[0].item() == 14
+
+            # 3) Stopped early exit: stopped[0] = 1 -> exits after 1 iteration with exit_reason=2.
+            ctx_len[0] = 10
+            alloc_tokens[0] = 100
+            stopped[0] = 1
+            step_idx_dev.zero_()
+            ring.reset()
+            pg.launch(stream)
+            stream.synchronize()
+            assert ring.gpu_done_step == 1
+            assert ring.exit_reason == 2  # stopped
+        finally:
+            pg.close()
+    finally:
+        ring.close()

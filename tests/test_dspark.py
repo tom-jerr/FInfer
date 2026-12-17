@@ -32,6 +32,7 @@ from finfer.speculative import (
     DSparkBudgetPlanner,
     DSparkRunner,
     DeviceStepHandle,
+    SpsCostTable,
     TokenBlock,
     allocate_verify_lens,
     finalize_emitted_tokens,
@@ -40,6 +41,9 @@ from finfer.speculative import (
     greedy_accept_tokens_capped_gpu,
     greedy_accept_tokens_gpu,
     greedy_accept_tokens_packed_gpu,
+    logits_to_probs,
+    stochastic_accept_tokens_gpu,
+    stochastic_accept_tokens_packed_gpu,
     verify_logit_margins,
 )
 
@@ -2889,8 +2893,11 @@ def test_executor_spec_runner_requires_mixed_batch_false_and_device_metadata() -
         match="DSpark overlap requires attention adapter with device metadata support",
     ):
         Executor(**base, enable_overlap=True, enable_mixed_batch=False)
-    with pytest.raises(ValueError, match="enable_mixed_batch=False"):
-        Executor(**base, enable_overlap=False, enable_mixed_batch=True)
+    with pytest.raises(
+        ValueError,
+        match="DSpark overlap requires attention adapter with device metadata support",
+    ):
+        Executor(**base, enable_overlap=True, enable_mixed_batch=True)
 
 
 def test_executor_spec_sync_selects_device_path_only_with_attention_metadata() -> None:
@@ -2995,11 +3002,12 @@ def test_dspark_qwen3_4b_greedy_matches_non_speculative() -> None:
     ex = spec_engine.executor
     assert ex.runtime_config.decode_verify_width == 8
     assert ex.enable_overlap is False
-    assert ex.enable_cuda_graph is False
+    assert ex.enable_cuda_graph is True
+    assert ex._spec_graph_buckets == (1,)
     assert ex.enable_mixed_batch is False
     assert ex.spec_runner.verify_width == 8
-    with pytest.raises(ValueError, match="greedy"):
-        spec_engine.submit(prompt, max_new_tokens=4, temperature=0.7)
+    _srid, sslot, sgen = spec_engine.submit(prompt, max_new_tokens=4, temperature=0.7)
+    spec_engine.cancel(sslot, sgen)
     rid, _, _ = spec_engine.submit(prompt, max_new_tokens=8, temperature=0.0, top_k=1, ignore_eos=True)
     tokens, _observed, events = _drive_4b_engine(spec_engine, [rid], overlap=False)
     spec = tokens[0]
@@ -3016,6 +3024,7 @@ def _dspark_4b_engine(
     draft_model: bool = True,
     draft_budget_planner=None,
     draft_verify_mode: str = "compact",
+    enable_cuda_graph: bool | None = None,
 ):
     kwargs = dict(
         model=Qwen3(_TARGET_DIR, device="cuda"),
@@ -3030,6 +3039,8 @@ def _dspark_4b_engine(
             draft_budget_planner=draft_budget_planner,
             draft_verify_mode=draft_verify_mode,
         )
+        if enable_cuda_graph is not None:
+            kwargs["enable_cuda_graph"] = bool(enable_cuda_graph)
     else:
         kwargs.update(
             enable_cuda_graph=False,
@@ -3795,3 +3806,616 @@ def test_dspark_overlap_history_lag() -> None:
         del engine
         gc.collect()
         torch.cuda.empty_cache()
+
+
+def test_sps_cost_table_and_planner(tmp_path) -> None:
+    path = tmp_path / "sps.json"
+    tbl = SpsCostTable(
+        sample_batch_tokens=(1, 4, 8),
+        sample_steps_per_sec=(40.0, 38.0, 34.0),
+        max_batch_tokens=8,
+    )
+    tbl.to_json(path)
+    loaded = SpsCostTable.from_json(path)
+    assert loaded == tbl
+    assert not loaded.is_flat
+    assert loaded.lookup(1) == pytest.approx(40.0)
+    assert loaded.lookup(6) == pytest.approx(36.0)
+
+    flat = SpsCostTable(
+        sample_batch_tokens=(1, 8),
+        sample_steps_per_sec=(30.0, 30.0),
+        max_batch_tokens=8,
+    )
+    assert flat.is_flat
+    flat_planner = DSparkBudgetPlanner(gamma=7, sps_table=flat)
+    assert flat_planner.plan_batch_budget([[0.5] * 7]) == 8
+
+    # Steep SPS drop at row 4..8 should pick a smaller verify budget and snap to tiers.
+    steep = SpsCostTable(
+        sample_batch_tokens=(1, 2, 4, 8),
+        sample_steps_per_sec=(100.0, 95.0, 50.0, 10.0),
+        max_batch_tokens=8,
+    )
+    steep_planner = DSparkBudgetPlanner(gamma=7, sps_table=steep, tiers=(1, 2, 4, 6, 8))
+    budget = steep_planner.plan_batch_budget([[0.99, 0.99, 0.99, 0.1, 0.1, 0.1, 0.1]])
+    assert budget in {1, 2, 4, 6, 8}
+    assert budget < 8
+
+
+def test_dspark_overlap_truncates_uncommitted_draft_kv() -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    eos_id = 9
+    width = 4
+    gamma = width - 1
+
+    class _MockDraft:
+        verify_width = width
+        target_layer_ids = (0,)
+        config = SimpleNamespace(gamma=gamma)
+
+        def forward_block_hidden_device(self, anchors, ctx, req, pt, dpool, stopped=None):
+            return torch.zeros((int(anchors.shape[0]), gamma, 4), dtype=torch.bfloat16, device=device)
+
+        def compute_base_logits(self, hidden):
+            return torch.zeros((int(hidden.shape[0]), gamma, 16), dtype=torch.bfloat16, device=device)
+
+        def sample_markov_greedy(self, anchors, base_logits):
+            bs = int(anchors.shape[0])
+            return torch.tensor([[5, eos_id, 6]] * bs, dtype=torch.long, device=device)
+
+        def write_context_kv_device(self, aux, ctx, cnt, req, pt, dpool):
+            dpool._writes.append((ctx.tolist(), cnt.tolist(), req.tolist()))
+
+    class _MockTarget:
+        def forward_step_with_hidden(self, plan, tpool, attn, kvs, layer_ids, *, input_ids, return_all_logits=True):
+            n = int(input_ids.shape[0])
+            logits = torch.full((n, 16), -10.0, dtype=torch.bfloat16, device=device)
+            expected_tokens = [5, eos_id, 6, 7]
+            for i in range(n):
+                logits[i, expected_tokens[i % width]] = 10.0
+            aux = torch.ones((n, 4), dtype=torch.bfloat16, device=device)
+            return logits, aux
+
+    class _MockPool:
+        def __init__(self) -> None:
+            self.max_batch = 2
+            self.device = device
+            self.page_table_gpu = torch.zeros((2, 4), dtype=torch.int32, device=device)
+            self._writes: list[tuple[list[int], list[int], list[int]]] = []
+
+    class _MockKVStore:
+        def prepare_verify_device(self, plan, pool, ctx, q_len=width):
+            pass
+
+    class _MockAttn:
+        def prepare_verify_device(self, batch, max_q_len=width):
+            pass
+
+    draft = _MockDraft()
+    dpool = _MockPool()
+    runner = DSparkRunner(
+        target_model=_MockTarget(),
+        draft_model=draft,
+        target_kv_pool=_MockPool(),
+        draft_kv_pool=dpool,
+        target_attention=_MockAttn(),
+        target_kv_store=_MockKVStore(),
+        eos_token_ids=frozenset({eos_id}),
+    )
+
+    plan = SimpleNamespace(
+        step_id=1,
+        num_requests=1,
+        num_tokens=width,
+        req_slots=torch.tensor([0], dtype=torch.int64),
+        req_generations=torch.tensor([0], dtype=torch.int64),
+        req_ids=torch.tensor([1], dtype=torch.int64),
+        seq_lens=torch.tensor([10 + width], dtype=torch.int64),
+        token_ids=torch.tensor([3, 0, 0, 0], dtype=torch.int64),
+    )
+
+    # Case 1: EOS at index 1 inside block -> eff_counts must be 2 (not raw 4).
+    runner.configure_slot_limits([0], [50], [False], reset_stopped=True)
+    runner.launch_decode_device(plan, initial_state=True, buf_idx=0)
+    assert dpool._writes[-1] == ([10], [2], [0])
+    assert int(runner.device_state.stopped[0].item()) == 1
+    assert int(runner.device_state.context_len[0].item()) == 12
+
+    # Overlapped N+1 after stop: eff_counts must be 0, zero KV advancement.
+    runner.launch_decode_device(plan, initial_state=False, buf_idx=1)
+    assert dpool._writes[-1] == ([12], [0], [0])
+    assert int(runner.device_state.context_len[0].item()) == 12
+
+    # Case 2: max_committed_len mid-block truncation (ignore_eos=True, rem=2).
+    runner.configure_slot_limits([0], [12], [True], reset_stopped=True)
+    runner.launch_decode_device(plan, initial_state=True, buf_idx=0)
+    assert dpool._writes[-1] == ([10], [2], [0])
+    assert int(runner.device_state.stopped[0].item()) == 1
+    assert int(runner.device_state.context_len[0].item()) == 12
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_stochastic_sampling_unbiased_and_deterministic() -> None:
+    vocab = 8
+    trials = 4000
+    device = torch.device("cuda")
+    draft_logits = torch.linspace(-0.5, 1.0, vocab, device=device, dtype=torch.float32)[None, :].expand(
+        trials, vocab
+    ).contiguous()
+    target_logits_row = torch.tensor(
+        [2.0, 1.2, 0.4, -0.3, 1.6, -1.1, 0.8, 0.1], device=device, dtype=torch.float32
+    )
+    target_logits = target_logits_row[None, None, :].expand(trials, 2, vocab).contiguous()
+
+    for temp, tk, tp in (
+        (0.8, -1, 1.0),
+        (0.8, 3, 1.0),
+        (0.8, -1, 0.7),
+    ):
+        temps = torch.full((trials,), temp, dtype=torch.float32, device=device)
+        tks = torch.full((trials,), tk, dtype=torch.int32, device=device)
+        tps = torch.full((trials,), tp, dtype=torch.float32, device=device)
+        q_probs = logits_to_probs(draft_logits, temps, tks, tps)
+        p_probs = logits_to_probs(
+            target_logits_row[None, :],
+            torch.tensor([temp], dtype=torch.float32, device=device),
+            torch.tensor([tk], dtype=torch.int32, device=device),
+            torch.tensor([tp], dtype=torch.float32, device=device),
+        )[0].cpu()
+
+        import flashinfer
+
+        seeds = torch.full((trials,), 4242, dtype=torch.int64, device=device)
+        offsets = torch.arange(trials, dtype=torch.int64, device=device)
+        draft_toks = flashinfer.sampling.sampling_from_probs(
+            q_probs, deterministic=True, seed=seeds, offset=offsets
+        ).to(torch.long)[:, None]
+        toks, _cnts = stochastic_accept_tokens_gpu(
+            draft_toks,
+            q_probs[:, None, :],
+            target_logits,
+            temperatures=temps,
+            top_ks=tks,
+            top_ps=tps,
+            seeds=seeds,
+            offsets=offsets,
+            verify_lens=torch.full((trials,), 2, dtype=torch.int32, device=device),
+        )
+        # Verify exact fixed-seed determinism.
+        toks2, _ = stochastic_accept_tokens_gpu(
+            draft_toks,
+            q_probs[:, None, :],
+            target_logits,
+            temperatures=temps,
+            top_ks=tks,
+            top_ps=tps,
+            seeds=seeds,
+            offsets=offsets,
+            verify_lens=torch.full((trials,), 2, dtype=torch.int32, device=device),
+        )
+        assert torch.equal(toks, toks2)
+        first_toks = toks[:, 0].cpu()
+        emp = torch.bincount(first_toks, minlength=vocab).float() / float(trials)
+        tvd = 0.5 * float((emp - p_probs).abs().sum().item())
+        assert tvd < 0.035, f"TVD={tvd:.4f} too large for temp={temp}, top_k={tk}, top_p={tp}"
+
+    # Verify packed stochastic matches full-width when verify_len=1 (only bonus token).
+    qo = torch.arange(trials + 1, dtype=torch.int32, device=device)
+    vl = torch.ones((trials,), dtype=torch.int32, device=device)
+    temps = torch.full((trials,), 0.8, dtype=torch.float32, device=device)
+    tks = torch.full((trials,), 4, dtype=torch.int32, device=device)
+    tps = torch.full((trials,), 0.9, dtype=torch.float32, device=device)
+    seeds = torch.full((trials,), 77, dtype=torch.int64, device=device)
+    offsets = torch.arange(trials, dtype=torch.int64, device=device)
+    q_dummy = torch.full((trials, 1, vocab), 1.0 / vocab, dtype=torch.float32, device=device)
+    d_dummy = torch.zeros((trials, 1), dtype=torch.long, device=device)
+    ptoks, pcnts = stochastic_accept_tokens_packed_gpu(
+        d_dummy,
+        q_dummy,
+        target_logits[:, 0, :].contiguous(),
+        qo,
+        vl,
+        temperatures=temps,
+        top_ks=tks,
+        top_ps=tps,
+        seeds=seeds,
+        offsets=offsets,
+    )
+    assert torch.all(pcnts == 1)
+    assert int(ptoks.shape[1]) == 2
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_qwen3_4b_cuda_graph_and_stochastic_e2e() -> None:
+    import gc
+
+    prompt = [785, 6722, 315, 9625, 374]
+    max_new_tokens = 24
+    eager_tokens, _, eager_events = _run_4b_spec_request(
+        prompt, max_new_tokens, overlap=False, planner_budget=None
+    )
+    # _run_4b_spec_request uses graphs by default; explicitly compare graph=False vs graph=True.
+    eng_eager = _dspark_4b_engine(max_batch=1, enable_cuda_graph=False)
+    try:
+        assert eng_eager.executor.enable_cuda_graph is False
+        rid, _, _ = eng_eager.submit(
+            prompt, max_new_tokens=max_new_tokens, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        t_eager, _, _ = _drive_4b_engine(eng_eager, [rid], overlap=False)
+    finally:
+        eng_eager.close()
+        del eng_eager
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    eng_graph = _dspark_4b_engine(max_batch=2, enable_cuda_graph=True)
+    try:
+        ex = eng_graph.executor
+        assert ex.enable_cuda_graph is True
+        assert 1 in ex._spec_graph_buckets and 2 in ex._spec_graph_buckets
+        assert torch.cuda.memory_allocated() <= 5.5 * (1024**3)
+        rid_sync, _, _ = eng_graph.submit(
+            prompt, max_new_tokens=max_new_tokens, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        t_sync, _, _ = _drive_4b_engine(eng_graph, [rid_sync], overlap=False)
+        rid_ov, _, _ = eng_graph.submit(
+            prompt, max_new_tokens=max_new_tokens, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        t_ov, _, _ = _drive_4b_engine(eng_graph, [rid_ov], overlap=True)
+        assert t_sync[0] == t_eager[0] == eager_tokens
+        assert t_ov[0] == t_eager[0]
+
+        # Stochastic deterministic reproducibility: sync == overlap for same seed.
+        rid_st1, _, _ = eng_graph.submit(
+            prompt,
+            max_new_tokens=16,
+            temperature=0.8,
+            top_k=20,
+            top_p=0.95,
+            seed=1234,
+            ignore_eos=True,
+        )
+        st_sync, _, _ = _drive_4b_engine(eng_graph, [rid_st1], overlap=False)
+        rid_st2, _, _ = eng_graph.submit(
+            prompt,
+            max_new_tokens=16,
+            temperature=0.8,
+            top_k=20,
+            top_p=0.95,
+            seed=1234,
+            ignore_eos=True,
+        )
+        st_ov, _, _ = _drive_4b_engine(eng_graph, [rid_st2], overlap=True)
+        assert st_sync[0] == st_ov[0]
+
+        rid_st3, _, _ = eng_graph.submit(
+            prompt,
+            max_new_tokens=16,
+            temperature=0.8,
+            top_k=20,
+            top_p=0.95,
+            seed=5678,
+            ignore_eos=True,
+        )
+        st_diff, _, _ = _drive_4b_engine(eng_graph, [rid_st3], overlap=True)
+        assert st_diff[0] != st_sync[0]
+
+        # Mixed greedy + stochastic batch=2 in overlap mode.
+        rm1, _, _ = eng_graph.submit(
+            prompt, max_new_tokens=12, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        rm2, _, _ = eng_graph.submit(
+            prompt,
+            max_new_tokens=12,
+            temperature=0.8,
+            top_k=20,
+            top_p=0.95,
+            seed=99,
+            ignore_eos=True,
+        )
+        mixed_out, _, _ = _drive_4b_engine(eng_graph, [rm1, rm2], overlap=True)
+        assert len(mixed_out[0]) == 12 and len(mixed_out[1]) == 12
+        assert eng_graph.live_requests() == 0
+        assert eng_graph.active_pages() == 0
+        assert ex.core.leaked_pages() == 0
+    finally:
+        eng_graph.close()
+        del eng_graph
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_qwen3_4b_persistent_while_switch_graph_e2e() -> None:
+    import gc
+
+    prompt = [785, 6722, 315, 9625, 374]
+    max_new_tokens = 24
+
+    eng_flat = _dspark_4b_engine(max_batch=1, max_seq_len=128, enable_cuda_graph=True)
+    try:
+        ex = eng_flat.executor
+        assert 1 in ex.spec_runner._persistent_graphs
+        assert torch.cuda.max_memory_allocated() <= 5.5 * (1024**3)
+
+        rid_ref, _, _ = eng_flat.submit(
+            prompt, max_new_tokens=max_new_tokens, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        eng_flat.run_until_done(overlap=False)
+        ref_tokens = list(eng_flat.outputs(rid_ref).token_ids)
+        assert len(ref_tokens) == max_new_tokens
+
+        for burst in (1, 4, 8):
+            rid_b, _, _ = eng_flat.submit(
+                prompt,
+                max_new_tokens=max_new_tokens,
+                temperature=0.0,
+                top_k=1,
+                ignore_eos=True,
+            )
+            streamed: list[tuple[int, dict]] = []
+            while eng_flat.live_requests() > 0:
+                eng_flat.step_persistent_with_outputs(
+                    burst_steps=burst,
+                    on_step_tokens=lambda idx, info, log=streamed: log.append((idx, info)),
+                )
+            out_b = list(eng_flat.outputs(rid_b).token_ids)
+            assert out_b == ref_tokens
+            if burst >= 4:
+                assert len(streamed) >= 2
+            assert eng_flat.active_pages() == 0
+            assert ex.core.leaked_pages() == 0
+
+        # Non-block-aligned max_new_tokens termination across WHILE burst.
+        rid_short, _, _ = eng_flat.submit(
+            prompt, max_new_tokens=9, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        eng_flat.run_until_done(persistent_burst_steps=8)
+        assert list(eng_flat.outputs(rid_short).token_ids) == ref_tokens[:9]
+        assert eng_flat.active_pages() == 0
+        assert ex.core.leaked_pages() == 0
+    finally:
+        eng_flat.close()
+        del eng_flat
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    sps = SpsCostTable(
+        sample_batch_tokens=(1, 2, 4, 6, 8),
+        sample_steps_per_sec=(39.638, 39.299, 39.027, 39.261, 32.887),
+        max_batch_tokens=8,
+    )
+    planner = DSparkBudgetPlanner(gamma=7, sps_table=sps, tiers=(2, 4, 6, 8))
+    eng_dyn = _dspark_4b_engine(
+        max_batch=1,
+        max_seq_len=128,
+        enable_cuda_graph=True,
+        draft_budget_planner=planner,
+    )
+    try:
+        ex_dyn = eng_dyn.executor
+        assert 1 in ex_dyn.spec_runner._persistent_graphs
+        assert torch.cuda.max_memory_allocated() <= 5.5 * (1024**3)
+        rid_dyn, _, _ = eng_dyn.submit(
+            prompt, max_new_tokens=max_new_tokens, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        seen_rows: list[int] = []
+        while eng_dyn.live_requests() > 0:
+            eng_dyn.step_persistent_with_outputs(
+                burst_steps=8,
+                on_step_tokens=lambda _idx, info, log=seen_rows: log.append(
+                    int(info["verify_rows"])
+                ),
+            )
+        assert list(eng_dyn.outputs(rid_dyn).token_ids) == ref_tokens
+        assert seen_rows and all(r in (2, 4, 6, 8) for r in seen_rows)
+        assert eng_dyn.active_pages() == 0
+        assert ex_dyn.core.leaked_pages() == 0
+    finally:
+        eng_dyn.close()
+        del eng_dyn
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_qwen3_4b_mixed_batch_parity_e2e() -> None:
+    import gc
+
+    p1 = [785, 6722, 315, 9625, 374]
+    p2 = [785, 1695, 315, 279, 1495, 374]
+
+    # Standalone greedy references.
+    refs: list[list[int]] = []
+    eng_ref = _dspark_4b_engine(max_batch=1, max_seq_len=128, enable_cuda_graph=True)
+    try:
+        for p in (p1, p2):
+            rid, _, _ = eng_ref.submit(
+                p, max_new_tokens=16, temperature=0.0, top_k=1, ignore_eos=True
+            )
+            eng_ref.run_until_done(overlap=False)
+            refs.append(list(eng_ref.outputs(rid).token_ids))
+    finally:
+        eng_ref.close()
+        del eng_ref
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    eng_mix = EngineBuilder(
+        model=Qwen3(_TARGET_DIR, device="cuda"),
+        draft_model=DSparkDraftModel(_DRAFT_DIR),
+        max_batch=2,
+        max_seq_len=128,
+        max_prefill_tokens=64,
+        vram_budget_gb=5.5,
+        enable_cuda_graph=True,
+        cuda_graph_buckets=(1, 2),
+        enable_mixed_batch=True,
+        spec_burst_steps=4,
+    ).build()
+    try:
+        ex = eng_mix.executor
+        assert ex.enable_mixed_batch is True
+        seen_mixed = False
+        orig_view = ex.plan_ring.view
+
+        def _spy_view(slot_idx: int, hdr):
+            nonlocal seen_mixed
+            pv = orig_view(slot_idx, hdr)
+            if pv.is_prefill and pv.is_decode:
+                seen_mixed = True
+            return pv
+
+        ex.plan_ring.view = _spy_view
+
+        r1, _, _ = eng_mix.submit(
+            p1, max_new_tokens=16, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        # Step 1: prefill r1 (emits token 0).
+        eng_mix.step_persistent_with_outputs(burst_steps=4)
+        # Run 1 burst so r1 advances mid-decode, wait — trigger burst=1 then inject r2.
+        eng_mix.step_persistent_with_outputs(burst_steps=1)
+        assert not eng_mix.outputs(r1).finished
+
+        # Submit r2 while r1 is decoding -> forces StepMode::Mixed.
+        r2, _, _ = eng_mix.submit(
+            p2, max_new_tokens=16, temperature=0.0, top_k=1, ignore_eos=True
+        )
+        while eng_mix.live_requests() > 0:
+            eng_mix.step_persistent_with_outputs(burst_steps=4)
+
+        assert seen_mixed is True
+        assert list(eng_mix.outputs(r1).token_ids) == refs[0]
+        assert list(eng_mix.outputs(r2).token_ids) == refs[1]
+        assert eng_mix.active_pages() == 0
+        assert ex.core.leaked_pages() == 0
+    finally:
+        eng_mix.close()
+        del eng_mix
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def test_dspark_write_context_kv_last_only_updates_only_last_position(
+    tmp_path: Path,
+) -> None:
+    device = torch.device("cpu")
+    draft = _tiny_draft_with_shared(tmp_path / "dspark", device=device)
+    pool_all = _tiny_kv_pool(device=device, dtype=torch.float32, head_dim=8)
+    pool_last = _tiny_kv_pool(device=device, dtype=torch.float32, head_dim=8)
+    pool_packed_last = _tiny_kv_pool(device=device, dtype=torch.float32, head_dim=8)
+
+    g = torch.Generator().manual_seed(91)
+    sentinel = torch.randn(
+        pool_all.kv_cache.shape, generator=g, dtype=torch.float32
+    )
+    pool_all.kv_cache.copy_(sentinel)
+    pool_last.kv_cache.copy_(sentinel)
+    pool_packed_last.kv_cache.copy_(sentinel)
+
+    width = 4
+    verify_lens = [4, 2]
+    qo = [0, 4, 6]
+    packed_aux = torch.randn(sum(verify_lens), 32, generator=g, dtype=torch.float32)
+    full_aux = torch.randn(2 * width, 32, generator=g, dtype=torch.float32)
+    for i, vl in enumerate(verify_lens):
+        for col in range(vl):
+            full_aux[i * width + col].copy_(packed_aux[qo[i] + col])
+
+    ctx = torch.tensor([1, 2], dtype=torch.long)
+    cnt = torch.tensor([3, 0], dtype=torch.int32)
+    slots = torch.tensor([0, 1], dtype=torch.long)
+    qo_indptr = torch.tensor(qo, dtype=torch.int32)
+
+    draft.write_context_kv_device(
+        full_aux, ctx, cnt, slots, pool_all.page_table_gpu, pool_all, last_only=False
+    )
+    draft.write_context_kv_device(
+        full_aux, ctx, cnt, slots, pool_last.page_table_gpu, pool_last, last_only=True
+    )
+    draft.write_context_kv_device_packed(
+        packed_aux,
+        qo_indptr,
+        ctx,
+        cnt,
+        slots,
+        pool_packed_last.page_table_gpu,
+        pool_packed_last,
+        width=width,
+        last_only=True,
+    )
+
+    ps = int(pool_all.page_size)
+    # Req 0 positions 1, 2 untouched in last_only; position 3 (ctx=1 + cnt=3 - 1) matches pool_all.
+    for pos in (1, 2):
+        page = int(pool_all.page_table_gpu[0, pos // ps].item())
+        off = pos % ps
+        assert not torch.allclose(pool_all.kv_cache[:, page, :, off], sentinel[:, page, :, off])
+        assert torch.equal(pool_last.kv_cache[:, page, :, off], sentinel[:, page, :, off])
+        assert torch.equal(pool_packed_last.kv_cache[:, page, :, off], sentinel[:, page, :, off])
+
+    last_pos = 3
+    p_last = int(pool_all.page_table_gpu[0, last_pos // ps].item())
+    o_last = last_pos % ps
+    assert torch.allclose(
+        pool_last.kv_cache[:, p_last, :, o_last],
+        pool_all.kv_cache[:, p_last, :, o_last],
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    assert torch.allclose(
+        pool_packed_last.kv_cache[:, p_last, :, o_last],
+        pool_all.kv_cache[:, p_last, :, o_last],
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    # Req 1 had cnt=0 (no-op on live pages; scratch page absorbs masked writes).
+    for pos in range(2, 6):
+        page = int(pool_all.page_table_gpu[1, pos // ps].item())
+        off = pos % ps
+        assert torch.equal(pool_last.kv_cache[:, page, :, off], sentinel[:, page, :, off])
+        assert torch.equal(pool_packed_last.kv_cache[:, page, :, off], sentinel[:, page, :, off])
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_qwen3_4b_draft_kv_update_last_parity() -> None:
+    import gc
+
+    prompt = [785, 6722, 315, 9625, 374]
+    max_new_tokens = 24
+
+    outs: dict[str, list[int]] = {}
+    for mode in ("all", "last"):
+        eng = EngineBuilder(
+            model=Qwen3(_TARGET_DIR, device="cuda"),
+            draft_model=DSparkDraftModel(_DRAFT_DIR),
+            max_batch=1,
+            max_seq_len=128,
+            max_prefill_tokens=64,
+            vram_budget_gb=5.5,
+            enable_cuda_graph=True,
+            cuda_graph_buckets=(1,),
+            draft_kv_update=mode,
+            spec_burst_steps=8,
+        ).build()
+        try:
+            assert eng.executor.spec_runner.draft_kv_update == mode
+            rid, _, _ = eng.submit(
+                prompt,
+                max_new_tokens=max_new_tokens,
+                temperature=0.0,
+                top_k=1,
+                ignore_eos=True,
+            )
+            eng.run_until_done(persistent_burst_steps=8)
+            outs[mode] = list(eng.outputs(rid).token_ids)
+            assert eng.active_pages() == 0
+            assert eng.executor.core.leaked_pages() == 0
+        finally:
+            eng.close()
+            del eng
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    assert outs["last"] == outs["all"]

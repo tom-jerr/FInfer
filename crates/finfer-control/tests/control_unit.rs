@@ -1992,3 +1992,125 @@ fn scheduler_cancel_during_deferred_cancels_inflight_successor_once() {
     assert_eq!(sched.cache().active_page_count(), 0);
     assert_eq!(sched.cache().free_page_count(), 16);
 }
+
+#[test]
+fn scheduler_decode_burst_reserves_multi_step_pages_and_trims() {
+    let cfg = test_config_with_width(1, 8, 1, 4);
+    // page_size=4, total_pages=16 -> enough capacity for 4-step burst (4*4 = 16 tokens -> 4 pages)
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 16));
+    let h = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![10, 11, 12],
+            max_new_tokens: 20,
+            priority: 0,
+        })
+        .unwrap();
+    let mut target = RecordingTarget::new();
+
+    // Prefill emits 1 token; burst during prefill falls back cleanly to prefill step.
+    let (prefill, prefill_lens) = sched
+        .schedule_decode_burst(0, 4, &mut target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prefill.header.step_mode, StepMode::Prefill as u32);
+    assert_eq!(prefill_lens, vec![3]);
+    sched.complete_step(prefill.header.step_id, &[100], 0).unwrap();
+
+    // Decode burst=4: remaining=19, W=4 -> budget=16 tokens -> reserve_len = 3 + 16 = 19 (5 pages).
+    let (burst, reserve_lens) = sched
+        .schedule_decode_burst(0, 4, &mut target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(burst.header.step_mode, StepMode::Decode as u32);
+    assert_eq!(target.last_q_lens, vec![4]);
+    assert_eq!(target.last_seq_lens, vec![7]); // committed 3 + W 4 preserved in PlanRing
+    assert_eq!(reserve_lens, vec![19]);
+    assert_eq!(sched.cache().active_page_count(), 5); // ceil(19 / 4) = 5 pages reserved upfront
+
+    // Complete with 9 tokens across multiple GPU WHILE steps -> committed_len = 3 + 9 = 12 -> 3 pages kept.
+    let out = sched
+        .complete_decode_step_blocks(
+            burst.header.step_id,
+            &[DecodeCompletion {
+                tokens: vec![201, 202, 203, 204, 205, 206, 207, 208, 209],
+                stop: false,
+            }],
+        )
+        .unwrap();
+    assert_eq!(out.emitted.len(), 9);
+    assert_eq!(sched.cache().active_page_count(), 3); // trimmed from 5 down to ceil(12/4)=3 pages
+
+    // Finish cleanly via EOS; zero leaked pages.
+    let (last, _) = sched
+        .schedule_decode_burst(0, 4, &mut target)
+        .unwrap()
+        .unwrap();
+    let out_fin = sched
+        .complete_decode_step_blocks(
+            last.header.step_id,
+            &[DecodeCompletion {
+                tokens: vec![210],
+                stop: true,
+            }],
+        )
+        .unwrap();
+    assert!(out_fin.emitted[0].finished);
+    assert_eq!(sched.cache().release_count(h), 1);
+    assert_eq!(sched.cache().active_page_count(), 0);
+    assert_eq!(sched.cache().free_page_count(), 16);
+}
+
+#[test]
+fn scheduler_mixed_batch_uses_width_one_when_decode_verify_width_gt_one() {
+    let cfg = test_config_with_width(2, 16, 1, 8);
+    let mut sched = Scheduler::new(cfg, MockCache::new(4, 32));
+    let mut target = RecordingTarget::new();
+
+    let _h1 = sched
+        .submit(RequestInput {
+            req_id: ReqId(1),
+            prompt_tokens: vec![1, 2, 3],
+            max_new_tokens: 10,
+            priority: 0,
+        })
+        .unwrap();
+    let (pre, _) = sched
+        .schedule_decode_burst_with_mixed(0, 4, true, &mut target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pre.header.step_mode, StepMode::Prefill as u32);
+    sched.complete_step(pre.header.step_id, &[11], 0).unwrap();
+
+    // Submit req 2 while req 1 is Decoding: mixed step uses q_len=1 for decode + prefill_len for req 2.
+    let _h2 = sched
+        .submit(RequestInput {
+            req_id: ReqId(2),
+            prompt_tokens: vec![4, 5, 6, 7],
+            max_new_tokens: 10,
+            priority: 0,
+        })
+        .unwrap();
+    let (mixed, _) = sched
+        .schedule_decode_burst_with_mixed(0, 4, true, &mut target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mixed.header.step_mode, StepMode::Mixed as u32);
+    assert_eq!(mixed.header.num_requests, 2);
+    assert_eq!(mixed.header.num_tokens, 5); // 1 (req1 decode) + 4 (req2 prefill)
+    assert_eq!(target.last_q_lens, vec![1, 4]);
+    sched
+        .complete_step(mixed.header.step_id, &[12, 21], 0)
+        .unwrap();
+
+    // Subsequent pure decode step restores width=8 per slot.
+    let (dec, rlens) = sched
+        .schedule_decode_burst_with_mixed(0, 4, true, &mut target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(dec.header.step_mode, StepMode::Decode as u32);
+    assert_eq!(dec.header.num_requests, 2);
+    assert_eq!(dec.header.num_tokens, 16);
+    assert_eq!(target.last_q_lens, vec![8, 8]);
+    assert_eq!(rlens.len(), 2);
+}

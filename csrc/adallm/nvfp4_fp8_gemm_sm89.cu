@@ -760,9 +760,21 @@ extern "C" int finfer_adallm_nvfp4_fp8_linear(
         } else {
             nvfp4_fp8_gemv_sm89_kernel<4, WARPS, ROWS><<<grid, block, 0, stream>>>(A, As, Wp, Ws, Wgs, O, N, K);
         }
+    } else if (M <= 7) {
+        constexpr int WARPS = 4;
+        constexpr int ROWS = 1;
+        const dim3 grid((N + WARPS * ROWS - 1) / (WARPS * ROWS), 1, 1);
+        const dim3 block(WARPS * 32, 1, 1);
+        if (M == 5) {
+            nvfp4_fp8_gemv_sm89_kernel<5, WARPS, ROWS><<<grid, block, 0, stream>>>(A, As, Wp, Ws, Wgs, O, N, K);
+        } else if (M == 6) {
+            nvfp4_fp8_gemv_sm89_kernel<6, WARPS, ROWS><<<grid, block, 0, stream>>>(A, As, Wp, Ws, Wgs, O, N, K);
+        } else {
+            nvfp4_fp8_gemv_sm89_kernel<7, WARPS, ROWS><<<grid, block, 0, stream>>>(A, As, Wp, Ws, Wgs, O, N, K);
+        }
     } else if (M <= 16) {
         constexpr int BM = 16;
-        constexpr int BN = 128;
+        constexpr int BN = 32;
         constexpr int BK = 64;
         const int num_ctas = ((N + BN - 1) / BN) * ((M + BM - 1) / BM);
         nvfp4_fp8_gemm_sm89_kernel<BM, BN, BK, 1, 4><<<dim3(num_ctas, 1, 1), dim3(4 * 32, 1, 1), 0, stream>>>(

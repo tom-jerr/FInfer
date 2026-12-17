@@ -3,12 +3,103 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Sequence
+import bisect
+import inspect
+import json
+from pathlib import Path
+import time
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
+import flashinfer
 import torch
+
+from finfer.kernels.adallm import (
+    DSparkMappedRing,
+    DSparkPersistentGraph,
+    dspark_greedy_accept_truncate,
+)
+from finfer.models.dspark import logits_to_probs
 
 if TYPE_CHECKING:
     from finfer.runtime.plan_ring import PlanView
+
+
+_REJECT_RNG_SALT = 0x3C6EF372FE94F82B
+_BONUS_RNG_SALT = 0x9E3779B97F4A7C15
+
+
+@dataclass(frozen=True)
+class SpsCostTable:
+    """Calibrated steps-per-second curve indexed by verified batch token count."""
+
+    sample_batch_tokens: tuple[int, ...]
+    sample_steps_per_sec: tuple[float, ...]
+    max_batch_tokens: int
+
+    def __post_init__(self) -> None:
+        tokens = tuple(int(x) for x in self.sample_batch_tokens)
+        sps = tuple(float(y) for y in self.sample_steps_per_sec)
+        if not tokens:
+            raise ValueError("SpsCostTable requires at least one probe")
+        if tokens != tuple(sorted(set(tokens))):
+            raise ValueError(
+                f"sample_batch_tokens must be strictly increasing, got {tokens}"
+            )
+        if len(tokens) != len(sps):
+            raise ValueError(
+                f"sample_batch_tokens length {len(tokens)} != sample_steps_per_sec {len(sps)}"
+            )
+        if any(y <= 0.0 for y in sps):
+            raise ValueError("sample_steps_per_sec entries must be > 0")
+        max_bt = int(self.max_batch_tokens)
+        if max_bt < tokens[-1]:
+            raise ValueError(
+                f"max_batch_tokens {max_bt} < largest probe {tokens[-1]}"
+            )
+        object.__setattr__(self, "sample_batch_tokens", tokens)
+        object.__setattr__(self, "sample_steps_per_sec", sps)
+        object.__setattr__(self, "max_batch_tokens", max_bt)
+
+    @property
+    def is_flat(self) -> bool:
+        return len(self.sample_batch_tokens) <= 1 or len(set(self.sample_steps_per_sec)) <= 1
+
+    def lookup(self, batch_tokens: int) -> float:
+        x = int(batch_tokens)
+        xs = self.sample_batch_tokens
+        ys = self.sample_steps_per_sec
+        if x <= xs[0]:
+            return ys[0]
+        if x >= xs[-1]:
+            return ys[-1]
+        hi = bisect.bisect_right(xs, x)
+        lo = hi - 1
+        frac = (x - xs[lo]) / (xs[hi] - xs[lo])
+        return ys[lo] + frac * (ys[hi] - ys[lo])
+
+    def to_json(self, path: str | Path | None = None) -> str:
+        payload = json.dumps(
+            {
+                "sample_batch_tokens": list(self.sample_batch_tokens),
+                "sample_steps_per_sec": list(self.sample_steps_per_sec),
+                "max_batch_tokens": int(self.max_batch_tokens),
+            },
+            indent=2,
+        )
+        if path is not None:
+            Path(path).write_text(payload + "\n", encoding="utf-8")
+        return payload
+
+    @classmethod
+    def from_json(cls, source: str | Path) -> SpsCostTable:
+        path = Path(source)
+        text = path.read_text(encoding="utf-8") if path.is_file() else str(source)
+        raw = json.loads(text)
+        return cls(
+            sample_batch_tokens=tuple(int(x) for x in raw["sample_batch_tokens"]),
+            sample_steps_per_sec=tuple(float(y) for y in raw["sample_steps_per_sec"]),
+            max_batch_tokens=int(raw["max_batch_tokens"]),
+        )
 
 
 class DSparkBudgetPlanner:
@@ -21,6 +112,9 @@ class DSparkBudgetPlanner:
         width: int | None = None,
         cost_table: Sequence[float] | None = None,
         default_verify_len: int | None = None,
+        sps_table: SpsCostTable | None = None,
+        tiers: Sequence[int] | None = None,
+        survival_eps: float = 1e-6,
     ) -> None:
         gamma = int(gamma)
         if gamma < 1:
@@ -48,9 +142,14 @@ class DSparkBudgetPlanner:
         self.width = width
         self.cost_table = cost_table
         self.default_verify_len = default_verify_len
+        self.sps_table = sps_table
+        self.tiers = tuple(sorted({int(t) for t in tiers if int(t) >= 1})) if tiers is not None else None
+        self.survival_eps = float(survival_eps)
 
     @property
     def _flat(self) -> bool:
+        if self.sps_table is not None:
+            return self.sps_table.is_flat
         table = self.cost_table
         return table is None or all(c == table[0] for c in table)
 
@@ -62,6 +161,40 @@ class DSparkBudgetPlanner:
             return 0
         if self._flat:
             return batch * self.width
+        low = max(1, batch)
+        high = batch * self.width
+        if self.sps_table is not None:
+            survivals: list[float] = []
+            for history in histories:
+                if history is None:
+                    survivals.extend([1.0] * self.gamma)
+                    continue
+                if len(history) != self.gamma:
+                    raise ValueError(
+                        f"history length {len(history)} != gamma {self.gamma}"
+                    )
+                s = 1.0
+                for p in history:
+                    s *= max(0.0, min(1.0, float(p)))
+                    if s >= self.survival_eps:
+                        survivals.append(s)
+            survivals.sort(reverse=True)
+            best_k = 0
+            best_theta = float(batch) * self.sps_table.lookup(batch)
+            acc = float(batch)
+            for k, s in enumerate(survivals, start=1):
+                acc += s
+                theta = acc * self.sps_table.lookup(batch + k)
+                if theta > best_theta:
+                    best_theta = theta
+                    best_k = k
+            budget = max(low, min(high, batch + best_k))
+            if self.tiers:
+                for t in self.tiers:
+                    if low <= t <= high and t >= budget:
+                        return t
+                return high
+            return budget
         table = self.cost_table
         assert table is not None
         total = 0
@@ -84,8 +217,6 @@ class DSparkBudgetPlanner:
                 else:
                     break
             total += 1 + min(prefix, self.gamma)
-        low = max(1, batch)
-        high = batch * self.width
         return max(low, min(high, total))
 
 
@@ -188,6 +319,14 @@ class DSparkDeviceState:
     req_slots_buf: torch.Tensor
     tmp_seq: torch.Tensor
     tmp_tokens: torch.Tensor
+    max_committed_len: torch.Tensor
+    ignore_eos: torch.Tensor
+    stopped: torch.Tensor
+    effective_counts: torch.Tensor
+    temperatures: torch.Tensor
+    top_ks: torch.Tensor
+    top_ps: torch.Tensor
+    seeds: torch.Tensor
 
 
 def _cpu_int_list(values: Any) -> list[int]:
@@ -410,6 +549,194 @@ def greedy_accept_tokens_packed_gpu(
     return tokens, counts
 
 
+def _apply_gpu_truncation_torch(
+    tokens: torch.Tensor,
+    counts: torch.Tensor,
+    req_dev: torch.Tensor,
+    state: DSparkDeviceState,
+    eos_ids_tensor: torch.Tensor,
+    *,
+    update_state: bool,
+) -> torch.Tensor:
+    """Applies GPU max-length & EOS truncation without host sync, returning effective_counts."""
+    batch, width = int(tokens.shape[0]), int(tokens.shape[1])
+    device = tokens.device
+    ctx_before = state.context_len.index_select(0, req_dev)
+    stopped_req = state.stopped.index_select(0, req_dev) != 0
+    max_cl = state.max_committed_len.index_select(0, req_dev)
+    ig_eos = state.ignore_eos.index_select(0, req_dev) != 0
+    rem64 = (max_cl - ctx_before).clamp(min=0)
+    raw = counts.to(device=device, dtype=torch.int64)
+    eff = torch.minimum(raw, rem64)
+    hit_stop = raw >= rem64
+    if int(eos_ids_tensor.numel()) > 0:
+        cols = torch.arange(width, dtype=torch.int64, device=device)[None, :]
+        in_range = (cols < eff[:, None]) & (~ig_eos[:, None])
+        eos_match = (tokens[:, :, None] == eos_ids_tensor[None, None, :]).any(dim=-1) & in_range
+        has_eos = eos_match.any(dim=-1)
+        pos_or_big = torch.where(eos_match, cols, torch.full_like(cols, width))
+        first_eos = pos_or_big.min(dim=-1).values
+        eff = torch.where(has_eos, first_eos + 1, eff)
+        hit_stop = hit_stop | has_eos
+    eff = torch.where(stopped_req, torch.zeros_like(eff), eff)
+    if update_state:
+        state.context_len.index_add_(0, req_dev, eff)
+        safe_last = (eff - 1).clamp(min=0)
+        new_anchors = tokens.gather(1, safe_last[:, None]).squeeze(1)
+        old_anchors = state.anchor.index_select(0, req_dev)
+        state.anchor.index_copy_(0, req_dev, torch.where(eff > 0, new_anchors, old_anchors))
+        new_stopped = (stopped_req | hit_stop).to(torch.uint8)
+        state.stopped.index_copy_(0, req_dev, new_stopped)
+    return eff.to(torch.int32)
+
+
+def stochastic_accept_tokens_gpu(
+    draft_tokens: torch.Tensor,
+    draft_probs: torch.Tensor,
+    target_logits: torch.Tensor,
+    *,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    seeds: torch.Tensor,
+    offsets: torch.Tensor,
+    verify_lens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rejection sampling over `[bs, width, vocab]` target logits using FlashInfer on CUDA."""
+    bs, gamma = int(draft_tokens.shape[0]), int(draft_tokens.shape[1])
+    width = gamma + 1
+    vocab = int(target_logits.shape[-1])
+    device = target_logits.device
+    if bs == 0:
+        return (
+            torch.zeros((0, width), dtype=torch.long, device=device),
+            torch.zeros(0, dtype=torch.int32, device=device),
+        )
+    temps = temperatures.reshape(-1).to(device=device, dtype=torch.float32)
+    tks = top_ks.reshape(-1).to(device=device, dtype=torch.int32)
+    tps = top_ps.reshape(-1).to(device=device, dtype=torch.float32)
+    row_temps = temps[:, None].expand(bs, width).reshape(-1)
+    row_tks = tks[:, None].expand(bs, width).reshape(-1)
+    row_tps = tps[:, None].expand(bs, width).reshape(-1)
+    target_probs = logits_to_probs(
+        target_logits.reshape(bs * width, vocab), row_temps, row_tks, row_tps
+    ).view(bs, width, vocab)
+    q_probs = draft_probs.to(device=device, dtype=torch.float32)
+    seeds_i64 = seeds.reshape(-1).to(device=device, dtype=torch.int64)
+    off_i64 = offsets.reshape(-1).to(device=device, dtype=torch.int64)
+
+    if target_logits.is_cuda and gamma > 0:
+        out_i32, _acc_num, emitted_draft = flashinfer.sampling.chain_speculative_sampling(
+            q_probs,
+            draft_tokens.to(device=device, dtype=torch.int32),
+            target_probs,
+            deterministic=True,
+            seed=seeds_i64 ^ _REJECT_RNG_SALT,
+            offset=off_i64,
+        )
+        accepted = emitted_draft.to(torch.long)
+        tokens = torch.where(out_i32 >= 0, out_i32.to(torch.long), torch.zeros_like(out_i32, dtype=torch.long))
+        if verify_lens is not None:
+            vl = verify_lens.reshape(-1).to(device=device, dtype=torch.long)
+            limit = (vl - 1).clamp(min=0, max=gamma)
+            capped = accepted >= limit
+            accepted = torch.where(capped, limit, accepted)
+            bonus_orig = tokens.gather(1, accepted[:, None]).squeeze(1)
+            row_idx = torch.arange(bs, device=device)
+            bonus_probs = target_probs[row_idx, limit]
+            bonus_cap = flashinfer.sampling.sampling_from_probs(
+                bonus_probs,
+                deterministic=True,
+                seed=seeds_i64 ^ _BONUS_RNG_SALT,
+                offset=off_i64 + limit,
+            ).to(torch.long)
+            cols = torch.arange(width, device=device)[None, :]
+            keep_mask = cols < accepted[:, None]
+            tokens = torch.where(keep_mask, tokens, torch.zeros_like(tokens))
+            bonus_tok = torch.where(capped, bonus_cap, bonus_orig)
+            tokens.scatter_(1, accepted[:, None], bonus_tok[:, None])
+        return tokens, (accepted + 1).to(torch.int32)
+
+    tokens = torch.zeros((bs, width), dtype=torch.long, device=device)
+    counts = torch.ones(bs, dtype=torch.int32, device=device)
+    for b in range(bs):
+        vl_b = int(verify_lens[b].item()) if verify_lens is not None else width
+        limit = max(0, min(vl_b - 1, gamma))
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(
+            (int(seeds_i64[b].item()) ^ _REJECT_RNG_SALT ^ int(off_i64[b].item()))
+            & 0x7FFFFFFFFFFFFFFF
+        )
+        acc = 0
+        bonus: int | None = None
+        for j in range(limit):
+            d = int(draft_tokens[b, j].item())
+            p_j = target_probs[b, j].cpu()
+            q_j = q_probs[b, j].cpu()
+            u = float(torch.rand((), generator=gen).item())
+            qd = float(q_j[d].item())
+            pd = float(p_j[d].item())
+            if qd > 0.0 and u <= min(1.0, pd / qd):
+                tokens[b, acc] = d
+                acc += 1
+            else:
+                diff = (p_j - q_j).clamp(min=0.0)
+                s = float(diff.sum().item())
+                dist = (diff / s) if s > 0.0 else p_j
+                bonus = int(torch.multinomial(dist, 1, generator=gen)[0].item())
+                break
+        if bonus is None:
+            p_last = target_probs[b, acc].cpu()
+            bonus = int(torch.multinomial(p_last, 1, generator=gen)[0].item())
+        tokens[b, acc] = bonus
+        counts[b] = acc + 1
+    return tokens, counts
+
+
+def stochastic_accept_tokens_packed_gpu(
+    draft_tokens: torch.Tensor,
+    draft_probs: torch.Tensor,
+    target_logits_packed: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    verify_lens: torch.Tensor,
+    *,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    seeds: torch.Tensor,
+    offsets: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rejection sampling over compact packed `[total_rows, vocab]` target logits."""
+    bs, gamma = int(draft_tokens.shape[0]), int(draft_tokens.shape[1])
+    width = gamma + 1
+    vocab = int(target_logits_packed.shape[-1])
+    device = target_logits_packed.device
+    if bs == 0:
+        return (
+            torch.zeros((0, width), dtype=torch.long, device=device),
+            torch.zeros(0, dtype=torch.int32, device=device),
+        )
+    qo = qo_indptr.reshape(-1).to(device=device, dtype=torch.long)
+    vl = verify_lens.reshape(-1).to(device=device, dtype=torch.long)
+    cols = torch.arange(width, dtype=torch.long, device=device)[None, :]
+    valid = cols < vl[:, None]
+    src_idx = torch.where(valid, qo[:bs, None] + cols, torch.zeros_like(cols))
+    dense_logits = target_logits_packed.index_select(0, src_idx.reshape(-1)).view(
+        bs, width, vocab
+    )
+    return stochastic_accept_tokens_gpu(
+        draft_tokens,
+        draft_probs,
+        dense_logits,
+        temperatures=temperatures,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        seeds=seeds,
+        offsets=offsets,
+        verify_lens=vl,
+    )
+
+
 def finalize_tokens(
     draft_tokens: list[list[int]],
     accepted_counts: list[int],
@@ -502,10 +829,15 @@ class DSparkRunner:
         eos_token_ids: frozenset[int],
         budget_planner: Any | None = None,
         verify_mode: str = "compact",
+        draft_kv_update: str = "all",
     ) -> None:
         if verify_mode not in {"cap-accept", "compact"}:
             raise ValueError(
                 f"verify_mode must be 'cap-accept' or 'compact', got {verify_mode!r}"
+            )
+        if draft_kv_update not in {"all", "last"}:
+            raise ValueError(
+                f"draft_kv_update must be 'all' or 'last', got {draft_kv_update!r}"
             )
         if budget_planner is not None and not callable(
             getattr(budget_planner, "plan_batch_budget", None)
@@ -521,6 +853,7 @@ class DSparkRunner:
         self.target_kv_store = target_kv_store
         self.eos_token_ids = frozenset(int(t) for t in eos_token_ids)
         self.verify_mode = verify_mode
+        self.draft_kv_update = draft_kv_update
         gamma = getattr(getattr(draft_model, "config", None), "gamma", None)
         if gamma is None:
             gamma = self.verify_width - 1
@@ -577,7 +910,47 @@ class DSparkRunner:
             req_slots_buf=torch.zeros(max_batch, dtype=torch.int64, device=device),
             tmp_seq=torch.zeros(max_batch, dtype=torch.int64, device=device),
             tmp_tokens=torch.zeros(max_batch * width, dtype=torch.int64, device=device),
+            max_committed_len=torch.full(
+                (max_batch,), 1 << 60, dtype=torch.int64, device=device
+            ),
+            ignore_eos=torch.ones(max_batch, dtype=torch.uint8, device=device),
+            stopped=torch.zeros(max_batch, dtype=torch.uint8, device=device),
+            effective_counts=torch.zeros(max_batch, dtype=torch.int32, device=device),
+            temperatures=torch.zeros(max_batch, dtype=torch.float32, device=device),
+            top_ks=torch.full((max_batch,), -1, dtype=torch.int32, device=device),
+            top_ps=torch.ones(max_batch, dtype=torch.float32, device=device),
+            seeds=torch.zeros(max_batch, dtype=torch.int64, device=device),
         )
+        eos_sorted = sorted(self.eos_token_ids)
+        self._num_eos = len(eos_sorted)
+        self._eos_ids_gpu = torch.tensor(
+            eos_sorted, dtype=torch.int64, device=device
+        )
+        self._slot_sampling_cfg: dict[int, tuple[float, int, float]] = {}
+        self._kv_store_supports_device_args = hasattr(
+            target_kv_store, "_verify_req_slots_i64"
+        )
+        fbh = getattr(draft_model, "forward_block_hidden_device", None)
+        self._draft_supports_stopped = (
+            callable(fbh) and "stopped" in inspect.signature(fbh).parameters
+        )
+        self._graph_pool: Any | None = None
+        self._draft_backbone_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._draft_greedy_tail_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._verify_forward_graphs: dict[tuple[int, int, str], torch.cuda.CUDAGraph] = {}
+        self._verify_greedy_epilogue_graphs: dict[
+            tuple[int, int, str], torch.cuda.CUDAGraph
+        ] = {}
+        self._graph_buffers: dict[str, torch.Tensor] = {}
+        self._max_graph_batch = 0
+        self._top2_ws: (
+            tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        self._persistent_graphs: dict[int, DSparkPersistentGraph] = {}
+        self._persistent_child_graphs: list[torch.cuda.CUDAGraph] = []
+        self._persistent_ctrl: dict[int, dict[str, torch.Tensor]] = {}
+        self._mapped_ring: DSparkMappedRing | None = None
+        self.last_burst_step_infos: list[dict[str, Any]] = []
         pin = device.type == "cuda"
         self._pinned_tokens = tuple(
             torch.zeros(
@@ -619,6 +992,483 @@ class DSparkRunner:
     @property
     def target_layer_ids(self) -> tuple[int, ...]:
         return tuple(self.draft_model.target_layer_ids)
+
+    def configure_slot_limits(
+        self,
+        req_slots: Sequence[int],
+        max_committed_lens: Sequence[int],
+        ignore_eos_flags: Sequence[bool],
+        *,
+        reset_stopped: bool = True,
+    ) -> None:
+        """Sets per-slot GPU truncation limits for EOS & remaining-length checks."""
+        if not req_slots:
+            return
+        state = self.device_state
+        device = state.context_len.device
+        idx = torch.tensor([int(s) for s in req_slots], dtype=torch.int64, device=device)
+        mcl = torch.tensor(
+            [int(x) for x in max_committed_lens], dtype=torch.int64, device=device
+        )
+        ig = torch.tensor(
+            [1 if f else 0 for f in ignore_eos_flags], dtype=torch.uint8, device=device
+        )
+        state.max_committed_len.index_copy_(0, idx, mcl)
+        state.ignore_eos.index_copy_(0, idx, ig)
+        if reset_stopped:
+            state.stopped.index_fill_(0, idx, 0)
+
+    def configure_slot_sampling(
+        self,
+        req_slots: Sequence[int],
+        temperatures: Sequence[float],
+        top_ks: Sequence[int],
+        top_ps: Sequence[float],
+        seeds: Sequence[int],
+    ) -> None:
+        """Sets per-slot sampling parameters on device without host sync."""
+        if not req_slots:
+            return
+        state = self.device_state
+        device = state.context_len.device
+        slots = [int(s) for s in req_slots]
+        temps = [float(t) for t in temperatures]
+        tks = [int(k) for k in top_ks]
+        tps = [float(p) for p in top_ps]
+        sds = [int(s) for s in seeds]
+        for s, t, k, p in zip(slots, temps, tks, tps):
+            self._slot_sampling_cfg[s] = (t, k, p)
+        idx = torch.tensor(slots, dtype=torch.int64, device=device)
+        state.temperatures.index_copy_(
+            0, idx, torch.tensor(temps, dtype=torch.float32, device=device)
+        )
+        state.top_ks.index_copy_(
+            0, idx, torch.tensor(tks, dtype=torch.int32, device=device)
+        )
+        state.top_ps.index_copy_(
+            0, idx, torch.tensor(tps, dtype=torch.float32, device=device)
+        )
+        state.seeds.index_copy_(
+            0, idx, torch.tensor(sds, dtype=torch.int64, device=device)
+        )
+
+    def _is_batch_greedy(self, req_slots: Sequence[int]) -> bool:
+        for slot in req_slots:
+            t, k, _ = self._slot_sampling_cfg.get(int(slot), (0.0, -1, 1.0))
+            if t > 0.0 and k != 1:
+                return False
+        return True
+
+    def close_graphs(self) -> None:
+        """Releases captured DSpark CUDA graphs and static graph buffers."""
+        for pgraph in self._persistent_graphs.values():
+            pgraph.close()
+        self._persistent_graphs.clear()
+        self._persistent_child_graphs.clear()
+        self._persistent_ctrl.clear()
+        if self._mapped_ring is not None:
+            self._mapped_ring.close()
+            self._mapped_ring = None
+        self._draft_backbone_graphs.clear()
+        self._draft_greedy_tail_graphs.clear()
+        self._verify_forward_graphs.clear()
+        self._verify_greedy_epilogue_graphs.clear()
+        self._graph_buffers.clear()
+        self._graph_pool = None
+        self._max_graph_batch = 0
+        self._top2_ws = None
+
+    @torch.no_grad()
+    def capture_graphs(
+        self,
+        buckets: Sequence[int],
+        *,
+        max_burst_steps: int = 8,
+    ) -> list[int]:
+        """Captures draft backbone, greedy tail, verify forward, and epilogue CUDA graphs."""
+        device = self.draft_kv_pool.device
+        if device.type != "cuda":
+            return []
+        dcfg = getattr(self.draft_model, "config", None)
+        tcfg = getattr(self.target_model, "config", None)
+        if (
+            dcfg is None
+            or tcfg is None
+            or int(getattr(dcfg, "head_dim", 0)) != 128
+            or self.draft_kv_pool.kv_cache.dtype != torch.bfloat16
+            or not bool(getattr(self.target_model, "_weights_loaded", False))
+            or not callable(getattr(self.target_model, "forward_step_verify_graph", None))
+            or not self._kv_store_supports_device_args
+            or not callable(getattr(self.target_attention, "prepare_verify_device", None))
+        ):
+            return []
+
+        max_pool_batch = int(getattr(self.target_kv_pool, "max_batch", 1))
+        valid_buckets = sorted({int(b) for b in buckets if 1 <= int(b) <= max_pool_batch})
+        if not valid_buckets:
+            return []
+        max_bs = max(valid_buckets)
+        width = self.verify_width
+        gamma = self._gamma
+        hidden_size = int(dcfg.hidden_size)
+        vocab_size = int(tcfg.vocab_size)
+        aux_dim = len(self.target_layer_ids) * hidden_size
+        max_rows = max_bs * width
+
+        self.close_graphs()
+        if hasattr(self.target_model, "allocate_scratch"):
+            self.target_model.allocate_scratch(max_rows)
+        page_table = self.target_kv_pool.page_table_gpu
+        max_pages_per_req = int(page_table.shape[1])
+        self.target_kv_store.metadata.ensure_capacity(
+            max_bs, max_bs * max_pages_per_req + 1, max_rows + 1, device
+        )
+
+        bufs = {
+            "ctx": torch.zeros(max_bs, dtype=torch.int64, device=device),
+            "anchor": torch.zeros(max_bs, dtype=torch.int64, device=device),
+            "draft_hidden": torch.zeros(
+                (max_bs, gamma, hidden_size), dtype=torch.bfloat16, device=device
+            ),
+            "base_logits": torch.zeros(
+                (max_bs, gamma, vocab_size), dtype=torch.bfloat16, device=device
+            ),
+            "draft_tokens": torch.zeros((max_bs, gamma), dtype=torch.int64, device=device),
+            "conf": torch.zeros((max_bs, gamma), dtype=torch.float32, device=device),
+            "verify_ids": torch.zeros(max_rows, dtype=torch.int64, device=device),
+            "verify_vl": torch.zeros(max_bs, dtype=torch.int32, device=device),
+            "verify_logits": torch.zeros(
+                (max_rows, vocab_size), dtype=torch.bfloat16, device=device
+            ),
+            "verify_aux": torch.zeros(
+                (max_rows, aux_dim), dtype=torch.bfloat16, device=device
+            ),
+            "out_tokens": torch.zeros((max_bs, width), dtype=torch.int64, device=device),
+            "out_counts": torch.zeros(max_bs, dtype=torch.int32, device=device),
+            "eff_counts": torch.zeros(max_bs, dtype=torch.int32, device=device),
+            "out_margins": torch.zeros(max_rows, dtype=torch.float32, device=device),
+            "top2_v1": torch.zeros((max_rows, 64), dtype=torch.float32, device=device),
+            "top2_i1": torch.zeros((max_rows, 64), dtype=torch.int32, device=device),
+            "top2_v2": torch.zeros((max_rows, 64), dtype=torch.float32, device=device),
+            "argmax": torch.zeros(max_rows, dtype=torch.int64, device=device),
+        }
+        self._graph_buffers = bufs
+        self._max_graph_batch = max_bs
+
+        state = self.device_state
+        state.req_slots_buf[:max_bs].copy_(
+            torch.arange(max_bs, dtype=torch.int64, device=device)
+        )
+        state.context_len.zero_()
+        state.anchor.zero_()
+        state.stopped.fill_(1)
+
+        mode = self.verify_mode
+        is_flat = bool(getattr(self.budget_planner, "_flat", False))
+        planner_tiers = getattr(self.budget_planner, "tiers", None)
+        sps_tbl = getattr(self.budget_planner, "sps_table", None)
+        enable_persistent = mode == "compact" and max_bs <= 8 and width <= 8
+        if enable_persistent:
+            self._mapped_ring = DSparkMappedRing(
+                max_steps=max(1, int(max_burst_steps)),
+                max_bs=max_bs,
+                width=width,
+            )
+
+        with torch.cuda.device(device):
+            self._graph_pool = torch.cuda.graph_pool_handle()
+            cap_stream = torch.cuda.Stream(device=device)
+            cap_stream.wait_stream(torch.cuda.current_stream(device=device))
+            try:
+                # Capture descending so shared scratch workspaces (e.g. Markov) stay sized for max_bs.
+                for bs in sorted(valid_buckets, reverse=True):
+                    req_dev = state.req_slots_buf[:bs]
+
+                    def _run_backbone() -> None:
+                        bufs["ctx"][:bs].copy_(state.context_len.index_select(0, req_dev))
+                        bufs["anchor"][:bs].copy_(state.anchor.index_select(0, req_dev))
+                        h = self.draft_model.forward_block_hidden_device(
+                            bufs["anchor"][:bs],
+                            bufs["ctx"][:bs],
+                            req_dev,
+                            page_table,
+                            self.draft_kv_pool,
+                            stopped=state.stopped,
+                        )
+                        bufs["draft_hidden"][:bs].copy_(h)
+                        bufs["base_logits"][:bs].copy_(
+                            self.draft_model.compute_base_logits(h)
+                        )
+
+                    def _run_greedy_tail() -> None:
+                        self.draft_model.sample_markov_greedy(
+                            bufs["anchor"][:bs],
+                            bufs["base_logits"][:bs],
+                            out=bufs["draft_tokens"][:bs],
+                        )
+                        bufs["conf"][:bs].copy_(
+                            self.draft_model.compute_confidence(
+                                bufs["draft_hidden"][:bs],
+                                bufs["anchor"][:bs],
+                                bufs["draft_tokens"][:bs],
+                            )
+                        )
+
+                    with torch.cuda.stream(cap_stream):
+                        for _ in range(2):
+                            _run_backbone()
+                            _run_greedy_tail()
+                    cap_stream.synchronize()
+
+                    g_bb = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_bb, pool=self._graph_pool, stream=cap_stream):
+                        _run_backbone()
+                    cap_stream.synchronize()
+                    self._draft_backbone_graphs[bs] = g_bb
+
+                    g_gt = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_gt, pool=self._graph_pool, stream=cap_stream):
+                        _run_greedy_tail()
+                    cap_stream.synchronize()
+                    self._draft_greedy_tail_graphs[bs] = g_gt
+
+                    if mode == "cap-accept" or is_flat:
+                        tiers = (bs * width,)
+                    elif bs == 1 and width == 8:
+                        tiers = (1, 2, 4, 6, 8)
+                    else:
+                        tiers = tuple(
+                            sorted({bs, max(bs, (bs * width) // 2), bs * width})
+                        )
+                    if planner_tiers:
+                        extra = [
+                            int(t) for t in planner_tiers if bs <= int(t) <= bs * width
+                        ]
+                        tiers = tuple(sorted(set(tiers) | set(extra)))
+
+                    if enable_persistent:
+                        g_p_draft = torch.cuda.CUDAGraph(keep_graph=True)
+                        with torch.cuda.graph(
+                            g_p_draft, pool=self._graph_pool, stream=cap_stream
+                        ):
+                            _run_backbone()
+                            _run_greedy_tail()
+                        cap_stream.synchronize()
+                        self._persistent_child_graphs.append(g_p_draft)
+                        if sps_tbl is not None and not sps_tbl.is_flat:
+                            p_tiers = tiers
+                            p_sps = tuple(float(sps_tbl.lookup(t)) for t in p_tiers)
+                            force_idx = -1
+                        else:
+                            p_tiers = (bs * width,)
+                            p_sps = (1.0,)
+                            force_idx = 0
+                        p_tier_set = set(p_tiers)
+                        branch_by_tier: dict[int, torch.cuda.CUDAGraph] = {}
+                    else:
+                        g_p_draft = None
+                        p_tiers = ()
+                        p_sps = ()
+                        force_idx = 0
+                        p_tier_set = set()
+                        branch_by_tier = {}
+
+                    for total_rows in tiers:
+                        is_compact_sub = mode == "compact" and total_rows < bs * width
+                        use_vl = is_compact_sub or mode == "cap-accept"
+
+                        def _run_verify_fwd() -> None:
+                            if is_compact_sub:
+                                bufs["verify_vl"][:bs].copy_(
+                                    allocate_verify_lens(
+                                        bufs["conf"][:bs], total_rows, width=width
+                                    )
+                                )
+                            else:
+                                bufs["verify_vl"][:bs].fill_(width)
+                            if is_compact_sub:
+                                self.target_kv_store.prepare_verify_device_packed(
+                                    None,
+                                    self.target_kv_pool,
+                                    bufs["ctx"][:bs],
+                                    bufs["verify_vl"][:bs],
+                                    total_rows,
+                                    width=width,
+                                    req_slots_gpu=req_dev,
+                                    stopped_gpu=state.stopped,
+                                    anchors_gpu=bufs["anchor"][:bs],
+                                    draft_tokens_gpu=bufs["draft_tokens"][:bs],
+                                    verify_ids_out=bufs["verify_ids"][:total_rows],
+                                )
+                            else:
+                                self.target_kv_store.prepare_verify_device(
+                                    None,
+                                    self.target_kv_pool,
+                                    bufs["ctx"][:bs],
+                                    q_len=width,
+                                    req_slots_gpu=req_dev,
+                                    stopped_gpu=state.stopped,
+                                    anchors_gpu=bufs["anchor"][:bs],
+                                    draft_tokens_gpu=bufs["draft_tokens"][:bs],
+                                    verify_ids_out=bufs["verify_ids"][: bs * width],
+                                )
+                            self.target_attention.prepare_verify_device(
+                                bs, max_q_len=width
+                            )
+                            self.target_model.forward_step_verify_graph(
+                                bs,
+                                total_rows,
+                                bufs["verify_ids"],
+                                bufs["verify_logits"],
+                                bufs["verify_aux"],
+                                self.target_kv_pool,
+                                self.target_attention,
+                                self.target_kv_store,
+                                self.target_layer_ids,
+                            )
+
+                        def _run_verify_epi() -> None:
+                            qo_ptr = (
+                                self.target_kv_store.metadata.qo_indptr_gpu[: bs + 1]
+                                if mode == "compact"
+                                else None
+                            )
+                            vl_ptr = bufs["verify_vl"][:bs] if use_vl else None
+                            dspark_greedy_accept_truncate(
+                                bufs["verify_logits"][:total_rows],
+                                bufs["draft_tokens"][:bs],
+                                req_dev,
+                                state.context_len,
+                                state.anchor,
+                                bufs["out_tokens"][:bs],
+                                bufs["out_counts"][:bs],
+                                bufs["eff_counts"][:bs],
+                                bufs["out_margins"][:total_rows],
+                                bufs["top2_v1"][:total_rows],
+                                bufs["top2_i1"][:total_rows],
+                                bufs["top2_v2"][:total_rows],
+                                bufs["argmax"][:total_rows],
+                                qo_indptr=qo_ptr,
+                                verify_lens=vl_ptr,
+                                max_committed_len=state.max_committed_len,
+                                ignore_eos=state.ignore_eos,
+                                eos_ids=self._eos_ids_gpu,
+                                num_eos=self._num_eos,
+                                stopped=state.stopped,
+                                update_state=True,
+                            )
+                            last_kw = (
+                                {"last_only": True}
+                                if self.draft_kv_update == "last"
+                                else {}
+                            )
+                            if mode == "compact":
+                                self.draft_model.write_context_kv_device_packed(
+                                    bufs["verify_aux"][:total_rows],
+                                    self.target_kv_store.metadata.qo_indptr_gpu[
+                                        : bs + 1
+                                    ],
+                                    bufs["ctx"][:bs],
+                                    bufs["eff_counts"][:bs],
+                                    req_dev,
+                                    page_table,
+                                    self.draft_kv_pool,
+                                    width=width,
+                                    **last_kw,
+                                )
+                            else:
+                                self.draft_model.write_context_kv_device(
+                                    bufs["verify_aux"][:total_rows],
+                                    bufs["ctx"][:bs],
+                                    bufs["eff_counts"][:bs],
+                                    req_dev,
+                                    page_table,
+                                    self.draft_kv_pool,
+                                    **last_kw,
+                                )
+
+                        with torch.cuda.stream(cap_stream):
+                            for _ in range(2):
+                                _run_verify_fwd()
+                                _run_verify_epi()
+                        cap_stream.synchronize()
+
+                        g_vf = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(
+                            g_vf, pool=self._graph_pool, stream=cap_stream
+                        ):
+                            _run_verify_fwd()
+                        cap_stream.synchronize()
+                        self._verify_forward_graphs[(bs, total_rows, mode)] = g_vf
+
+                        g_ve = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(
+                            g_ve, pool=self._graph_pool, stream=cap_stream
+                        ):
+                            _run_verify_epi()
+                        cap_stream.synchronize()
+                        self._verify_greedy_epilogue_graphs[(bs, total_rows, mode)] = (
+                            g_ve
+                        )
+                        if enable_persistent and total_rows in p_tier_set:
+                            g_p_branch = torch.cuda.CUDAGraph(keep_graph=True)
+                            with torch.cuda.graph(
+                                g_p_branch, pool=self._graph_pool, stream=cap_stream
+                            ):
+                                _run_verify_fwd()
+                                _run_verify_epi()
+                            cap_stream.synchronize()
+                            self._persistent_child_graphs.append(g_p_branch)
+                            branch_by_tier[total_rows] = g_p_branch
+
+                    if enable_persistent and g_p_draft is not None:
+                        assert self._mapped_ring is not None
+                        ctrl = {
+                            "tiers": torch.tensor(p_tiers, dtype=torch.int32, device=device),
+                            "tier_sps": torch.tensor(p_sps, dtype=torch.float32, device=device),
+                            "force_tier": torch.tensor([force_idx], dtype=torch.int32, device=device),
+                            "sel_tier": torch.zeros(1, dtype=torch.int32, device=device),
+                            "alloc_tokens": torch.zeros(bs, dtype=torch.int64, device=device),
+                            "step_idx": torch.zeros(1, dtype=torch.int32, device=device),
+                            "max_steps": torch.zeros(1, dtype=torch.int32, device=device),
+                        }
+                        self._persistent_ctrl[bs] = ctrl
+                        self._persistent_graphs[bs] = DSparkPersistentGraph(
+                            g_draft_raw=g_p_draft.raw_cuda_graph(),
+                            g_branch_raws=[
+                                branch_by_tier[t].raw_cuda_graph() for t in p_tiers
+                            ],
+                            conf=bufs["conf"][:bs],
+                            req_slots=state.req_slots_buf,
+                            stopped=state.stopped,
+                            tiers=ctrl["tiers"],
+                            tier_sps=ctrl["tier_sps"],
+                            force_tier_idx=ctrl["force_tier"],
+                            selected_tier_out=ctrl["sel_tier"],
+                            out_tokens=bufs["out_tokens"][:bs],
+                            raw_counts=bufs["out_counts"][:bs],
+                            eff_counts=bufs["eff_counts"][:bs],
+                            verify_lens=bufs["verify_vl"][:bs],
+                            out_margins=bufs["out_margins"],
+                            context_len=state.context_len,
+                            alloc_tokens=ctrl["alloc_tokens"],
+                            step_idx_dev=ctrl["step_idx"],
+                            max_steps_dev=ctrl["max_steps"],
+                            ring_dev_ptr=self._mapped_ring.dev_ptr,
+                            bs=bs,
+                            gamma=gamma,
+                            width=width,
+                            stream=cap_stream,
+                        )
+            finally:
+                torch.cuda.current_stream(device=device).wait_stream(cap_stream)
+                state.stopped.zero_()
+                state.context_len.zero_()
+                state.anchor.zero_()
+                state.req_slots_buf.zero_()
+                if hasattr(self.target_kv_store, "_prepared_key"):
+                    self.target_kv_store._prepared_key = None
+        return valid_buckets
 
     def plan_budget(self, plan_view: PlanView) -> int:
         """Returns the CPU total verify-row budget from stored history."""
@@ -707,6 +1557,278 @@ class DSparkRunner:
             self.draft_kv_pool,
         )
 
+    def _ensure_top2_ws(
+        self, rows: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ws = self._top2_ws
+        if ws is None or ws[0] < rows or ws[1].device != device:
+            ws = (
+                rows,
+                torch.empty((rows, 64), dtype=torch.float32, device=device),
+                torch.empty((rows, 64), dtype=torch.int32, device=device),
+                torch.empty((rows, 64), dtype=torch.float32, device=device),
+                torch.empty((rows,), dtype=torch.int64, device=device),
+            )
+            self._top2_ws = ws
+        return ws[1][:rows], ws[2][:rows], ws[3][:rows], ws[4][:rows]
+
+    def _sampling_params(
+        self, req_slots: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        st = self.device_state
+        return (
+            st.temperatures.index_select(0, req_slots),
+            st.top_ks.index_select(0, req_slots),
+            st.top_ps.index_select(0, req_slots),
+            st.seeds.index_select(0, req_slots),
+        )
+
+    def _eager_verify_forward(
+        self,
+        plan_view: PlanView,
+        anchors_dev: torch.Tensor,
+        draft_tokens: torch.Tensor,
+        req_dev: torch.Tensor,
+        ctx_dev: torch.Tensor,
+        vl_buf: torch.Tensor | None,
+        *,
+        mode: str,
+        is_compact_sub: bool,
+        batch: int,
+        width: int,
+        total_rows: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        device = draft_tokens.device
+        attn_prepare = getattr(self.target_attention, "prepare_verify_device", None)
+        if attn_prepare is None:
+            raise ValueError(
+                "DSpark overlap requires attention adapter with device metadata support"
+            )
+        qo_indptr: torch.Tensor | None = None
+        if is_compact_sub:
+            assert vl_buf is not None
+            qo_indptr = torch.zeros(batch + 1, dtype=torch.int32, device=device)
+            qo_indptr[1:].copy_(torch.cumsum(vl_buf, dim=0, dtype=torch.int32))
+            draft_long = draft_tokens.to(device=device, dtype=torch.long)
+            anchors_long = anchors_dev.to(device=device, dtype=torch.long)
+            verify_ids_grid = torch.cat([anchors_long[:, None], draft_long], dim=1)
+            cols = torch.arange(width, dtype=torch.long, device=device)[None, :]
+            valid = cols < vl_buf.to(torch.long)[:, None]
+            dest_grid = qo_indptr[:batch].to(torch.long)[:, None] + cols
+            packed_tokens = torch.zeros(total_rows + 1, dtype=torch.long, device=device)
+            dest = torch.where(valid, dest_grid, torch.full_like(dest_grid, total_rows))
+            packed_tokens.index_copy_(0, dest.reshape(-1), verify_ids_grid.reshape(-1))
+            kv_prepare_packed = getattr(
+                self.target_kv_store, "prepare_verify_device_packed", None
+            )
+            if kv_prepare_packed is None:
+                raise ValueError(
+                    "target_kv_store does not support prepare_verify_device_packed"
+                )
+            if self._kv_store_supports_device_args:
+                kv_prepare_packed(
+                    plan_view,
+                    self.target_kv_pool,
+                    ctx_dev,
+                    vl_buf,
+                    total_rows,
+                    req_slots_gpu=req_dev,
+                    stopped_gpu=self.device_state.stopped,
+                )
+            else:
+                kv_prepare_packed(
+                    plan_view, self.target_kv_pool, ctx_dev, vl_buf, total_rows
+                )
+            verify_input = packed_tokens[:total_rows]
+        else:
+            verify_input = torch.cat(
+                [anchors_dev[:, None], draft_tokens.to(device=device, dtype=torch.long)],
+                dim=1,
+            ).reshape(-1)
+            kv_prepare = getattr(self.target_kv_store, "prepare_verify_device", None)
+            if kv_prepare is None:
+                raise ValueError(
+                    "target_kv_store does not support prepare_verify_device"
+                )
+            if self._kv_store_supports_device_args:
+                kv_prepare(
+                    plan_view,
+                    self.target_kv_pool,
+                    ctx_dev,
+                    q_len=width,
+                    req_slots_gpu=req_dev,
+                    stopped_gpu=self.device_state.stopped,
+                )
+            else:
+                kv_prepare(plan_view, self.target_kv_pool, ctx_dev, q_len=width)
+        attn_prepare(batch, max_q_len=width)
+        logits, aux_hidden = self.target_model.forward_step_with_hidden(
+            plan_view,
+            self.target_kv_pool,
+            self.target_attention,
+            self.target_kv_store,
+            self.target_layer_ids,
+            input_ids=verify_input,
+            return_all_logits=True,
+        )
+        if int(logits.shape[0]) != total_rows or int(aux_hidden.shape[0]) != total_rows:
+            raise ValueError(
+                f"target outputs rows ({int(logits.shape[0])}, {int(aux_hidden.shape[0])}) "
+                f"!= expected {total_rows}"
+            )
+        return logits, aux_hidden, qo_indptr
+
+    def _finish_verify_eager(
+        self,
+        *,
+        all_greedy: bool,
+        draft_tokens: torch.Tensor,
+        draft_probs: torch.Tensor | None,
+        logits: torch.Tensor,
+        aux_hidden: torch.Tensor,
+        qo_indptr: torch.Tensor | None,
+        vl_buf: torch.Tensor | None,
+        is_compact_sub: bool,
+        has_budget: bool,
+        mode: str,
+        req_dev: torch.Tensor,
+        ctx_dev: torch.Tensor,
+        out_tokens: torch.Tensor,
+        out_counts: torch.Tensor,
+        margin_buf: torch.Tensor,
+        defer_injection: bool,
+        batch: int,
+        width: int,
+    ) -> None:
+        state = self.device_state
+        total_rows = int(logits.shape[0])
+        if (
+            all_greedy
+            and logits.is_cuda
+            and logits.dtype == torch.bfloat16
+            and batch <= 128
+        ):
+            v1, i1, v2, argmax_ws = self._ensure_top2_ws(total_rows, logits.device)
+            vl_arg = (
+                vl_buf
+                if (has_budget and (is_compact_sub or mode == "cap-accept"))
+                else None
+            )
+            dspark_greedy_accept_truncate(
+                logits,
+                draft_tokens.to(device=logits.device, dtype=torch.long),
+                req_dev,
+                state.context_len,
+                state.anchor,
+                out_tokens,
+                out_counts,
+                state.effective_counts[:batch],
+                margin_buf,
+                v1,
+                i1,
+                v2,
+                argmax_ws,
+                qo_indptr=qo_indptr,
+                verify_lens=vl_arg,
+                max_committed_len=state.max_committed_len,
+                ignore_eos=state.ignore_eos,
+                eos_ids=self._eos_ids_gpu,
+                num_eos=self._num_eos,
+                stopped=state.stopped,
+                update_state=not defer_injection,
+            )
+            eff_counts = state.effective_counts[:batch]
+        else:
+            if all_greedy:
+                if is_compact_sub:
+                    assert qo_indptr is not None and vl_buf is not None
+                    tokens, counts = greedy_accept_tokens_packed_gpu(
+                        draft_tokens, logits, qo_indptr, vl_buf
+                    )
+                elif has_budget and mode == "cap-accept":
+                    assert vl_buf is not None
+                    tokens, counts = greedy_accept_tokens_capped_gpu(
+                        draft_tokens, logits.reshape(batch, width, -1), vl_buf
+                    )
+                else:
+                    tokens, counts = greedy_accept_tokens_gpu(
+                        draft_tokens, logits.reshape(batch, width, -1)
+                    )
+            else:
+                assert draft_probs is not None
+                temps, tks, tps, sds = self._sampling_params(req_dev)
+                if is_compact_sub:
+                    assert qo_indptr is not None and vl_buf is not None
+                    tokens, counts = stochastic_accept_tokens_packed_gpu(
+                        draft_tokens,
+                        draft_probs,
+                        logits,
+                        qo_indptr,
+                        vl_buf,
+                        temperatures=temps,
+                        top_ks=tks,
+                        top_ps=tps,
+                        seeds=sds,
+                        offsets=ctx_dev,
+                    )
+                else:
+                    vl_arg = (
+                        vl_buf
+                        if (has_budget and mode == "cap-accept")
+                        else None
+                    )
+                    tokens, counts = stochastic_accept_tokens_gpu(
+                        draft_tokens,
+                        draft_probs,
+                        logits.reshape(batch, width, -1),
+                        temperatures=temps,
+                        top_ks=tks,
+                        top_ps=tps,
+                        seeds=sds,
+                        offsets=ctx_dev,
+                        verify_lens=vl_arg,
+                    )
+            out_tokens.copy_(tokens)
+            out_counts.copy_(counts)
+            margin_buf.copy_(verify_logit_margins(logits))
+            if defer_injection:
+                return
+            eff_counts = _apply_gpu_truncation_torch(
+                out_tokens,
+                out_counts,
+                req_dev,
+                state,
+                self._eos_ids_gpu,
+                update_state=True,
+            )
+
+        if not defer_injection:
+            page_table = self.target_kv_pool.page_table_gpu
+            last_kw = {"last_only": True} if self.draft_kv_update == "last" else {}
+            if is_compact_sub:
+                assert qo_indptr is not None
+                self.draft_model.write_context_kv_device_packed(
+                    aux_hidden,
+                    qo_indptr,
+                    ctx_dev,
+                    eff_counts,
+                    req_dev,
+                    page_table,
+                    self.draft_kv_pool,
+                    width=width,
+                    **last_kw,
+                )
+            else:
+                self.draft_model.write_context_kv_device(
+                    aux_hidden,
+                    ctx_dev,
+                    eff_counts,
+                    req_dev,
+                    page_table,
+                    self.draft_kv_pool,
+                    **last_kw,
+                )
+
     @torch.no_grad()
     def decode_step(
         self,
@@ -737,8 +1859,10 @@ class DSparkRunner:
         )
         context_lens_cpu = plan_view.seq_lens.to(torch.long) - width
         context_lens = context_lens_cpu.to(device=device)
+        req_slots_list = _cpu_int_list(plan_view.req_slots)
         req_slots = plan_view.req_slots.to(device=device, dtype=torch.long)
         page_table = self.target_kv_pool.page_table_gpu
+        all_greedy = self._is_batch_greedy(req_slots_list)
 
         hidden = self.draft_model.forward_block_hidden(
             anchors,
@@ -748,7 +1872,20 @@ class DSparkRunner:
             self.draft_kv_pool,
         )
         base_logits = self.draft_model.compute_base_logits(hidden)
-        draft_tokens = self.draft_model.sample_markov_greedy(anchors, base_logits)
+        draft_probs: torch.Tensor | None = None
+        if all_greedy:
+            draft_tokens = self.draft_model.sample_markov_greedy(anchors, base_logits)
+        else:
+            temps, tks, tps, sds = self._sampling_params(req_slots)
+            draft_tokens, draft_probs = self.draft_model.sample_markov_stochastic(
+                anchors,
+                base_logits,
+                temperatures=temps,
+                top_ks=tks,
+                top_ps=tps,
+                seeds=sds,
+                offsets=context_lens,
+            )
         if int(draft_tokens.shape[0]) != batch or int(draft_tokens.shape[1]) != gamma:
             raise ValueError(
                 f"draft_tokens must have shape [{batch}, {gamma}], got "
@@ -774,23 +1911,43 @@ class DSparkRunner:
                 f"num_requests*verify_width {batch * width}"
             )
         target_logits = logits.reshape(batch, width, -1)
-        counts, bonus = greedy_accept(draft_tokens, target_logits)
-        blocks = finalize_tokens(
-            draft_tokens.tolist(),
-            counts.tolist(),
-            bonus.tolist(),
-            remaining_new_tokens,
-            self.eos_token_ids,
-            ignore_eos=ignore_eos,
-        )
+        if all_greedy:
+            counts, bonus = greedy_accept(draft_tokens, target_logits)
+            blocks = finalize_tokens(
+                draft_tokens.tolist(),
+                counts.tolist(),
+                bonus.tolist(),
+                remaining_new_tokens,
+                self.eos_token_ids,
+                ignore_eos=ignore_eos,
+            )
+        else:
+            assert draft_probs is not None
+            temps, tks, tps, sds = self._sampling_params(req_slots)
+            tokens, counts = stochastic_accept_tokens_gpu(
+                draft_tokens,
+                draft_probs,
+                target_logits,
+                temperatures=temps,
+                top_ks=tks,
+                top_ps=tps,
+                seeds=sds,
+                offsets=context_lens,
+            )
+            blocks = finalize_emitted_tokens(
+                tokens.tolist(),
+                counts.tolist(),
+                remaining_new_tokens,
+                self.eos_token_ids,
+                ignore_eos=ignore_eos,
+            )
 
-        # ponytail: eager host readback and row gather in Phase 1; Phase 2 keeps
-        # acceptance and committed KV injection on GPU buffers.
+        # ponytail: eager host readback and row gather in Phase 1; overlap/device path
+        # keeps acceptance and committed KV injection on GPU buffers.
         row_indices: list[int] = []
         positions: list[int] = []
         inject_slots: list[int] = []
         context_lens_list = context_lens_cpu.tolist()
-        req_slots_list = plan_view.req_slots.tolist()
         # Inject every committed target row, including stopped requests, so prefix-cache
         # reuse never observes stale draft context KV.
         for i, block in enumerate(blocks):
@@ -798,10 +1955,15 @@ class DSparkRunner:
             if n == 0:
                 continue
             row_base = i * width
-            row_indices.extend(range(row_base, row_base + n))
             start = int(context_lens_list[i])
-            positions.extend(range(start, start + n))
-            inject_slots.extend([int(req_slots_list[i])] * n)
+            if self.draft_kv_update == "last":
+                row_indices.append(row_base + n - 1)
+                positions.append(start + n - 1)
+                inject_slots.append(int(req_slots_list[i]))
+            else:
+                row_indices.extend(range(row_base, row_base + n))
+                positions.extend(range(start, start + n))
+                inject_slots.extend([int(req_slots_list[i])] * n)
         if row_indices:
             gather = torch.tensor(
                 row_indices, dtype=torch.long, device=aux_hidden.device
@@ -815,7 +1977,6 @@ class DSparkRunner:
             )
         return blocks
 
-
     @torch.no_grad()
     def launch_decode_device(
         self,
@@ -827,14 +1988,7 @@ class DSparkRunner:
         verify_mode: str | None = None,
         defer_injection: bool = False,
     ) -> DeviceStepHandle:
-        """Launches draft + verify + KV injection on the current stream without host sync.
-
-        ``defer_injection`` skips draft-KV injection and device-state advance so the
-        synchronous path can inject only CPU-finalized committed rows (the next
-        sync launch reinitializes device state from the plan).
-        """
-        # ponytail: eager device launch; Phase 4 graph buckets can wrap this once metadata is
-        # graph-safe (Phase 3 dynamic verify_lens stays GPU-generated).
+        """Launches draft + verify + KV injection on the current stream without host sync."""
         if buf_idx not in (0, 1):
             raise ValueError(f"buf_idx must be 0 or 1, got {buf_idx}")
         if verify_mode is not None and verify_mode not in {"cap-accept", "compact"}:
@@ -886,8 +2040,11 @@ class DSparkRunner:
                 verify_lens=state.out_verify_lens[buf_idx][:0],
                 verify_rows=0,
             )
+
         req_dev = state.req_slots_buf[:batch]
         req_dev.copy_(req_slots_cpu, non_blocking=True)
+        req_slots_list = _cpu_int_list(req_slots_cpu)
+        all_greedy = self._is_batch_greedy(req_slots_list)
 
         if initial_state:
             seq_lens_cpu = plan_view.seq_lens.reshape(-1)
@@ -908,248 +2065,337 @@ class DSparkRunner:
             anchors_dev = state.tmp_tokens[: batch * width].view(batch, width)[:, 0]
             state.context_len.index_copy_(0, req_dev, ctx_dev)
             state.anchor.index_copy_(0, req_dev, anchors_dev)
+            state.stopped.index_fill_(0, req_dev, 0)
         else:
             ctx_dev = state.context_len.index_select(0, req_dev)
             anchors_dev = state.anchor.index_select(0, req_dev)
 
-        page_table = self.target_kv_pool.page_table_gpu
-        hidden = self.draft_model.forward_block_hidden_device(
-            anchors_dev,
-            ctx_dev,
-            req_dev,
-            page_table,
-            self.draft_kv_pool,
+        mode = self.verify_mode if verify_mode is None else verify_mode
+        has_budget = total_budget is not None
+        bounded_budget = (
+            batch * width
+            if not has_budget
+            else min(max(int(total_budget), batch), batch * width)
         )
+        is_compact_sub = has_budget and mode == "compact" and bounded_budget < batch * width
+        target_rows = bounded_budget if (has_budget and mode == "compact") else (batch * width)
+        margin_buf = state.out_margins[buf_idx][:target_rows]
+        conf_buf = state.out_confidence[buf_idx][:batch] if has_budget else None
+        vl_buf = state.out_verify_lens[buf_idx][:batch] if has_budget else None
+
+        bufs = self._graph_buffers
+        if batch in self._draft_backbone_graphs:
+            self._draft_backbone_graphs[batch].replay()
+            ctx_dev = bufs["ctx"][:batch]
+            anchors_dev = bufs["anchor"][:batch]
+            hidden = bufs["draft_hidden"][:batch]
+            graph_mode = mode if has_budget else self.verify_mode
+            vkey = (batch, target_rows, graph_mode)
+            draft_probs: torch.Tensor | None = None
+
+            if all_greedy:
+                self._draft_greedy_tail_graphs[batch].replay()
+                draft_tokens = bufs["draft_tokens"][:batch]
+                if conf_buf is not None:
+                    conf_buf.copy_(bufs["conf"][:batch])
+                if vkey in self._verify_forward_graphs:
+                    self._verify_forward_graphs[vkey].replay()
+                    if graph_mode == "cap-accept":
+                        if has_budget and bounded_budget < batch * width:
+                            bufs["verify_vl"][:batch].copy_(
+                                allocate_verify_lens(
+                                    bufs["conf"][:batch], bounded_budget, width=width
+                                )
+                            )
+                        else:
+                            bufs["verify_vl"][:batch].fill_(width)
+                    if vl_buf is not None:
+                        vl_buf.copy_(bufs["verify_vl"][:batch])
+
+                    if not defer_injection:
+                        self._verify_greedy_epilogue_graphs[vkey].replay()
+                        out_tokens.copy_(bufs["out_tokens"][:batch])
+                        out_counts.copy_(bufs["out_counts"][:batch])
+                        margin_buf.copy_(bufs["out_margins"][:target_rows])
+                        return DeviceStepHandle(
+                            step_id=int(plan_view.step_id),
+                            req_slots=req_slots_list,
+                            req_gens=req_gens,
+                            req_ids=req_ids,
+                            buf_idx=buf_idx,
+                            tokens=out_tokens,
+                            counts=out_counts,
+                            confidence=conf_buf,
+                            verify_lens=vl_buf,
+                            verify_rows=(target_rows if has_budget else None),
+                            margins=margin_buf,
+                        )
+
+                    logits = bufs["verify_logits"][:target_rows]
+                    aux_hidden = bufs["verify_aux"][:target_rows]
+                    qo_ptr = (
+                        self.target_kv_store.metadata.qo_indptr_gpu[: batch + 1]
+                        if graph_mode == "compact"
+                        else None
+                    )
+                    self._finish_verify_eager(
+                        all_greedy=True,
+                        draft_tokens=draft_tokens,
+                        draft_probs=None,
+                        logits=logits,
+                        aux_hidden=aux_hidden,
+                        qo_indptr=qo_ptr,
+                        vl_buf=bufs["verify_vl"][:batch],
+                        is_compact_sub=(graph_mode == "compact" and target_rows < batch * width),
+                        has_budget=has_budget,
+                        mode=graph_mode,
+                        req_dev=req_dev,
+                        ctx_dev=ctx_dev,
+                        out_tokens=out_tokens,
+                        out_counts=out_counts,
+                        margin_buf=margin_buf,
+                        defer_injection=True,
+                        batch=batch,
+                        width=width,
+                    )
+                    return DeviceStepHandle(
+                        step_id=int(plan_view.step_id),
+                        req_slots=req_slots_list,
+                        req_gens=req_gens,
+                        req_ids=req_ids,
+                        buf_idx=buf_idx,
+                        tokens=out_tokens,
+                        counts=out_counts,
+                        confidence=conf_buf,
+                        verify_lens=vl_buf,
+                        verify_rows=(target_rows if has_budget else None),
+                        margins=margin_buf,
+                        aux_hidden=aux_hidden,
+                        qo_indptr=(qo_ptr if has_budget and graph_mode == "compact" else None),
+                    )
+            else:
+                temps, tks, tps, sds = self._sampling_params(req_dev)
+                draft_tokens, draft_probs = self.draft_model.sample_markov_stochastic(
+                    anchors_dev,
+                    bufs["base_logits"][:batch],
+                    temperatures=temps,
+                    top_ks=tks,
+                    top_ps=tps,
+                    seeds=sds,
+                    offsets=ctx_dev,
+                )
+                bufs["draft_tokens"][:batch].copy_(draft_tokens)
+                if has_budget:
+                    bufs["conf"][:batch].copy_(
+                        self.draft_model.compute_confidence(
+                            hidden, anchors_dev, bufs["draft_tokens"][:batch]
+                        )
+                    )
+                    assert conf_buf is not None
+                    conf_buf.copy_(bufs["conf"][:batch])
+
+                if vkey in self._verify_forward_graphs:
+                    self._verify_forward_graphs[vkey].replay()
+                    if graph_mode == "cap-accept":
+                        if has_budget and bounded_budget < batch * width:
+                            bufs["verify_vl"][:batch].copy_(
+                                allocate_verify_lens(
+                                    bufs["conf"][:batch], bounded_budget, width=width
+                                )
+                            )
+                        else:
+                            bufs["verify_vl"][:batch].fill_(width)
+                    if vl_buf is not None:
+                        vl_buf.copy_(bufs["verify_vl"][:batch])
+                    logits = bufs["verify_logits"][:target_rows]
+                    aux_hidden = bufs["verify_aux"][:target_rows]
+                    qo_ptr = (
+                        self.target_kv_store.metadata.qo_indptr_gpu[: batch + 1]
+                        if graph_mode == "compact" and target_rows < batch * width
+                        else None
+                    )
+                    self._finish_verify_eager(
+                        all_greedy=False,
+                        draft_tokens=bufs["draft_tokens"][:batch],
+                        draft_probs=draft_probs,
+                        logits=logits,
+                        aux_hidden=aux_hidden,
+                        qo_indptr=qo_ptr,
+                        vl_buf=bufs["verify_vl"][:batch],
+                        is_compact_sub=(graph_mode == "compact" and target_rows < batch * width),
+                        has_budget=has_budget,
+                        mode=graph_mode,
+                        req_dev=req_dev,
+                        ctx_dev=ctx_dev,
+                        out_tokens=out_tokens,
+                        out_counts=out_counts,
+                        margin_buf=margin_buf,
+                        defer_injection=defer_injection,
+                        batch=batch,
+                        width=width,
+                    )
+                    return DeviceStepHandle(
+                        step_id=int(plan_view.step_id),
+                        req_slots=req_slots_list,
+                        req_gens=req_gens,
+                        req_ids=req_ids,
+                        buf_idx=buf_idx,
+                        tokens=out_tokens,
+                        counts=out_counts,
+                        confidence=conf_buf,
+                        verify_lens=vl_buf,
+                        verify_rows=(target_rows if has_budget else None),
+                        margins=margin_buf,
+                        aux_hidden=aux_hidden if defer_injection else None,
+                        qo_indptr=(
+                            qo_ptr if defer_injection and has_budget and graph_mode == "compact" else None
+                        ),
+                    )
+
+            # Un-captured verify shape (e.g. non-tier FixedBudgetPlanner): fall through to eager verify.
+            if vl_buf is not None:
+                if bounded_budget < batch * width or mode == "cap-accept":
+                    vl_buf.copy_(
+                        allocate_verify_lens(
+                            bufs["conf"][:batch], bounded_budget, width=width
+                        )
+                    )
+                else:
+                    vl_buf.fill_(width)
+            if has_budget and mode == "compact" and not is_compact_sub:
+                pass
+            logits, aux_hidden, qo_indptr = self._eager_verify_forward(
+                plan_view,
+                anchors_dev,
+                bufs["draft_tokens"][:batch],
+                req_dev,
+                ctx_dev,
+                vl_buf,
+                mode=mode,
+                is_compact_sub=(has_budget and mode == "compact"),
+                batch=batch,
+                width=width,
+                total_rows=target_rows,
+            )
+            self._finish_verify_eager(
+                all_greedy=all_greedy,
+                draft_tokens=bufs["draft_tokens"][:batch],
+                draft_probs=draft_probs,
+                logits=logits,
+                aux_hidden=aux_hidden,
+                qo_indptr=qo_indptr,
+                vl_buf=vl_buf,
+                is_compact_sub=(has_budget and mode == "compact"),
+                has_budget=has_budget,
+                mode=mode,
+                req_dev=req_dev,
+                ctx_dev=ctx_dev,
+                out_tokens=out_tokens,
+                out_counts=out_counts,
+                margin_buf=margin_buf,
+                defer_injection=defer_injection,
+                batch=batch,
+                width=width,
+            )
+            return DeviceStepHandle(
+                step_id=int(plan_view.step_id),
+                req_slots=req_slots_list,
+                req_gens=req_gens,
+                req_ids=req_ids,
+                buf_idx=buf_idx,
+                tokens=out_tokens,
+                counts=out_counts,
+                confidence=conf_buf,
+                verify_lens=vl_buf,
+                verify_rows=(target_rows if has_budget else None),
+                margins=margin_buf,
+                aux_hidden=aux_hidden if defer_injection else None,
+                qo_indptr=(qo_indptr if defer_injection and has_budget and mode == "compact" else None),
+            )
+
+        page_table = self.target_kv_pool.page_table_gpu
+        if self._draft_supports_stopped:
+            hidden = self.draft_model.forward_block_hidden_device(
+                anchors_dev,
+                ctx_dev,
+                req_dev,
+                page_table,
+                self.draft_kv_pool,
+                stopped=state.stopped,
+            )
+        else:
+            hidden = self.draft_model.forward_block_hidden_device(
+                anchors_dev,
+                ctx_dev,
+                req_dev,
+                page_table,
+                self.draft_kv_pool,
+            )
         base_logits = self.draft_model.compute_base_logits(hidden)
-        draft_tokens = self.draft_model.sample_markov_greedy(anchors_dev, base_logits)
+        draft_probs_eager: torch.Tensor | None = None
+        if all_greedy:
+            draft_tokens = self.draft_model.sample_markov_greedy(anchors_dev, base_logits)
+        else:
+            temps, tks, tps, sds = self._sampling_params(req_dev)
+            draft_tokens, draft_probs_eager = self.draft_model.sample_markov_stochastic(
+                anchors_dev,
+                base_logits,
+                temperatures=temps,
+                top_ks=tks,
+                top_ps=tps,
+                seeds=sds,
+                offsets=ctx_dev,
+            )
         if int(draft_tokens.shape[0]) != batch or int(draft_tokens.shape[1]) != gamma:
             raise ValueError(
                 f"draft_tokens must have shape [{batch}, {gamma}], got "
                 f"{tuple(draft_tokens.shape)}"
             )
 
-        if total_budget is None:
-            verify_ids = torch.cat(
-                [anchors_dev[:, None], draft_tokens.to(device=hidden.device, dtype=torch.long)],
-                dim=1,
-            ).reshape(-1)
-            kv_prepare = getattr(self.target_kv_store, "prepare_verify_device", None)
-            if kv_prepare is None:
-                raise ValueError(
-                    "target_kv_store does not support prepare_verify_device"
-                )
-            kv_prepare(plan_view, self.target_kv_pool, ctx_dev, q_len=width)
-            attn_prepare = getattr(self.target_attention, "prepare_verify_device", None)
-            if attn_prepare is None:
-                raise ValueError(
-                    "DSpark overlap requires attention adapter with device metadata support"
-                )
-            attn_prepare(batch, max_q_len=width)
-            logits, aux_hidden = self.target_model.forward_step_with_hidden(
-                plan_view,
-                self.target_kv_pool,
-                self.target_attention,
-                self.target_kv_store,
-                self.target_layer_ids,
-                input_ids=verify_ids,
-                return_all_logits=True,
+        if has_budget:
+            assert conf_buf is not None and vl_buf is not None
+            conf_buf.copy_(
+                self.draft_model.compute_confidence(hidden, anchors_dev, draft_tokens)
             )
-            if int(logits.shape[0]) != batch * width:
-                raise ValueError(
-                    f"target logits rows {int(logits.shape[0])} != "
-                    f"num_requests*verify_width {batch * width}"
-                )
-            target_logits = logits.reshape(batch, width, -1)
-            tokens, counts = greedy_accept_tokens_gpu(draft_tokens, target_logits)
-            out_tokens.copy_(tokens)
-            out_counts.copy_(counts)
-            margins = verify_logit_margins(logits)
-            margin_buf = state.out_margins[buf_idx][: int(margins.shape[0])]
-            margin_buf.copy_(margins)
-            if not defer_injection:
-                self.draft_model.write_context_kv_device(
-                    aux_hidden,
-                    ctx_dev,
-                    counts,
-                    req_dev,
-                    page_table,
-                    self.draft_kv_pool,
-                )
-                counts_long = counts.to(torch.int64)
-                state.context_len.index_add_(0, req_dev, counts_long)
-                row_idx = torch.arange(batch, device=state.context_len.device)
-                new_anchors = tokens[row_idx, counts_long - 1]
-                state.anchor.index_copy_(0, req_dev, new_anchors)
+            vl_buf.copy_(allocate_verify_lens(conf_buf, bounded_budget, width=width))
 
-            return DeviceStepHandle(
-                step_id=int(plan_view.step_id),
-                req_slots=_cpu_int_list(req_slots_cpu),
-                req_gens=req_gens,
-                req_ids=req_ids,
-                buf_idx=buf_idx,
-                tokens=out_tokens,
-                counts=out_counts,
-                margins=margin_buf,
-                aux_hidden=aux_hidden if defer_injection else None,
-            )
-
-        mode = self.verify_mode if verify_mode is None else verify_mode
-        budget = int(total_budget)
-        bounded_budget = min(max(budget, batch), batch * width)
-        confidence_gpu = self.draft_model.compute_confidence(
-            hidden, anchors_dev, draft_tokens
+        eager_compact = has_budget and mode == "compact"
+        logits, aux_hidden, qo_indptr = self._eager_verify_forward(
+            plan_view,
+            anchors_dev,
+            draft_tokens,
+            req_dev,
+            ctx_dev,
+            vl_buf,
+            mode=mode,
+            is_compact_sub=eager_compact,
+            batch=batch,
+            width=width,
+            total_rows=target_rows,
         )
-        verify_lens = allocate_verify_lens(
-            confidence_gpu, bounded_budget, width=width
+        self._finish_verify_eager(
+            all_greedy=all_greedy,
+            draft_tokens=draft_tokens,
+            draft_probs=draft_probs_eager,
+            logits=logits,
+            aux_hidden=aux_hidden,
+            qo_indptr=qo_indptr,
+            vl_buf=vl_buf,
+            is_compact_sub=eager_compact,
+            has_budget=has_budget,
+            mode=mode,
+            req_dev=req_dev,
+            ctx_dev=ctx_dev,
+            out_tokens=out_tokens,
+            out_counts=out_counts,
+            margin_buf=margin_buf,
+            defer_injection=defer_injection,
+            batch=batch,
+            width=width,
         )
-        conf_buf = state.out_confidence[buf_idx][:batch]
-        vl_buf = state.out_verify_lens[buf_idx][:batch]
-        conf_buf.copy_(confidence_gpu)
-        vl_buf.copy_(verify_lens)
-        device = hidden.device
-        attn_prepare = getattr(self.target_attention, "prepare_verify_device", None)
-        if attn_prepare is None:
-            raise ValueError(
-                "DSpark overlap requires attention adapter with device metadata support"
-            )
-        if mode == "compact":
-            total_rows = bounded_budget
-            qo_indptr = torch.zeros(batch + 1, dtype=torch.int32, device=device)
-            qo_indptr[1:].copy_(torch.cumsum(vl_buf, dim=0, dtype=torch.int32))
-            draft_long = draft_tokens.to(device=device, dtype=torch.long)
-            anchors_long = anchors_dev.to(device=device, dtype=torch.long)
-            verify_ids_grid = torch.cat(
-                [anchors_long[:, None], draft_long], dim=1
-            )
-            cols = torch.arange(
-                width, dtype=torch.long, device=device
-            )[None, :]
-            valid = cols < vl_buf.to(torch.long)[:, None]
-            dest_grid = qo_indptr[:batch].to(torch.long)[:, None] + cols
-            packed_tokens = torch.zeros(
-                total_rows + 1, dtype=torch.long, device=device
-            )
-            dest = torch.where(
-                valid,
-                dest_grid,
-                torch.full_like(dest_grid, total_rows),
-            )
-            packed_tokens.index_copy_(
-                0, dest.reshape(-1), verify_ids_grid.reshape(-1)
-            )
-            kv_prepare_packed = getattr(
-                self.target_kv_store, "prepare_verify_device_packed", None
-            )
-            if kv_prepare_packed is None:
-                raise ValueError(
-                    "target_kv_store does not support prepare_verify_device_packed"
-                )
-            kv_prepare_packed(
-                plan_view, self.target_kv_pool, ctx_dev, vl_buf, total_rows
-            )
-            attn_prepare(batch, max_q_len=width)
-            logits, aux_hidden = self.target_model.forward_step_with_hidden(
-                plan_view,
-                self.target_kv_pool,
-                self.target_attention,
-                self.target_kv_store,
-                self.target_layer_ids,
-                input_ids=packed_tokens[:total_rows],
-                return_all_logits=True,
-            )
-            if int(logits.shape[0]) != total_rows:
-                raise ValueError(
-                    f"target logits rows {int(logits.shape[0])} != "
-                    f"compact total_rows {total_rows}"
-                )
-            if int(aux_hidden.shape[0]) != total_rows:
-                raise ValueError(
-                    f"target aux rows {int(aux_hidden.shape[0])} != "
-                    f"compact total_rows {total_rows}"
-                )
-            tokens, counts = greedy_accept_tokens_packed_gpu(
-                draft_tokens, logits, qo_indptr, vl_buf
-            )
-            out_tokens.copy_(tokens)
-            out_counts.copy_(counts)
-            margins = verify_logit_margins(logits)
-            margin_buf = state.out_margins[buf_idx][: int(margins.shape[0])]
-            margin_buf.copy_(margins)
-            if not defer_injection:
-                self.draft_model.write_context_kv_device_packed(
-                    aux_hidden,
-                    qo_indptr,
-                    ctx_dev,
-                    counts,
-                    req_dev,
-                    page_table,
-                    self.draft_kv_pool,
-                    width=width,
-                )
-            verify_rows = total_rows
-        else:
-            verify_ids = torch.cat(
-                [
-                    anchors_dev[:, None],
-                    draft_tokens.to(device=device, dtype=torch.long),
-                ],
-                dim=1,
-            ).reshape(-1)
-            kv_prepare = getattr(self.target_kv_store, "prepare_verify_device", None)
-            if kv_prepare is None:
-                raise ValueError(
-                    "target_kv_store does not support prepare_verify_device"
-                )
-            kv_prepare(plan_view, self.target_kv_pool, ctx_dev, q_len=width)
-            attn_prepare(batch, max_q_len=width)
-            logits, aux_hidden = self.target_model.forward_step_with_hidden(
-                plan_view,
-                self.target_kv_pool,
-                self.target_attention,
-                self.target_kv_store,
-                self.target_layer_ids,
-                input_ids=verify_ids,
-                return_all_logits=True,
-            )
-            if int(logits.shape[0]) != batch * width:
-                raise ValueError(
-                    f"target logits rows {int(logits.shape[0])} != "
-                    f"num_requests*verify_width {batch * width}"
-                )
-            if int(aux_hidden.shape[0]) != batch * width:
-                raise ValueError(
-                    f"target aux rows {int(aux_hidden.shape[0])} != "
-                    f"num_requests*verify_width {batch * width}"
-                )
-            target_logits = logits.reshape(batch, width, -1)
-            tokens, counts = greedy_accept_tokens_capped_gpu(
-                draft_tokens, target_logits, vl_buf
-            )
-            out_tokens.copy_(tokens)
-            out_counts.copy_(counts)
-            margins = verify_logit_margins(logits)
-            margin_buf = state.out_margins[buf_idx][: int(margins.shape[0])]
-            margin_buf.copy_(margins)
-            if not defer_injection:
-                self.draft_model.write_context_kv_device(
-                    aux_hidden,
-                    ctx_dev,
-                    counts,
-                    req_dev,
-                    page_table,
-                    self.draft_kv_pool,
-                )
-            verify_rows = batch * width
-
-        if not defer_injection:
-            counts_long = counts.to(torch.int64)
-            state.context_len.index_add_(0, req_dev, counts_long)
-            row_idx = torch.arange(batch, device=state.context_len.device)
-            new_anchors = tokens[row_idx, counts_long - 1]
-            state.anchor.index_copy_(0, req_dev, new_anchors)
         return DeviceStepHandle(
             step_id=int(plan_view.step_id),
-            req_slots=_cpu_int_list(req_slots_cpu),
+            req_slots=req_slots_list,
             req_gens=req_gens,
             req_ids=req_ids,
             buf_idx=buf_idx,
@@ -1157,12 +2403,10 @@ class DSparkRunner:
             counts=out_counts,
             confidence=conf_buf,
             verify_lens=vl_buf,
-            verify_rows=verify_rows,
+            verify_rows=(target_rows if has_budget else None),
             margins=margin_buf,
             aux_hidden=aux_hidden if defer_injection else None,
-            qo_indptr=(
-                qo_indptr if defer_injection and mode == "compact" else None
-            ),
+            qo_indptr=(qo_indptr if defer_injection and eager_compact else None),
         )
 
     @torch.no_grad()
@@ -1222,6 +2466,7 @@ class DSparkRunner:
         ctx_dev = (plan_view.seq_lens.to(torch.long) - width).to(device=device)
         req_dev = plan_view.req_slots[:batch].to(device=device, dtype=torch.long)
         assert handle.aux_hidden is not None
+        last_kw = {"last_only": True} if self.draft_kv_update == "last" else {}
         if handle.qo_indptr is not None:
             self.draft_model.write_context_kv_device_packed(
                 handle.aux_hidden,
@@ -1232,6 +2477,7 @@ class DSparkRunner:
                 self.target_kv_pool.page_table_gpu,
                 self.draft_kv_pool,
                 width=width,
+                **last_kw,
             )
         else:
             self.draft_model.write_context_kv_device(
@@ -1241,6 +2487,7 @@ class DSparkRunner:
                 req_dev,
                 self.target_kv_pool.page_table_gpu,
                 self.draft_kv_pool,
+                **last_kw,
             )
         return blocks
 
@@ -1334,3 +2581,114 @@ class DSparkRunner:
             self.last_verify_lens = []
             self.last_total_verify_rows = 0
         return rows, counts
+
+    def can_run_persistent_burst(self, plan_view: PlanView) -> bool:
+        """Returns True if the persistent WHILE+SWITCH graph can execute this Decode batch."""
+        batch = int(plan_view.num_requests)
+        if (
+            batch <= 0
+            or batch not in self._persistent_graphs
+            or self._mapped_ring is None
+        ):
+            return False
+        req_slots_list = _cpu_int_list(plan_view.req_slots.reshape(-1))
+        return self._is_batch_greedy(req_slots_list)
+
+    @torch.no_grad()
+    def launch_persistent_burst(
+        self,
+        plan_view: PlanView,
+        reserved_lens: Sequence[int],
+        *,
+        max_steps: int,
+        on_step_tokens: Callable[[int, dict[str, Any]], None] | None = None,
+    ) -> tuple[list[list[int]], list[int], list[dict[str, Any]]]:
+        """Executes up to ``max_steps`` DSpark decode iterations via one WHILE+SWITCH graph."""
+        batch = int(plan_view.num_requests)
+        if batch <= 0 or batch not in self._persistent_graphs or self._mapped_ring is None:
+            raise ValueError(f"Persistent graph unavailable for batch={batch}")
+        width = self.verify_width
+        if int(plan_view.num_tokens) != batch * width:
+            raise ValueError(
+                f"plan_view.num_tokens {int(plan_view.num_tokens)} != batch*width {batch * width}"
+            )
+        if len(reserved_lens) != batch:
+            raise ValueError(
+                f"reserved_lens length {len(reserved_lens)} != batch {batch}"
+            )
+        req_slots_cpu = plan_view.req_slots.reshape(-1)
+        req_slots_list = _cpu_int_list(req_slots_cpu)
+        if not self._is_batch_greedy(req_slots_list):
+            raise RuntimeError("Persistent burst currently supports greedy decoding only")
+
+        state = self.device_state
+        req_dev = state.req_slots_buf[:batch]
+        req_dev.copy_(req_slots_cpu, non_blocking=True)
+        state.tmp_seq[:batch].copy_(plan_view.seq_lens.reshape(-1), non_blocking=True)
+        state.tmp_seq[:batch].sub_(width)
+        state.tmp_tokens[: batch * width].copy_(
+            plan_view.token_ids.reshape(-1), non_blocking=True
+        )
+        ctx_dev = state.tmp_seq[:batch]
+        anchors_dev = state.tmp_tokens[: batch * width].view(batch, width)[:, 0]
+        state.context_len.index_copy_(0, req_dev, ctx_dev)
+        state.anchor.index_copy_(0, req_dev, anchors_dev)
+        state.stopped.index_fill_(0, req_dev, 0)
+
+        ring = self._mapped_ring
+        ring.reset()
+        run_steps = min(max(1, int(max_steps)), int(ring.max_steps))
+        ctrl = self._persistent_ctrl[batch]
+        ctrl["step_idx"].zero_()
+        ctrl["max_steps"].fill_(run_steps)
+        ctrl["alloc_tokens"].copy_(
+            torch.tensor([int(x) for x in reserved_lens], dtype=torch.int64)
+        )
+
+        pgraph = self._persistent_graphs[batch]
+        stream = torch.cuda.current_stream(device=self.draft_kv_pool.device)
+        pgraph.launch(stream=stream)
+        done_event = torch.cuda.Event()
+        done_event.record(stream)
+
+        accum_tokens: list[list[int]] = [[] for _ in range(batch)]
+        step_infos: list[dict[str, Any]] = []
+        consumed = 0
+        while True:
+            done_n = min(ring.gpu_done_step, run_steps)
+            while consumed < done_n:
+                info = ring.read_step(consumed, batch)
+                rows_s = info["tokens_by_req"]
+                for b in range(batch):
+                    accum_tokens[b].extend(rows_s[b])
+                step_infos.append(info)
+                if on_step_tokens is not None:
+                    on_step_tokens(consumed, info)
+                consumed += 1
+            if done_event.query():
+                break
+            time.sleep(0.0002)
+        done_event.synchronize()
+
+        done_n = min(ring.gpu_done_step, run_steps)
+        while consumed < done_n:
+            info = ring.read_step(consumed, batch)
+            rows_s = info["tokens_by_req"]
+            for b in range(batch):
+                accum_tokens[b].extend(rows_s[b])
+            step_infos.append(info)
+            if on_step_tokens is not None:
+                on_step_tokens(consumed, info)
+            consumed += 1
+
+        self.last_burst_step_infos = step_infos
+        counts = [len(toks) for toks in accum_tokens]
+        self.last_counts = counts
+        self.last_verify_lens = (
+            list(step_infos[-1]["verify_lens"]) if step_infos else []
+        )
+        self.last_total_verify_rows = sum(int(info["verify_rows"]) for info in step_infos)
+        margins = [float(info["min_margin"]) for info in step_infos]
+        self.last_verify_margins = margins
+        self.last_verify_margin_min = min(margins) if margins else None
+        return accum_tokens, counts, step_infos

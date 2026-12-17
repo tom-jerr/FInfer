@@ -170,6 +170,7 @@ pub struct SlotEntry {
     pub req_id: ReqId,
     pub was_prefill: bool,
     pub q_len: u32,
+    pub max_commit_tokens: u32,
     pub prev_seq_len: u32,
     pub new_seq_len: u32,
     pub dependency_step: Option<u64>,
@@ -411,12 +412,13 @@ impl StepPlan<DraftPlan> {
         }
     }
 
-    fn push_entry(
+    fn push_entry_with_reserve(
         &mut self,
         entry: SlotEntry,
         tokens: &[u32],
         is_new_admission: bool,
         bind_prefix_tokens: Option<(Vec<u32>, u32)>,
+        reserve_seq_len: u32,
     ) {
         self.req_slots.push(entry.handle.slot.0);
         self.req_generations.push(entry.handle.gen.0);
@@ -426,7 +428,7 @@ impl StepPlan<DraftPlan> {
         self.reserve_items.push(StepReserveItem {
             handle: entry.handle,
             prev_seq_len: entry.prev_seq_len,
-            new_seq_len: entry.new_seq_len,
+            new_seq_len: reserve_seq_len,
             is_new_admission,
         });
         if let Some((all_tokens, resume_pos)) = bind_prefix_tokens {
@@ -434,6 +436,23 @@ impl StepPlan<DraftPlan> {
                 .push((entry.handle, all_tokens, resume_pos));
         }
         self.entries.push(entry);
+    }
+
+    fn push_entry(
+        &mut self,
+        entry: SlotEntry,
+        tokens: &[u32],
+        is_new_admission: bool,
+        bind_prefix_tokens: Option<(Vec<u32>, u32)>,
+    ) {
+        let reserve_seq_len = entry.new_seq_len;
+        self.push_entry_with_reserve(
+            entry,
+            tokens,
+            is_new_admission,
+            bind_prefix_tokens,
+            reserve_seq_len,
+        );
     }
 
     fn check(
@@ -1102,6 +1121,149 @@ impl<C: CachePort> Scheduler<C> {
         Ok(())
     }
 
+    /// Schedules a decode step reserving up to `max_burst_steps * decode_verify_width` tokens
+    /// per active decode slot so GPU-driven `WHILE` graph execution can run multiple steps safely.
+    pub fn schedule_decode_burst(
+        &mut self,
+        epoch: u64,
+        max_burst_steps: u32,
+        ring_writer: &mut dyn PlanTarget,
+    ) -> Result<Option<(ScheduledStep, Vec<u32>)>, ScheduleError> {
+        self.schedule_decode_burst_with_mixed(epoch, max_burst_steps, false, ring_writer)
+    }
+
+    /// Like [`Self::schedule_decode_burst`], optionally packing pending prefill into mixed steps.
+    pub fn schedule_decode_burst_with_mixed(
+        &mut self,
+        epoch: u64,
+        max_burst_steps: u32,
+        allow_mixed: bool,
+        ring_writer: &mut dyn PlanTarget,
+    ) -> Result<Option<(ScheduledStep, Vec<u32>)>, ScheduleError> {
+        if max_burst_steps <= 1 {
+            return match self.schedule_step_with_mixed(epoch, ring_writer, allow_mixed)? {
+                None => Ok(None),
+                Some(step) => {
+                    let lens = match &self.in_flight[step.ring_slot] {
+                        InFlightSlot::InFlight { entries, .. } => {
+                            entries.iter().map(|e| e.new_seq_len).collect()
+                        }
+                        InFlightSlot::Free => Vec::new(),
+                    };
+                    Ok(Some((step, lens)))
+                }
+            };
+        }
+
+        let in_flight_count = self
+            .in_flight
+            .iter()
+            .filter(|s| matches!(s, InFlightSlot::InFlight { .. }))
+            .count();
+        if in_flight_count > 0 || !self.deferred_blocks.is_empty() {
+            return self.schedule_decode_burst_with_mixed(epoch, 1, false, ring_writer);
+        }
+        let Some(ring_slot) = self.next_free_ring_slot() else {
+            return Ok(None);
+        };
+        let (prefilling, queued, decoding) = self.collect_candidates();
+        if !prefilling.is_empty() || !queued.is_empty() || decoding.is_empty() {
+            return self.schedule_decode_burst_with_mixed(epoch, 1, allow_mixed, ring_writer);
+        }
+
+        let max_reqs = (self.config.layout.max_batch as usize)
+            .min(MAX_STEP_BATCH)
+            .min(self.config.layout.max_tokens as usize);
+        if max_reqs == 0 {
+            return Ok(None);
+        }
+        let mut active: Vec<usize> = decoding.iter().copied().take(max_reqs).collect();
+        let width = self.config.decode_verify_width;
+        let mut burst = max_burst_steps;
+
+        while !active.is_empty() {
+            let mut draft =
+                StepPlan::<DraftPlan>::new(ring_slot, self.next_step_id, epoch, StepMode::Decode);
+            let mut reserve_lens = Vec::with_capacity(active.len());
+            for &idx in &active {
+                let slot_rec = &self.slots[idx];
+                let req = slot_rec.request.as_ref().expect("decoding present");
+                let handle = SlotHandle::new(SlotId(idx as u32), slot_rec.gen);
+                let prev_seq_len = req.committed_len;
+                let new_seq_len = prev_seq_len + width;
+                let remaining = req
+                    .max_new_tokens
+                    .saturating_sub(req.generated_tokens.len() as u32);
+                let budget_tokens = burst
+                    .saturating_mul(width)
+                    .min(remaining.saturating_add(width.saturating_sub(1)))
+                    .max(width);
+                let reserve_len = prev_seq_len.saturating_add(budget_tokens);
+                reserve_lens.push(reserve_len);
+                let mut tokens = vec![0u32; width as usize];
+                tokens[0] = req.last_token();
+                draft.push_entry_with_reserve(
+                    SlotEntry {
+                        handle,
+                        req_id: req.req_id,
+                        was_prefill: false,
+                        q_len: width,
+                        max_commit_tokens: budget_tokens,
+                        prev_seq_len,
+                        new_seq_len,
+                        dependency_step: None,
+                    },
+                    &tokens,
+                    false,
+                    None,
+                    reserve_len,
+                );
+            }
+
+            let checked = draft.check(&self.config, &self.slots, &self.in_flight)?;
+            match checked.reserve(&mut self.cache, &self.config) {
+                Ok(reserved) => {
+                    let (scheduled, entries, _) = reserved.emit(
+                        &mut self.cache,
+                        ring_writer,
+                        &self.config.layout,
+                        self.config.runtime_generation,
+                    )?;
+                    self.commit_in_flight(
+                        ring_slot,
+                        scheduled.header.step_id,
+                        entries,
+                        StepMode::Decode,
+                    );
+                    return Ok(Some((scheduled, reserve_lens)));
+                }
+                Err(
+                    ScheduleError::Cache(CacheError::OutOfMemory { .. })
+                    | ScheduleError::LayoutCapacityExceeded("page_deltas"),
+                ) => {
+                    if burst > 1 {
+                        burst = (burst / 2).max(1);
+                        continue;
+                    }
+                    if let Some(prefill_victim) = self.find_preemptable_prefill_victim() {
+                        self.preempt(prefill_victim)?;
+                        continue;
+                    }
+                    if active.len() > 1 {
+                        let victim_idx = active.pop().expect("len > 1");
+                        let victim_handle =
+                            SlotHandle::new(SlotId(victim_idx as u32), self.slots[victim_idx].gen);
+                        self.preempt(victim_handle)?;
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(None)
+    }
+
     /// Runs upfront FSM/Sync/Cache checks and emits at most one `Prefill` or `Decode` step.
     pub fn schedule_step(
         &mut self,
@@ -1387,7 +1549,7 @@ impl<C: CachePort> Scheduler<C> {
         } else if completions
             .iter()
             .zip(&entries)
-            .any(|(c, e)| c.tokens.is_empty() || c.tokens.len() as u32 > e.q_len)
+            .any(|(c, e)| c.tokens.is_empty() || c.tokens.len() as u32 > e.max_commit_tokens)
         {
             Err(ScheduleError::InvalidRequest(
                 "decode completion token count out of range",
@@ -2123,7 +2285,7 @@ impl<C: CachePort> Scheduler<C> {
             .config
             .layout
             .max_tokens
-            .saturating_sub((decoding.len() as u32).saturating_mul(self.config.decode_verify_width));
+            .saturating_sub(decoding.len() as u32);
         let token_cap = self.config.max_prefill_tokens.min(decode_token_cap);
 
         let mut candidates: Vec<(usize, bool, u32)> = Vec::new();
@@ -2165,7 +2327,7 @@ impl<C: CachePort> Scheduler<C> {
 
         while !candidates.is_empty() {
             let mut draft = StepPlan::<DraftPlan>::new(ring_slot, self.next_step_id, epoch, mode);
-            self.push_decode_entries(&mut draft, decoding);
+            self.push_decode_entries(&mut draft, decoding, 1);
             let mut remaining_tokens = token_cap;
 
             for &(idx, is_new, resume_pos) in &candidates {
@@ -2199,6 +2361,7 @@ impl<C: CachePort> Scheduler<C> {
                         req_id: req.req_id,
                         was_prefill: true,
                         q_len,
+                        max_commit_tokens: q_len,
                         prev_seq_len,
                         new_seq_len,
                         dependency_step: None,
@@ -2287,7 +2450,7 @@ impl<C: CachePort> Scheduler<C> {
         while !active.is_empty() {
             let mut draft =
                 StepPlan::<DraftPlan>::new(ring_slot, self.next_step_id, epoch, StepMode::Decode);
-            self.push_decode_entries(&mut draft, &active);
+            self.push_decode_entries(&mut draft, &active, self.config.decode_verify_width);
 
             let checked = draft.check(&self.config, &self.slots, &self.in_flight)?;
             match checked.reserve(&mut self.cache, &self.config) {
@@ -2332,13 +2495,12 @@ impl<C: CachePort> Scheduler<C> {
         Ok(None)
     }
 
-    fn push_decode_entries(&self, draft: &mut StepPlan<DraftPlan>, decoding: &[usize]) {
+    fn push_decode_entries(&self, draft: &mut StepPlan<DraftPlan>, decoding: &[usize], width: u32) {
         for &idx in decoding {
             let slot_rec = &self.slots[idx];
             let req = slot_rec.request.as_ref().expect("decoding present");
             let handle = SlotHandle::new(SlotId(idx as u32), slot_rec.gen);
             let prev_seq_len = req.provisional_len.unwrap_or(req.committed_len);
-            let width = self.config.decode_verify_width;
             let new_seq_len = prev_seq_len + width;
             let mut tokens = vec![0u32; width as usize];
             if req.provisional_len.is_none() {
@@ -2350,6 +2512,7 @@ impl<C: CachePort> Scheduler<C> {
                     req_id: req.req_id,
                     was_prefill: false,
                     q_len: width,
+                    max_commit_tokens: width,
                     prev_seq_len,
                     new_seq_len,
                     dependency_step: req.deferred_step,

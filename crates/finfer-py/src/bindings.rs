@@ -203,6 +203,43 @@ impl PyEngineCore {
         }))
     }
 
+    /// Schedules a step reserving up to `max_burst_steps` decode steps worth of pages.
+    #[pyo3(signature = (epoch = 0, max_burst_steps = 1, allow_mixed = false))]
+    fn schedule_decode_burst(
+        &mut self,
+        py: Python<'_>,
+        epoch: u64,
+        max_burst_steps: u32,
+        allow_mixed: bool,
+    ) -> PyResult<Option<(StepHeaderTuple, Vec<u32>)>> {
+        let scheduled = py
+            .detach(|| {
+                self.scheduler.schedule_decode_burst_with_mixed(
+                    epoch,
+                    max_burst_steps,
+                    allow_mixed,
+                    &mut self.ring_writer,
+                )
+            })
+            .map_err(schedule_err_to_py)?;
+
+        Ok(scheduled.map(|(step, reserve_lens)| {
+            let h = step.header;
+            (
+                (
+                    step.ring_slot,
+                    h.step_id,
+                    h.step_mode,
+                    h.num_requests,
+                    h.num_tokens,
+                    h.num_page_updates,
+                    h.num_state_ops,
+                ),
+                reserve_lens,
+            )
+        }))
+    }
+
     /// Completes an in-flight step while releasing the GIL, returning `[(req_id, token_id, finished)]`.
     fn complete_step(
         &mut self,

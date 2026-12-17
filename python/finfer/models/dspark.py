@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import math
@@ -16,6 +17,11 @@ import torch.nn.functional as F
 
 from finfer.adapters.linear_torch import TorchLinearAdapter
 from finfer.adapters.norm import NormAdapter
+from finfer.kernels.adallm import (
+    dspark_draft_paged_attn,
+    dspark_fused_ctx_kv_write,
+    dspark_markov_greedy_step,
+)
 from finfer.models.safetensors_io import (
     discover_named_tensor_tasks,
     discover_safetensor_files,
@@ -27,6 +33,57 @@ if TYPE_CHECKING:
     from finfer.runtime.kv_pool import KVPool
 
 _OPTIONAL_WEIGHTS = frozenset({"confidence_head.proj.bias"})
+_DRAFT_RNG_SALT = 0x517CC1B727220A95
+
+
+def logits_to_probs(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+) -> torch.Tensor:
+    """Converts `[N, vocab]` logits to normalized float32 probabilities without host sync."""
+    if logits.ndim != 2:
+        raise ValueError(f"logits must be 2D [N, vocab], got {tuple(logits.shape)}")
+    n, vocab = int(logits.shape[0]), int(logits.shape[1])
+    if n == 0:
+        return torch.empty((0, vocab), dtype=torch.float32, device=logits.device)
+    device = logits.device
+    temps = temperatures.reshape(-1).to(device=device, dtype=torch.float32)
+    tks = top_ks.reshape(-1).to(device=device, dtype=torch.int32)
+    tps = top_ps.reshape(-1).to(device=device, dtype=torch.float32)
+    greedy_mask = (temps <= 0.0) | (tks == 1)
+    safe_temp = torch.where(greedy_mask, torch.ones_like(temps), temps.clamp(min=1e-5))
+    if logits.is_cuda:
+        probs = flashinfer.sampling.softmax(logits.float(), temperature=safe_temp)
+        safe_tk = torch.where(tks <= 0, torch.full_like(tks, vocab), tks.clamp(max=vocab))
+        safe_tk = torch.where(greedy_mask, torch.ones_like(safe_tk), safe_tk)
+        probs = flashinfer.sampling.top_k_renorm_probs(probs, safe_tk)
+        safe_tp = torch.where(greedy_mask, torch.ones_like(tps), tps.clamp(min=1e-6, max=1.0))
+        probs = flashinfer.sampling.top_p_renorm_probs(probs, safe_tp)
+    else:
+        probs = torch.softmax(logits.float() / safe_temp[:, None], dim=-1)
+        for i in range(n):
+            if bool(greedy_mask[i]):
+                continue
+            k_i = int(tks[i])
+            if 0 < k_i < vocab:
+                kth = torch.topk(probs[i], k_i).values[-1]
+                probs[i] = torch.where(probs[i] >= kth, probs[i], torch.zeros_like(probs[i]))
+                s = probs[i].sum()
+                if s > 0:
+                    probs[i] = probs[i] / s
+            p_i = float(tps[i])
+            if p_i < 1.0:
+                sorted_p, sorted_idx = torch.sort(probs[i], descending=True)
+                cumsum = torch.cumsum(sorted_p, dim=-1)
+                keep = (cumsum - sorted_p) < p_i
+                keep[0] = True
+                masked = torch.where(keep, sorted_p, torch.zeros_like(sorted_p))
+                masked = masked / masked.sum().clamp(min=1e-12)
+                probs[i] = torch.zeros_like(probs[i]).scatter(0, sorted_idx, masked)
+    onehot = torch.zeros_like(probs).scatter_(1, logits.argmax(dim=-1, keepdim=True), 1.0)
+    return torch.where(greedy_mask[:, None], onehot, probs)
 
 
 def _rmsnorm_torch_ref(
@@ -165,9 +222,14 @@ class _DSparkSelfAttention(nn.Module):
         k_norm: torch.Tensor,
     ) -> None:
         super().__init__()
-        self.q_proj = _linear(q_proj)
-        self.k_proj = _linear(k_proj)
-        self.v_proj = _linear(v_proj)
+        q_out = int(q_proj.shape[0])
+        k_out = int(k_proj.shape[0])
+        v_out = int(v_proj.shape[0])
+        qkv_w = torch.cat([q_proj, k_proj, v_proj], dim=0).contiguous()
+        self.qkv_proj = _linear(qkv_w)
+        self.q_proj = _linear(qkv_w[:q_out])
+        self.k_proj = _linear(qkv_w[q_out : q_out + k_out])
+        self.v_proj = _linear(qkv_w[q_out + k_out : q_out + k_out + v_out])
         self.o_proj = _linear(o_proj)
         self.q_norm = _DSparkNorm(q_norm)
         self.k_norm = _DSparkNorm(k_norm)
@@ -182,8 +244,12 @@ class _DSparkMLP(nn.Module):
         down_proj: torch.Tensor,
     ) -> None:
         super().__init__()
-        self.gate_proj = _linear(gate_proj)
-        self.up_proj = _linear(up_proj)
+        g_out = int(gate_proj.shape[0])
+        u_out = int(up_proj.shape[0])
+        gu_w = torch.cat([gate_proj, up_proj], dim=0).contiguous()
+        self.gate_up_proj = _linear(gu_w)
+        self.gate_proj = _linear(gu_w[:g_out])
+        self.up_proj = _linear(gu_w[g_out : g_out + u_out])
         self.down_proj = _linear(down_proj)
 
 
@@ -240,9 +306,25 @@ class DSparkDraftModel:
         device: str | torch.device = "cpu",
         dtype: torch.dtype = torch.bfloat16,
         norm_adapter: NormAdapter | None = None,
+        draft_vocab_ids: Sequence[int] | None = None,
     ) -> None:
         self.model_path = Path(model_path)
         self.config = DSparkConfig.from_json(self.model_path / "config.json")
+        self.draft_vocab_size = self.config.vocab_size
+        self._draft_vocab_ids: torch.Tensor | None = None
+        self._prefix_vocab = False
+        if draft_vocab_ids is not None:
+            if (
+                not draft_vocab_ids
+                or any(type(i) is not int or not 0 <= i < self.config.vocab_size for i in draft_vocab_ids)
+                or len(set(draft_vocab_ids)) != len(draft_vocab_ids)
+            ):
+                raise ValueError("draft_vocab_ids must contain unique, in-range integer token IDs")
+            # Preserve the target argmax tie break (lowest original token ID).
+            ids = sorted(draft_vocab_ids)
+            self.draft_vocab_size = len(ids)
+            self._prefix_vocab = ids[-1] + 1 == len(ids)
+            self._draft_vocab_ids = torch.tensor(ids, dtype=torch.long, device="cpu")
         self.device = canonical_device(device)
         self.dtype = dtype
         self.norm_adapter = norm_adapter if norm_adapter is not None else NormAdapter()
@@ -254,6 +336,9 @@ class DSparkDraftModel:
         self.layers: list[_DSparkLayer] = []
         self.markov_head: _DSparkMarkovHead | None = None
         self.confidence_head: _DSparkConfidenceHead | None = None
+        self._ctx_kv_weight: torch.Tensor | None = None
+        self._k_norm_weights: torch.Tensor | None = None
+        self._markov_ws: tuple[int, torch.Tensor, torch.Tensor] | None = None
 
     @property
     def verify_width(self) -> int:
@@ -306,9 +391,15 @@ class DSparkDraftModel:
         return shapes
 
     def estimate_weight_bytes(self) -> int:
-        """Draft-owned parameter bytes from config shapes (excludes shared embed/lm_head)."""
+        """Include packed draft rows only when the target head cannot be sliced."""
         elements = sum(math.prod(shape) for shape in self._weight_shapes().values())
-        return elements * self._dtype_bytes()
+        index_bytes = 0
+        if self._draft_vocab_ids is not None:
+            elements -= (self.config.vocab_size - self.draft_vocab_size) * self.config.markov_rank
+            if not self._prefix_vocab:
+                elements += self.draft_vocab_size * self.config.hidden_size
+            index_bytes = self._draft_vocab_ids.nbytes
+        return elements * self._dtype_bytes() + index_bytes
 
     def kv_bytes_per_token(self) -> int:
         cfg = self.config
@@ -365,29 +456,48 @@ class DSparkDraftModel:
             p = f"layers.{idx}"
             layers.append(
                 _DSparkLayer(
-                    input_layernorm=tensors[f"{p}.input_layernorm.weight"],
-                    post_attention_layernorm=tensors[f"{p}.post_attention_layernorm.weight"],
-                    q_proj=tensors[f"{p}.self_attn.q_proj.weight"],
-                    k_proj=tensors[f"{p}.self_attn.k_proj.weight"],
-                    v_proj=tensors[f"{p}.self_attn.v_proj.weight"],
-                    o_proj=tensors[f"{p}.self_attn.o_proj.weight"],
-                    q_norm=tensors[f"{p}.self_attn.q_norm.weight"],
-                    k_norm=tensors[f"{p}.self_attn.k_norm.weight"],
-                    gate_proj=tensors[f"{p}.mlp.gate_proj.weight"],
-                    up_proj=tensors[f"{p}.mlp.up_proj.weight"],
-                    down_proj=tensors[f"{p}.mlp.down_proj.weight"],
+                    input_layernorm=tensors.pop(f"{p}.input_layernorm.weight"),
+                    post_attention_layernorm=tensors.pop(f"{p}.post_attention_layernorm.weight"),
+                    q_proj=tensors.pop(f"{p}.self_attn.q_proj.weight"),
+                    k_proj=tensors.pop(f"{p}.self_attn.k_proj.weight"),
+                    v_proj=tensors.pop(f"{p}.self_attn.v_proj.weight"),
+                    o_proj=tensors.pop(f"{p}.self_attn.o_proj.weight"),
+                    q_norm=tensors.pop(f"{p}.self_attn.q_norm.weight"),
+                    k_norm=tensors.pop(f"{p}.self_attn.k_norm.weight"),
+                    gate_proj=tensors.pop(f"{p}.mlp.gate_proj.weight"),
+                    up_proj=tensors.pop(f"{p}.mlp.up_proj.weight"),
+                    down_proj=tensors.pop(f"{p}.mlp.down_proj.weight"),
                 )
             )
-        markov_head = _DSparkMarkovHead(
-            tensors["markov_head.markov_w1.weight"],
-            tensors["markov_head.markov_w2.weight"],
-        )
+        # w1 must still accept every possible target anchor, including rejected proposals.
+        w2 = tensors.pop("markov_head.markov_w2.weight")
+        if self._draft_vocab_ids is not None:
+            self._draft_vocab_ids = self._draft_vocab_ids.to(target_device)
+            w2 = w2.index_select(0, self._draft_vocab_ids)
+        markov_head = _DSparkMarkovHead(tensors["markov_head.markov_w1.weight"], w2)
         confidence_head = None
         if self.config.enable_confidence_head:
             confidence_head = _DSparkConfidenceHead(
                 tensors["confidence_head.proj.weight"],
                 tensors.get("confidence_head.proj.bias"),
             )
+        if layers:
+            self._ctx_kv_weight = torch.cat(
+                [
+                    torch.cat(
+                        [layer.self_attn.k_proj.weight, layer.self_attn.v_proj.weight],
+                        dim=0,
+                    )
+                    for layer in layers
+                ],
+                dim=0,
+            ).contiguous()
+            self._k_norm_weights = torch.stack(
+                [layer.self_attn.k_norm.weight for layer in layers], dim=0
+            ).contiguous()
+        else:
+            self._ctx_kv_weight = None
+            self._k_norm_weights = None
         self.fc = fc
         self.hidden_norm = hidden_norm
         self.norm = norm
@@ -398,6 +508,14 @@ class DSparkDraftModel:
         self.dtype = target_dtype
 
     def attach_shared_modules(self, embed_tokens: torch.Tensor, lm_head: nn.Module) -> None:
+        if self._draft_vocab_ids is not None:
+            if not isinstance(lm_head, (TorchLinearAdapter, nn.Linear)) or lm_head.bias is not None:
+                raise ValueError("draft_vocab_ids requires a dense bias-free target lm_head")
+            weight = lm_head.weight
+            lm_head = _linear(
+                weight[:self.draft_vocab_size] if self._prefix_vocab
+                else weight.index_select(0, self._draft_vocab_ids)
+            )
         self._shared_embed_tokens = embed_tokens
         self._shared_lm_head = lm_head
 
@@ -644,6 +762,76 @@ class DSparkDraftModel:
             x, block_positions, req, phys, offsets, valid, page_table_gpu, draft_kv_pool
         )
 
+    def _forward_block_layers_fast(
+        self,
+        x: torch.Tensor,
+        block_positions: torch.Tensor,
+        req: torch.Tensor,
+        ctx_lens: torch.Tensor,
+        page_table_gpu: torch.Tensor,
+        draft_kv_pool: KVPool,
+        stopped: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        cfg = self.config
+        assert self.norm is not None
+        bs, gamma, hidden_size = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+        kv_heads = cfg.num_key_value_heads
+        qo_heads = cfg.num_attention_heads
+        head_dim = cfg.head_dim
+        q_size = qo_heads * head_dim
+        kv_size = kv_heads * head_dim
+        eps = cfg.rms_norm_eps
+        pos_i32 = block_positions.reshape(-1).to(torch.int32)
+        pt = (
+            page_table_gpu
+            if page_table_gpu.dtype == torch.int32
+            else page_table_gpu.to(torch.int32)
+        )
+        residual = x.view(bs * gamma, hidden_size).contiguous()
+        h = self.norm_adapter.rmsnorm(
+            residual, self.layers[0].input_layernorm.weight, eps
+        )
+        num_layers = len(self.layers)
+        for layer_idx, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            qkv = attn.qkv_proj(h)
+            q_view, k_view, v_view = qkv.split([q_size, kv_size, kv_size], dim=-1)
+            q = self.norm_adapter.rmsnorm(
+                q_view.view(bs * gamma, qo_heads, head_dim), attn.q_norm.weight, eps
+            )
+            k = self.norm_adapter.rmsnorm(
+                k_view.view(bs * gamma, kv_heads, head_dim), attn.k_norm.weight, eps
+            )
+            v = v_view.view(bs * gamma, kv_heads, head_dim).contiguous()
+            flashinfer.rope.apply_rope_pos_ids_inplace(
+                q, k, pos_i32, interleave=False, rope_theta=cfg.rope_theta
+            )
+            attn_out = dspark_draft_paged_attn(
+                q,
+                k,
+                v,
+                draft_kv_pool.kv_cache[layer_idx],
+                pt,
+                req,
+                ctx_lens,
+                stopped=stopped,
+                scratch_page_id=draft_kv_pool.scratch_page_id,
+            ).view(bs * gamma, q_size)
+            o = attn.o_proj(attn_out)
+            self.norm_adapter.fused_add_rmsnorm(
+                o, residual, layer.post_attention_layernorm.weight, eps
+            )
+            act = flashinfer.activation.silu_and_mul(layer.mlp.gate_up_proj(o))
+            mlp_out = layer.mlp.down_proj(act)
+            next_norm_w = (
+                self.layers[layer_idx + 1].input_layernorm.weight
+                if layer_idx + 1 < num_layers
+                else self.norm.weight
+            )
+            self.norm_adapter.fused_add_rmsnorm(mlp_out, residual, next_norm_w, eps)
+            h = mlp_out
+        return h.view(bs, gamma, hidden_size)
+
     def forward_block_hidden_device(
         self,
         anchor_tokens: torch.Tensor,
@@ -651,10 +839,10 @@ class DSparkDraftModel:
         req_slots: torch.Tensor,
         page_table_gpu: torch.Tensor,
         draft_kv_pool: KVPool,
+        *,
+        stopped: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Fixed-capacity non-causal draft block forward using only device tensor ops."""
-        # ponytail: eager fixed-capacity FlashInfer gather/mask attention; Phase 4 can
-        # wrap this in CUDA Graph buckets once parity/overlap gates are stable.
         cfg = self.config
         if self._shared_embed_tokens is None:
             raise ValueError("shared target embed_tokens are not attached")
@@ -686,6 +874,23 @@ class DSparkDraftModel:
         block_positions = ctx_lens[:, None] + torch.arange(
             gamma, dtype=torch.long, device=device
         )[None, :]
+        if (
+            x.is_cuda
+            and x.dtype == torch.bfloat16
+            and cfg.head_dim == 128
+            and draft_kv_pool.kv_cache.dtype == torch.bfloat16
+            and cfg.num_attention_heads % cfg.num_key_value_heads == 0
+            and self.layers
+        ):
+            return self._forward_block_layers_fast(
+                x,
+                block_positions,
+                req,
+                ctx_lens,
+                page_table_gpu,
+                draft_kv_pool,
+                stopped=stopped,
+            )
         width = capacity
         pos_idx = torch.arange(width, dtype=torch.long, device=device)
         valid = pos_idx[None, :] < (ctx_lens[:, None] + gamma)
@@ -708,6 +913,8 @@ class DSparkDraftModel:
         req_slots: torch.Tensor,
         page_table_gpu: torch.Tensor,
         draft_kv_pool: KVPool,
+        *,
+        last_only: bool = False,
     ) -> None:
         """Writes fixed bs*W context KV grid; invalid rows target the scratch page only."""
         # ponytail: explicit projection + fixed-grid scatter; fuse into a graph/kernel in Phase 4.
@@ -732,6 +939,53 @@ class DSparkDraftModel:
             )
         width = rows // bs
         device = packed_aux.device
+        if last_only:
+            ctx_l = ctx_lens.to(device=device, dtype=torch.long)
+            cnt_l = cnt.to(device=device, dtype=torch.long)
+            last_col = (cnt_l - 1).clamp(min=0, max=max(0, width - 1))
+            src_idx = (
+                torch.arange(bs, dtype=torch.long, device=device) * width + last_col
+            )
+            self.write_context_kv_device(
+                packed_aux.index_select(0, src_idx),
+                ctx_l + last_col,
+                (cnt_l > 0).to(torch.int32),
+                req,
+                page_table_gpu,
+                draft_kv_pool,
+                last_only=False,
+            )
+            return
+        if (
+            packed_aux.is_cuda
+            and packed_aux.dtype == torch.bfloat16
+            and cfg.head_dim == 128
+            and self._ctx_kv_weight is not None
+            and self._k_norm_weights is not None
+            and draft_kv_pool.kv_cache.dtype == torch.bfloat16
+        ):
+            ctx = self.project_target_hidden(packed_aux)
+            kv_all = F.linear(ctx, self._ctx_kv_weight)
+            pt = (
+                page_table_gpu
+                if page_table_gpu.dtype == torch.int32
+                else page_table_gpu.to(torch.int32)
+            )
+            dspark_fused_ctx_kv_write(
+                kv_all,
+                self._k_norm_weights,
+                draft_kv_pool.kv_cache,
+                pt,
+                req.to(device=device, dtype=torch.long),
+                ctx_lens.to(device=device, dtype=torch.long),
+                cnt.to(device=device, dtype=torch.int32),
+                qo_indptr=None,
+                width=width,
+                eps=cfg.rms_norm_eps,
+                rope_theta=cfg.rope_theta,
+                scratch_page_id=draft_kv_pool.scratch_page_id,
+            )
+            return
         ctx_lens = ctx_lens.to(device=device, dtype=torch.long)
         cnt = cnt.to(device=device, dtype=torch.long)
         req = req.to(device=device, dtype=torch.long)
@@ -784,6 +1038,8 @@ class DSparkDraftModel:
         page_table_gpu: torch.Tensor,
         draft_kv_pool: KVPool,
         width: int | None = None,
+        *,
+        last_only: bool = False,
     ) -> None:
         """Writes compact packed context KV rows; invalid grid entries hit scratch only."""
         # ponytail: explicit projection + fixed-grid scatter; fuse into a kernel in Phase 4.
@@ -819,6 +1075,52 @@ class DSparkDraftModel:
                 f"qo_indptr length {int(qo.shape[0])} != batch+1 {bs + 1}"
             )
         device = packed_aux.device
+        if last_only:
+            qo_l = qo[:bs].to(device=device, dtype=torch.long)
+            ctx_l = ctx_lens.to(device=device, dtype=torch.long)
+            cnt_l = cnt.to(device=device, dtype=torch.long)
+            last_col = (cnt_l - 1).clamp(min=0, max=max(0, width - 1))
+            src_idx = (qo_l + last_col).clamp(max=total_rows - 1)
+            self.write_context_kv_device(
+                packed_aux.index_select(0, src_idx),
+                ctx_l + last_col,
+                (cnt_l > 0).to(torch.int32),
+                req,
+                page_table_gpu,
+                draft_kv_pool,
+                last_only=False,
+            )
+            return
+        if (
+            packed_aux.is_cuda
+            and packed_aux.dtype == torch.bfloat16
+            and cfg.head_dim == 128
+            and self._ctx_kv_weight is not None
+            and self._k_norm_weights is not None
+            and draft_kv_pool.kv_cache.dtype == torch.bfloat16
+        ):
+            ctx = self.project_target_hidden(packed_aux)
+            kv_all = F.linear(ctx, self._ctx_kv_weight)
+            pt = (
+                page_table_gpu
+                if page_table_gpu.dtype == torch.int32
+                else page_table_gpu.to(torch.int32)
+            )
+            dspark_fused_ctx_kv_write(
+                kv_all,
+                self._k_norm_weights,
+                draft_kv_pool.kv_cache,
+                pt,
+                req.to(device=device, dtype=torch.long),
+                ctx_lens.to(device=device, dtype=torch.long),
+                cnt.to(device=device, dtype=torch.int32),
+                qo_indptr=qo.to(device=device, dtype=torch.int32),
+                width=width,
+                eps=cfg.rms_norm_eps,
+                rope_theta=cfg.rope_theta,
+                scratch_page_id=draft_kv_pool.scratch_page_id,
+            )
+            return
         qo = qo.to(device=device, dtype=torch.long)
         ctx_lens = ctx_lens.to(device=device, dtype=torch.long)
         cnt = cnt.to(device=device, dtype=torch.long)
@@ -911,21 +1213,119 @@ class DSparkDraftModel:
         return torch.sigmoid(raw.squeeze(-1).float())
 
     def sample_markov_greedy(
-        self, anchor_tokens: torch.Tensor, base_logits: torch.Tensor
+        self,
+        anchor_tokens: torch.Tensor,
+        base_logits: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # ponytail: sequential greedy loop; Phase 2 may fuse it into the draft graph.
         if self.markov_head is None:
             raise ValueError("DSpark draft weights are not loaded")
         w1 = self.markov_head.markov_w1.weight
         w2 = self.markov_head.markov_w2
+        bs = int(base_logits.shape[0])
         gamma = int(base_logits.shape[1])
+        rank = int(w1.shape[1])
         device = base_logits.device
         prev = anchor_tokens.reshape(-1).to(device=device, dtype=torch.long)
-        out = torch.empty(
-            (int(base_logits.shape[0]), gamma), dtype=torch.long, device=device
-        )
+        if out is None:
+            out = torch.empty((bs, gamma), dtype=torch.long, device=device)
+        if (
+            base_logits.is_cuda
+            and base_logits.dtype == torch.bfloat16
+            and w1.dtype == torch.bfloat16
+            and w2.weight.dtype == torch.bfloat16
+            and (rank % 8) == 0
+            and rank <= 1024
+        ):
+            ws = self._markov_ws
+            if ws is None or ws[0] < bs or ws[1].device != device:
+                pvals = torch.empty((bs, 256), dtype=torch.float32, device=device)
+                pidx = torch.empty((bs, 256), dtype=torch.int32, device=device)
+                ws = (bs, pvals, pidx)
+                self._markov_ws = ws
+            pvals, pidx = ws[1][:bs], ws[2][:bs]
+            for step in range(gamma):
+                # Each column is strided by gamma, including the next step's previous token.
+                prev = dspark_markov_greedy_step(
+                    base_logits[:, step],
+                    w1,
+                    w2.weight,
+                    prev,
+                    out[:, step],
+                    pvals,
+                    pidx,
+                    self._draft_vocab_ids,
+                )
+            return out
         for step in range(gamma):
             bias = w2(w1[prev])
             prev = (base_logits[:, step] + bias).argmax(dim=-1)
+            if self._draft_vocab_ids is not None:
+                prev = self._draft_vocab_ids.index_select(0, prev)
             out[:, step] = prev
         return out
+
+    def sample_markov_stochastic(
+        self,
+        anchor_tokens: torch.Tensor,
+        base_logits: torch.Tensor,
+        *,
+        temperatures: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        seeds: torch.Tensor,
+        offsets: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Samples Markov draft block tokens and returns `(draft_tokens, draft_probs)`."""
+        if self.markov_head is None:
+            raise ValueError("DSpark draft weights are not loaded")
+        w1 = self.markov_head.markov_w1.weight
+        w2 = self.markov_head.markov_w2
+        bs, gamma, vocab = (
+            int(base_logits.shape[0]),
+            int(base_logits.shape[1]),
+            int(base_logits.shape[2]),
+        )
+        device = base_logits.device
+        prev = anchor_tokens.reshape(-1).to(device=device, dtype=torch.long)
+        out = torch.empty((bs, gamma), dtype=torch.long, device=device)
+        ids = self._draft_vocab_ids
+        # Rejection sampling uses p - q over target IDs, with zero mass for omitted IDs.
+        if ids is None:
+            q_probs = torch.empty((bs, gamma, vocab), dtype=torch.float32, device=device)
+        else:
+            q_probs = torch.zeros((bs, gamma, self.config.vocab_size), dtype=torch.float32, device=device)
+        temps = temperatures.reshape(-1).to(device=device, dtype=torch.float32)
+        tks = top_ks.reshape(-1).to(device=device, dtype=torch.int32)
+        tps = top_ps.reshape(-1).to(device=device, dtype=torch.float32)
+        draft_seeds = seeds.reshape(-1).to(device=device, dtype=torch.int64) ^ _DRAFT_RNG_SALT
+        off_i64 = offsets.reshape(-1).to(device=device, dtype=torch.int64)
+        for step in range(gamma):
+            step_logits = base_logits[:, step] + w2(w1[prev])
+            p_step = logits_to_probs(step_logits, temps, tks, tps)
+            if ids is None:
+                q_probs[:, step].copy_(p_step)
+            else:
+                q_probs[:, step].index_copy_(1, ids, p_step)
+            if base_logits.is_cuda:
+                prev = flashinfer.sampling.sampling_from_probs(
+                    p_step,
+                    deterministic=True,
+                    seed=draft_seeds,
+                    offset=off_i64 + step,
+                ).to(torch.long)
+            else:
+                sampled = []
+                for b in range(bs):
+                    gen = torch.Generator(device="cpu")
+                    gen.manual_seed(
+                        (int(draft_seeds[b].item()) ^ (int(off_i64[b].item()) + step))
+                        & 0x7FFFFFFFFFFFFFFF
+                    )
+                    sampled.append(torch.multinomial(p_step[b], 1, generator=gen)[0])
+                prev = torch.stack(sampled).to(device=device, dtype=torch.long)
+            if ids is not None:
+                prev = ids.index_select(0, prev)
+            out[:, step].copy_(prev)
+        return out, q_probs

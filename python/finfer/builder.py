@@ -102,8 +102,26 @@ class Engine:
     def step_overlap_with_outputs(self, epoch: int = 0) -> list[tuple[int, int, bool]] | None:
         return self.executor.step_overlap_with_outputs(epoch)
 
-    def run_until_done(self, *, overlap: bool = False) -> None:
-        self.executor.run_until_done(overlap=overlap)
+    def step_persistent_with_outputs(
+        self,
+        epoch: int = 0,
+        *,
+        burst_steps: int | None = None,
+        on_step_tokens: Any = None,
+    ) -> list[tuple[int, int, bool]] | None:
+        return self.executor.step_persistent_with_outputs(
+            epoch, burst_steps=burst_steps, on_step_tokens=on_step_tokens
+        )
+
+    def run_until_done(
+        self,
+        *,
+        overlap: bool = False,
+        persistent_burst_steps: int | None = None,
+    ) -> None:
+        self.executor.run_until_done(
+            overlap=overlap, persistent_burst_steps=persistent_burst_steps
+        )
 
     def outputs(self, req_id: int | None = None) -> GenerateOutput | list[GenerateOutput]:
         return self.executor.outputs(req_id)
@@ -205,6 +223,9 @@ class Engine:
         self.executor.kv_pool.kv_cache = torch.empty(0)
         spec_runner = self.executor.spec_runner
         if spec_runner is not None:
+            close_graphs = getattr(spec_runner, "close_graphs", None)
+            if callable(close_graphs):
+                close_graphs()
             draft_pool = getattr(spec_runner, "draft_kv_pool", None)
             if isinstance(draft_pool, KVPool):
                 draft_pool.kv_cache = torch.empty(0)
@@ -219,6 +240,9 @@ class Engine:
                     "confidence_head",
                     "_shared_embed_tokens",
                     "_shared_lm_head",
+                    "_ctx_kv_weight",
+                    "_k_norm_weights",
+                    "_markov_ws",
                 ):
                     if hasattr(draft_model, name):
                         setattr(draft_model, name, None)
@@ -264,10 +288,21 @@ class EngineBuilder:
         draft_model: Any | None = None,
         draft_budget_planner: Any | None = None,
         draft_verify_mode: str = "compact",
+        draft_kv_update: str = "all",
+        spec_burst_steps: int = 1,
     ) -> None:
+        burst_steps_int = int(spec_burst_steps)
+        if not 1 <= burst_steps_int <= 16:
+            raise ValueError(
+                f"spec_burst_steps must be in 1..16, got {spec_burst_steps}"
+            )
         if draft_verify_mode not in {"cap-accept", "compact"}:
             raise ValueError(
                 f"draft_verify_mode must be 'cap-accept' or 'compact', got {draft_verify_mode!r}"
+            )
+        if draft_kv_update not in {"all", "last"}:
+            raise ValueError(
+                f"draft_kv_update must be 'all' or 'last', got {draft_kv_update!r}"
             )
         if draft_budget_planner is not None:
             if not callable(getattr(draft_budget_planner, "plan_batch_budget", None)):
@@ -280,10 +315,16 @@ class EngineBuilder:
             raise ValueError(
                 f"draft_verify_mode={draft_verify_mode!r} requires draft_model"
             )
+        if draft_model is None and draft_kv_update != "all":
+            raise ValueError(
+                f"draft_kv_update={draft_kv_update!r} requires draft_model"
+            )
         self.model = model
         self.draft_model = draft_model
         self.draft_budget_planner = draft_budget_planner
         self.draft_verify_mode = draft_verify_mode
+        self.draft_kv_update = draft_kv_update
+        self.spec_burst_steps = burst_steps_int
         self.parallel: ParallelStrategy = parallel if parallel is not None else SingleGPU()
         if attention is None:
             attention = (
@@ -307,10 +348,11 @@ class EngineBuilder:
         self.enable_mixed_batch = bool(enable_mixed_batch)
         self.enable_overlap = bool(enable_overlap)
         if draft_model is not None:
-            # DSpark CUDA Graph capture is deferred; mixed batching stays unsupported.
-            self.enable_cuda_graph = False
-            self.enable_mixed_batch = False
+            # Prefill graphs stay unsupported for DSpark; mixed batching runs eagerly.
             self.prefill_graph_buckets = ()
+            if self.cuda_graph_buckets is None:
+                default_buckets = tuple(b for b in (1, 2, 4) if b <= self.max_batch)
+                self.cuda_graph_buckets = default_buckets or (self.max_batch,)
 
     def _validate_draft_model(self, draft_model: Any) -> None:
         if self.parallel.mesh.world_size != 1:
@@ -814,6 +856,7 @@ class EngineBuilder:
                 eos_token_ids=frozenset(int(t) for t in model_eos),
                 budget_planner=self.draft_budget_planner,
                 verify_mode=self.draft_verify_mode,
+                draft_kv_update=self.draft_kv_update,
             )
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -833,16 +876,17 @@ class EngineBuilder:
             enable_overlap=self.enable_overlap,
             spec_runner=spec_runner,
             max_seq_len=self.max_seq_len if draft_model is not None else None,
+            spec_burst_steps=self.spec_burst_steps,
         )
         reserved_after_capture = torch.cuda.memory_reserved(device)
         capture_bytes = max(0, reserved_after_capture - reserved_before_capture)
-        if prefill_graph_buckets:
+        if prefill_graph_buckets or (draft_model is not None and self.enable_cuda_graph):
             torch.cuda.empty_cache()
-        if prefill_graph_buckets:
-            graph_workspace = kv_pool.vram_bytes + ws_bytes + capture_bytes
+        if prefill_graph_buckets or (draft_model is not None and self.enable_cuda_graph):
+            graph_workspace = combined_kv_bytes + ws_bytes + capture_bytes
             if (
                 graph_workspace > _SAFE_KV_WORKSPACE_CEILING_BYTES
-                or weight_bytes + graph_workspace > total_budget_bytes
+                or total_weight_bytes + graph_workspace > total_budget_bytes
             ):
                 raise ValueError(
                     f"CUDA graph capture reserved {capture_bytes / _GIB:.2f} GiB, "
@@ -851,14 +895,16 @@ class EngineBuilder:
         if device.type == "cuda":
             torch.cuda.empty_cache()
         decode_buckets = sorted(int(b) for b in getattr(executor, "_decode_graphs", {}).keys())
+        spec_buckets = list(getattr(executor, "_spec_graph_buckets", ()))
         prefill_buckets = [
             int(graph.input_ids.numel()) for graph in getattr(executor, "_prefill_graphs", ())
         ]
         info_graph = cuda_memory(device)
         graph_pct = 100.0 * capture_bytes / max(1, total_vram)
         log.info(
-            "CUDA graphs: decode=%s prefill=%s | extra %s (%.1f%% of GPU VRAM) | build %.2fs | VRAM %s",
+            "CUDA graphs: decode=%s spec=%s prefill=%s | extra %s (%.1f%% of GPU VRAM) | build %.2fs | VRAM %s",
             decode_buckets,
+            spec_buckets,
             prefill_buckets,
             format_bytes(capture_bytes),
             graph_pct,

@@ -16,9 +16,12 @@ import sys
 import time
 from pathlib import Path
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
 _PYTHON_ROOT = str(Path(__file__).resolve().parents[1] / "python")
-if _PYTHON_ROOT not in sys.path:
-    sys.path.insert(0, _PYTHON_ROOT)
+sys.path[:] = [p for p in sys.path if p != _SCRIPT_DIR]
+if _PYTHON_ROOT in sys.path:
+    sys.path.remove(_PYTHON_ROOT)
+sys.path.insert(0, _PYTHON_ROOT)
 
 import torch
 

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+import inspect
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 
@@ -118,9 +119,13 @@ class Executor:
         enable_overlap: bool = True,
         spec_runner: DSparkRunner | None = None,
         max_seq_len: int | None = None,
+        spec_burst_steps: int = 1,
     ) -> None:
-        if spec_runner is not None and enable_mixed_batch:
-            raise ValueError("DSpark spec_runner requires enable_mixed_batch=False")
+        burst_steps_int = int(spec_burst_steps)
+        if not 1 <= burst_steps_int <= 16:
+            raise ValueError(
+                f"spec_burst_steps must be in 1..16, got {spec_burst_steps}"
+            )
         if (
             spec_runner is not None
             and enable_overlap
@@ -138,6 +143,7 @@ class Executor:
         self.sampler = sampler
         self.enable_mixed_batch = enable_mixed_batch
         self.spec_runner = spec_runner
+        self.spec_burst_steps = burst_steps_int
 
         self.core = _finfer_core.PyEngineCore(
             runtime_config.to_json(),
@@ -182,20 +188,32 @@ class Executor:
         self._cuda_graph_buckets: tuple[int, ...] = tuple(buckets)
         self.enable_cuda_graph = bool(enable_cuda_graph)
         self._decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._spec_graph_buckets: tuple[int, ...] = ()
         self._graph_input_ids: dict[int, torch.Tensor] = {}
         self._graph_logits: dict[int, torch.Tensor] = {}
         self._graph_pool = None
 
-        if (
-            self.enable_cuda_graph
-            and kv_pool.device.type == "cuda"
-            and bool(getattr(attention, "supports_cuda_graph", False))
-            and hasattr(model, "forward_step_decode_graph")
-            and bool(getattr(model, "_weights_loaded", False))
-            and hasattr(kv_store, "prepare_graph_capture")
-            and hasattr(attention, "prepare_graph_capture")
-        ):
-            self._capture_decode_graphs()
+        if self.enable_cuda_graph and kv_pool.device.type == "cuda":
+            if spec_runner is not None:
+                capture_fn = getattr(spec_runner, "capture_graphs", None)
+                if callable(capture_fn):
+                    cap_kwargs: dict[str, Any] = {}
+                    try:
+                        if "max_burst_steps" in inspect.signature(capture_fn).parameters:
+                            cap_kwargs["max_burst_steps"] = max(self.spec_burst_steps, 8)
+                    except (TypeError, ValueError):
+                        pass
+                    self._spec_graph_buckets = tuple(
+                        int(b) for b in capture_fn(self._cuda_graph_buckets, **cap_kwargs)
+                    )
+            elif (
+                bool(getattr(attention, "supports_cuda_graph", False))
+                and hasattr(model, "forward_step_decode_graph")
+                and bool(getattr(model, "_weights_loaded", False))
+                and hasattr(kv_store, "prepare_graph_capture")
+                and hasattr(attention, "prepare_graph_capture")
+            ):
+                self._capture_decode_graphs()
 
         self._prefill_graphs = (
             model.capture_prefill_graphs(prefill_graph_buckets)
@@ -315,8 +333,6 @@ class Executor:
                 f"prompt_len ({len(prompt)}) + max_new_tokens ({max_new_tokens}) "
                 f"exceeds max_seq_len ({self._max_seq_len})"
             )
-        if self.spec_runner is not None and not (temperature <= 0.0 or top_k == 1):
-            raise ValueError("DSpark phase 1 supports greedy decoding only")
 
         req_id = self._next_req_id
         self._next_req_id += 1
@@ -559,6 +575,31 @@ class Executor:
             blocks[idx] = block
         return blocks
 
+    def _configure_spec_slots(
+        self, recs: list[_RequestState], *, reset_stopped: bool
+    ) -> None:
+        assert self.spec_runner is not None
+        if not recs:
+            return
+        slots = [r.slot for r in recs]
+        cfg_limits = getattr(self.spec_runner, "configure_slot_limits", None)
+        if callable(cfg_limits):
+            cfg_limits(
+                slots,
+                [len(r.prompt_ids) + r.max_new_tokens - 1 for r in recs],
+                [r.ignore_eos for r in recs],
+                reset_stopped=reset_stopped,
+            )
+        cfg_sampling = getattr(self.spec_runner, "configure_slot_sampling", None)
+        if callable(cfg_sampling):
+            cfg_sampling(
+                slots,
+                [r.temperature for r in recs],
+                [r.top_k for r in recs],
+                [r.top_p for r in recs],
+                [r.seed for r in recs],
+            )
+
     def _launch_spec_step(
         self,
         plan_view,
@@ -568,6 +609,8 @@ class Executor:
         buf_idx: int,
     ) -> _PendingSpecDecode:
         assert self.spec_runner is not None
+        if initial_state:
+            self._configure_spec_slots(recs, reset_stopped=True)
         set_activity("decode overlap prepare KV metadata", watch=True)
         self.kv_store.apply_page_deltas(plan_view, self.kv_pool)
         set_activity(
@@ -784,7 +827,7 @@ class Executor:
 
         abort_steps = []
         try:
-            hdr = self.core.schedule_step(int(epoch), allow_mixed=False)
+            hdr = self.core.schedule_step(int(epoch), allow_mixed=self.enable_mixed_batch)
             if hdr is None:
                 return None
             abort_steps.append(int(hdr[1]))
@@ -812,6 +855,8 @@ class Executor:
         if not self.enable_overlap:
             return self.step_with_outputs(epoch)
         if self.spec_runner is not None:
+            if self.spec_burst_steps > 1 and self._pending_spec_decode is None:
+                return self.step_persistent_with_outputs(epoch)
             return self._step_overlap_spec(epoch)
 
         prev = self._pending_decode
@@ -1030,6 +1075,9 @@ class Executor:
             )
         remaining = [r.max_new_tokens - len(r.token_ids) for r in recs]
         ignore_eos = [r.ignore_eos for r in recs]
+        cfg_slots = getattr(self, "_configure_spec_slots", None)
+        if callable(cfg_slots):
+            cfg_slots(recs, reset_stopped=True)
         kv_store = getattr(self, "kv_store", None)
         verify_mode = getattr(self.spec_runner, "verify_mode", "compact")
         kv_method = (
@@ -1082,18 +1130,90 @@ class Executor:
         plan_view = self.plan_ring.view(ring_slot, hdr)
         return self._execute_scheduled_sync(plan_view)
 
+    @torch.no_grad()
+    def step_persistent_with_outputs(
+        self,
+        epoch: int = 0,
+        *,
+        burst_steps: int | None = None,
+        on_step_tokens: Callable[[int, dict[str, Any]], None] | None = None,
+    ) -> list[tuple[int, int, bool]] | None:
+        """Runs up to ``burst_steps`` speculative decode iterations in a single CUDA WHILE+SWITCH graph."""
+        if self._pending_spec_decode is not None:
+            return self._drain_pending_spec_decode()
+        if self._pending_decode is not None:
+            return self._drain_pending_decode()
+        if self.spec_runner is None or not hasattr(self.core, "schedule_decode_burst"):
+            return self.step_with_outputs(epoch)
+        max_burst = (
+            self.spec_burst_steps if burst_steps is None else max(1, min(16, int(burst_steps)))
+        )
+        res = self.core.schedule_decode_burst(
+            int(epoch), int(max_burst), allow_mixed=self.enable_mixed_batch
+        )
+        if res is None:
+            return None
+        hdr, reserved_lens = res
+        ring_slot = hdr[0]
+        step_id = int(hdr[1])
+        plan_view = self.plan_ring.view(ring_slot, hdr)
+        if plan_view.is_prefill:
+            return self._execute_scheduled_sync(plan_view)
+        req_slots = plan_view.req_slots.tolist()
+        req_gens = plan_view.req_generations.tolist()
+        recs = [
+            self._requests[self._active_by_slot[(int(s), int(g))]]
+            for s, g in zip(req_slots, req_gens)
+        ]
+        can_run_fn = getattr(self.spec_runner, "can_run_persistent_burst", None)
+        can_run = callable(can_run_fn) and bool(can_run_fn(plan_view))
+        if not can_run:
+            return self._execute_spec_sync(plan_view, recs, plan_view.seq_lens.tolist())
+        try:
+            self._configure_spec_slots(recs, reset_stopped=True)
+            self.kv_store.apply_page_deltas(plan_view, self.kv_pool)
+            accum_tokens, counts, _ = self.spec_runner.launch_persistent_burst(
+                plan_view,
+                reserved_lens,
+                max_steps=max_burst,
+                on_step_tokens=on_step_tokens,
+            )
+            remaining = [r.max_new_tokens - len(r.token_ids) for r in recs]
+            ignore_eos = [r.ignore_eos for r in recs]
+            blocks = finalize_emitted_tokens(
+                accum_tokens,
+                counts,
+                remaining,
+                self.eos_token_ids,
+                ignore_eos=ignore_eos,
+            )
+            return self._complete_decode_blocks(step_id, blocks)
+        except Exception:
+            self._abort_spec_steps([step_id])
+            raise
+
     def step(self, epoch: int = 0) -> bool:
         """Schedules, executes, samples, and completes one step. Returns ``False`` if idle."""
         return self.step_with_outputs(epoch) is not None
 
-    def run_until_done(self, *, overlap: bool = False) -> None:
+    def run_until_done(
+        self,
+        *,
+        overlap: bool = False,
+        persistent_burst_steps: int | None = None,
+    ) -> None:
         """Steps continuously until no live requests remain in `PyEngineCore`."""
         while (
             self.core.live_requests() > 0
             or self._pending_decode is not None
             or self._pending_spec_decode is not None
         ):
-            if overlap and self.enable_overlap:
+            if persistent_burst_steps is not None:
+                res = self.step_persistent_with_outputs(
+                    burst_steps=persistent_burst_steps
+                )
+                progressed = res is not None
+            elif overlap and self.enable_overlap:
                 res = self.step_overlap_with_outputs()
                 progressed = res is not None
             else:
