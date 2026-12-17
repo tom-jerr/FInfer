@@ -639,8 +639,8 @@ class EngineBuilder:
         )
         plan_ring = PlanRing(layout)
 
-        # 5. Load weights first, then allocate the proportional KV cache, configure
-        # adapters, and finally capture CUDA graphs.
+        # 5. Load target weights + allocate target KV, then draft weights + draft KV;
+        # finally configure adapters and capture CUDA graphs.
         required_attn_max_pages = max(num_pages, self.max_batch * max_pages_per_req)
         self._validate_pre_initialized_attention(
             required_max_pages=required_attn_max_pages,
@@ -658,12 +658,7 @@ class EngineBuilder:
         if hasattr(self.model, "allocate_scratch"):
             self.model.allocate_scratch(max_tokens)
 
-        if draft_model is not None:
-            set_activity("loading draft model weights", watch=True)
-            draft_model.load_weights(device=device, dtype=torch.bfloat16)
-            draft_model.attach_shared_modules(self.model.embed_tokens, self.model.lm_head)
-            clear_activity()
-
+        # Target weight + target KV are fully allocated before draft weights+KV load.
         kv_pool = KVPool(
             num_layers=cfg.num_hidden_layers,
             num_kv_heads=local_kv_heads,
@@ -675,6 +670,13 @@ class EngineBuilder:
             dtype=kv_dtype,
             device=device,
         )
+
+        if draft_model is not None:
+            set_activity("loading draft model weights", watch=True)
+            draft_model.load_weights(device=device, dtype=torch.bfloat16)
+            draft_model.attach_shared_modules(self.model.embed_tokens, self.model.lm_head)
+            clear_activity()
+
         draft_kv_pool: KVPool | None = None
         if draft_model is not None:
             draft_cfg = draft_model.config

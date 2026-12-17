@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
-import math
 import os
 from pathlib import Path
 import time
@@ -21,6 +19,16 @@ import torch.nn.functional as F
 from finfer.adapters.linear_torch import TorchLinearAdapter
 from finfer.adapters.norm import NormAdapter
 from finfer.kernels.adallm import AdaLLMNVFP4LinearAdapter
+from finfer.models.safetensors_io import (
+    DTYPE_MAP,
+    discover_safetensor_files,
+    load_batch_target_bytes,
+    load_task_batches,
+    load_worker_count,
+    plan_load_batches,
+    tensor_nbytes,
+    warm_file_cache,
+)
 from finfer.logging_utils import (
     clear_activity,
     cuda_memory,
@@ -47,34 +55,6 @@ if TYPE_CHECKING:
     from finfer.parallel.base import ParallelStrategy
 
 log = get_logger(__name__)
-
-_SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
-    "BOOL": 1,
-    "U8": 1,
-    "I8": 1,
-    "F8_E4M3": 1,
-    "F8_E5M2": 1,
-    "I16": 2,
-    "U16": 2,
-    "F16": 2,
-    "BF16": 2,
-    "I32": 4,
-    "U32": 4,
-    "F32": 4,
-    "I64": 8,
-    "U64": 8,
-    "F64": 8,
-}
-
-_DTYPE_MAP: dict[str, torch.dtype] = {
-    "bfloat16": torch.bfloat16,
-    "bf16": torch.bfloat16,
-    "float16": torch.float16,
-    "fp16": torch.float16,
-    "float32": torch.float32,
-    "fp32": torch.float32,
-}
-
 
 @dataclass(frozen=True)
 class _PrefillGraph:
@@ -110,55 +90,6 @@ class _Qwen3Layer(nn.Module):
         self.o_proj = o_proj
         self.gate_up_proj = gate_up_proj
         self.down_proj = down_proj
-
-
-def _warm_file_cache(paths: list[Path]) -> float:
-    """Ask the kernel to prefetch safetensors shards into the OS page cache."""
-    started = time.perf_counter()
-    total_bytes = 0
-    requested = 0
-    for path in paths:
-        try:
-            size = path.stat().st_size
-            total_bytes += size
-            fd = os.open(str(path), os.O_RDONLY)
-            try:
-                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
-                    try:
-                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
-                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
-                        requested += 1
-                    except OSError:
-                        pass
-            finally:
-                os.close(fd)
-        except OSError as exc:
-            log.warning("page cache warm-up skipped for %s: %s", path, exc)
-    elapsed_ms = (time.perf_counter() - started) * 1000.0
-    log.debug(
-        "page cache warm-up: files=%d bytes=%s fadvise_WILLNEED=%d elapsed=%.1f ms",
-        len(paths),
-        format_bytes(total_bytes),
-        requested,
-        elapsed_ms,
-    )
-    return elapsed_ms
-
-
-def _load_chunk(
-    path: str,
-    entries: list[tuple[str, str, bool]],
-    target_dtype: torch.dtype,
-) -> list[tuple[str, str, bool, torch.Tensor]]:
-    """Loads a chunk of tensors from one shard on a CPU worker thread."""
-    out: list[tuple[str, str, bool, torch.Tensor]] = []
-    with safe_open(path, framework="pt", device="cpu") as handle:
-        for name, canonical, is_quant in entries:
-            tensor = handle.get_tensor(name)
-            if not is_quant and tensor.dtype != target_dtype:
-                tensor = tensor.to(dtype=target_dtype)
-            out.append((name, canonical, is_quant, tensor))
-    return out
 
 
 class Qwen3:
@@ -207,7 +138,7 @@ class Qwen3:
         )
 
         self.eos_token_ids: tuple[int, ...] = self._load_eos_token_ids(raw)
-        self.dtype: torch.dtype = dtype if dtype is not None else _DTYPE_MAP[dtype_name.lower()]
+        self.dtype: torch.dtype = dtype if dtype is not None else DTYPE_MAP[dtype_name.lower()]
         self.device: torch.device = canonical_device(device)
         self.norm_adapter: NormAdapter = norm_adapter if norm_adapter is not None else NormAdapter()
         qcfg = raw.get("quantization_config") or {}
@@ -320,18 +251,7 @@ class Qwen3:
         return (bf16_elems + cfg.num_hidden_layers * per_layer_sharded) * self.dtype_bytes
 
     def _discover_safetensor_files(self) -> list[Path]:
-        index_path = self.model_path / "model.safetensors.index.json"
-        if index_path.is_file():
-            index_data = json.loads(index_path.read_text(encoding="utf-8"))
-            files = sorted(set(index_data.get("weight_map", {}).values()))
-            return [self.model_path / f for f in files]
-        single_path = self.model_path / "model.safetensors"
-        if single_path.is_file():
-            return [single_path]
-        shards = sorted(self.model_path.glob("*.safetensors"))
-        if not shards:
-            raise FileNotFoundError(f"No .safetensors files found in {self.model_path}")
-        return shards
+        return discover_safetensor_files(self.model_path)
 
     def load_weights(
         self,
@@ -397,13 +317,7 @@ class Qwen3:
                         or canonical.endswith(".weight_scale")
                         or canonical.endswith(".weight_global_scale")
                     )
-                    try:
-                        sl = f.get_slice(name)
-                        shape = sl.get_shape()
-                        dtype_name = sl.get_dtype()
-                        nbytes = int(math.prod(shape)) * _SAFETENSORS_DTYPE_BYTES.get(dtype_name, 2)
-                    except Exception:
-                        nbytes = 4 * 1024 * 1024
+                    nbytes = tensor_nbytes(f, name)
                     tasks.append(
                         {
                             "path": str(sf_path),
@@ -426,69 +340,22 @@ class Qwen3:
             max(1, min(8, os.cpu_count() or 4)),
             os.environ.get("FINFER_WEIGHT_LOAD_BATCH_MB", "256"),
         )
-        cache_warm_ms = _warm_file_cache(files)
+        cache_warm_ms = warm_file_cache(files)
 
         # Group tensors into size-bounded batches; within each batch, shard keys
         # are loaded by parallel CPU workers, and batches are pipelined so the
         # next batch's CPU/disk reads overlap the current batch's H2D copies.
-        try:
-            batch_target = int(os.environ.get("FINFER_WEIGHT_LOAD_BATCH_MB", "256")) * 1024 * 1024
-        except ValueError:
-            batch_target = 256 * 1024 * 1024
-        batch_target = max(32 * 1024 * 1024, batch_target)
-        batches: list[list[dict[str, Any]]] = []
-        current_batch: list[dict[str, Any]] = []
-        current_bytes = 0
-        for task in tasks:
-            if current_batch and current_bytes + task["nbytes"] > batch_target:
-                batches.append(current_batch)
-                current_batch = []
-                current_bytes = 0
-            current_batch.append(task)
-            current_bytes += task["nbytes"]
-        if current_batch:
-            batches.append(current_batch)
-
-        workers = max(1, min(8, os.cpu_count() or 4))
-        try:
-            workers = max(1, min(16, int(os.environ.get("FINFER_WEIGHT_LOAD_WORKERS", workers))))
-        except ValueError:
-            pass
+        batch_target = load_batch_target_bytes()
+        workers = load_worker_count()
+        batches = plan_load_batches(tasks, batch_target)
         raw_tensors: dict[str, torch.Tensor] = {}
-        executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="finfer-weight-load")
-
-        def _submit_batch(batch: list[dict[str, Any]]):
-            by_file: dict[str, list[tuple[str, str, bool]]] = {}
-            for task in batch:
-                by_file.setdefault(task["path"], []).append(
-                    (task["name"], task["canonical"], task["is_quant"])
-                )
-            futures = []
-            for path, entries in by_file.items():
-                chunks = max(1, min(workers, len(entries)))
-                chunk_size = (len(entries) + chunks - 1) // chunks
-                for offset in range(0, len(entries), chunk_size):
-                    futures.append(
-                        executor.submit(
-                            _load_chunk, path, entries[offset : offset + chunk_size], target_dtype
-                        )
-                    )
-            return futures
 
         loaded_tensors = 0
         loaded_bytes = 0
         tensor_started = time.perf_counter()
-        current_futures = _submit_batch(batches[0]) if batches else []
+        batch_iter = load_task_batches(tasks, target_dtype, batch_target, workers)
         try:
-            for batch_idx, batch in enumerate(batches):
-                results: list[tuple[str, str, bool, torch.Tensor]] = []
-                for future in current_futures:
-                    results.extend(future.result())
-                next_futures = (
-                    _submit_batch(batches[batch_idx + 1])
-                    if batch_idx + 1 < len(batches)
-                    else []
-                )
+            for batch_idx, (batch, results) in enumerate(batch_iter):
                 set_activity(
                     f"weight load H2D batch {batch_idx + 1}/{len(batches)} ({len(batch)} tensors)",
                     watch=True,
@@ -519,9 +386,8 @@ class Qwen3:
                     elapsed,
                     loaded_bytes / max(elapsed, 1e-9) / (1024 ** 3),
                 )
-                current_futures = next_futures
         finally:
-            executor.shutdown(wait=True)
+            batch_iter.close()
         clear_activity()
         tensor_elapsed = time.perf_counter() - tensor_started
         log.debug(

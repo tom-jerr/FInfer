@@ -8,11 +8,18 @@ import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from safetensors import safe_open
+import flashinfer
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from finfer.adapters.linear_torch import TorchLinearAdapter
+from finfer.adapters.norm import NormAdapter
+from finfer.models.safetensors_io import (
+    discover_named_tensor_tasks,
+    discover_safetensor_files,
+    load_tasks_to_device,
+)
 from finfer.specs import canonical_device
 
 if TYPE_CHECKING:
@@ -21,21 +28,25 @@ if TYPE_CHECKING:
 _OPTIONAL_WEIGHTS = frozenset({"confidence_head.proj.bias"})
 
 
-def _rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+def _rmsnorm_torch_ref(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    # CPU-only reference fallback for tiny unit tests; CUDA uses NormAdapter.
     x32 = x.float()
     return (
         x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps) * weight.float()
     ).to(x.dtype)
 
 
-def _apply_neox_rope(
+def _apply_neox_rope_torch(
     x: torch.Tensor, positions: torch.Tensor, theta: float
 ) -> torch.Tensor:
+    # CPU-only reference fallback for tiny unit tests; CUDA uses FlashInfer RoPE.
     head_dim = x.shape[-1]
     inv_freq = 1.0 / (
         theta ** (torch.arange(0, head_dim, 2, device=x.device, dtype=torch.float32) / head_dim)
     )
-    freqs = positions.to(torch.float32)[..., None] * inv_freq
+    freqs = positions.reshape(-1).to(torch.float32)[..., None] * inv_freq
     emb = torch.cat([freqs, freqs], dim=-1)
     cos = emb.cos()[..., None, :]
     sin = emb.sin()[..., None, :]
@@ -129,16 +140,12 @@ class DSparkConfig:
         )
 
 
-def _linear(weight: torch.Tensor, bias: torch.Tensor | None = None) -> nn.Linear:
-    layer = nn.Linear(weight.shape[1], weight.shape[0], bias=bias is not None, device="meta")
-    layer.weight = nn.Parameter(weight, requires_grad=False)
-    if bias is not None:
-        layer.bias = nn.Parameter(bias, requires_grad=False)
-    return layer
+def _linear(weight: torch.Tensor, bias: torch.Tensor | None = None) -> TorchLinearAdapter:
+    return TorchLinearAdapter(weight, bias)
 
 
 class _DSparkNorm(nn.Module):
-    """RMSNorm weight holder; norm math lives with the draft forward."""
+    """RMSNorm weight holder; norm math runs through ``NormAdapter``."""
 
     def __init__(self, weight: torch.Tensor) -> None:
         super().__init__()
@@ -231,14 +238,16 @@ class DSparkDraftModel:
         *,
         device: str | torch.device = "cpu",
         dtype: torch.dtype = torch.bfloat16,
+        norm_adapter: NormAdapter | None = None,
     ) -> None:
         self.model_path = Path(model_path)
         self.config = DSparkConfig.from_json(self.model_path / "config.json")
         self.device = canonical_device(device)
         self.dtype = dtype
+        self.norm_adapter = norm_adapter if norm_adapter is not None else NormAdapter()
         self._shared_embed_tokens: torch.Tensor | None = None
         self._shared_lm_head: nn.Module | None = None
-        self.fc: nn.Linear | None = None
+        self.fc: TorchLinearAdapter | None = None
         self.hidden_norm: _DSparkNorm | None = None
         self.norm: _DSparkNorm | None = None
         self.layers: list[_DSparkLayer] = []
@@ -314,32 +323,30 @@ class DSparkDraftModel:
     ) -> None:
         target_device = canonical_device(device if device is not None else self.device)
         target_dtype = dtype if dtype is not None else self.dtype
-        sf_path = self.model_path / "model.safetensors"
-        if not sf_path.is_file():
-            raise FileNotFoundError(f"DSpark weights not found at {sf_path}")
-
+        try:
+            files = discover_safetensor_files(self.model_path)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"DSpark weights not found at {self.model_path / 'model.safetensors'}"
+            ) from exc
         expected = self._weight_shapes()
-        with safe_open(str(sf_path), framework="pt", device="cpu") as handle:
-            present = set(handle.keys())
-            for name, shape in expected.items():
-                if name not in present:
-                    if name in _OPTIONAL_WEIGHTS:
-                        continue
-                    raise ValueError(f"missing required DSpark weight: {name}")
-                actual = tuple(handle.get_slice(name).get_shape())
-                if actual != shape:
-                    raise ValueError(
-                        f"shape mismatch for DSpark weight {name}: expected {shape}, got {actual}"
-                    )
-            tensors = {
-                name: handle.get_tensor(name).to(device=target_device, dtype=target_dtype)
-                for name in expected
-                if name in present
-            }
+        shapes, tasks = discover_named_tensor_tasks(files, list(expected))
+        for name, shape in expected.items():
+            if name not in shapes:
+                if name in _OPTIONAL_WEIGHTS:
+                    continue
+                raise ValueError(f"missing required DSpark weight: {name}")
+            if shapes[name] != shape:
+                raise ValueError(
+                    f"shape mismatch for DSpark weight {name}: expected {shape}, got {shapes[name]}"
+                )
+        tensors = load_tasks_to_device(
+            files, tasks, target_device=target_device, target_dtype=target_dtype
+        )
 
-        self.fc = _linear(tensors["fc.weight"])
-        self.hidden_norm = _DSparkNorm(tensors["hidden_norm.weight"])
-        self.norm = _DSparkNorm(tensors["norm.weight"])
+        fc = _linear(tensors["fc.weight"])
+        hidden_norm = _DSparkNorm(tensors["hidden_norm.weight"])
+        norm = _DSparkNorm(tensors["norm.weight"])
         layers: list[_DSparkLayer] = []
         for idx in range(self.config.num_hidden_layers):
             p = f"layers.{idx}"
@@ -358,24 +365,117 @@ class DSparkDraftModel:
                     down_proj=tensors[f"{p}.mlp.down_proj.weight"],
                 )
             )
-        self.layers = layers
-        self.markov_head = _DSparkMarkovHead(
+        markov_head = _DSparkMarkovHead(
             tensors["markov_head.markov_w1.weight"],
             tensors["markov_head.markov_w2.weight"],
         )
+        confidence_head = None
         if self.config.enable_confidence_head:
-            self.confidence_head = _DSparkConfidenceHead(
+            confidence_head = _DSparkConfidenceHead(
                 tensors["confidence_head.proj.weight"],
                 tensors.get("confidence_head.proj.bias"),
             )
-        else:
-            self.confidence_head = None
+        self.fc = fc
+        self.hidden_norm = hidden_norm
+        self.norm = norm
+        self.layers = layers
+        self.markov_head = markov_head
+        self.confidence_head = confidence_head
         self.device = target_device
         self.dtype = target_dtype
 
     def attach_shared_modules(self, embed_tokens: torch.Tensor, lm_head: nn.Module) -> None:
         self._shared_embed_tokens = embed_tokens
         self._shared_lm_head = lm_head
+
+    def _rmsnorm(
+        self, x: torch.Tensor, weight: torch.Tensor, eps: float
+    ) -> torch.Tensor:
+        if x.is_cuda:
+            return self.norm_adapter.rmsnorm(x, weight, eps)
+        return _rmsnorm_torch_ref(x, weight, eps)
+
+    def _rope_qk(
+        self, q: torch.Tensor, k: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        pos = positions.reshape(-1)
+        if q.is_cuda:
+            flashinfer.rope.apply_rope_pos_ids_inplace(
+                q,
+                k,
+                pos.to(torch.int32),
+                interleave=False,
+                rope_theta=self.config.rope_theta,
+            )
+            return q, k
+        theta = self.config.rope_theta
+        return (
+            _apply_neox_rope_torch(q, pos, theta),
+            _apply_neox_rope_torch(k, pos, theta),
+        )
+
+    def _rope_k(self, k: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        pos = positions.reshape(-1)
+        if k.is_cuda:
+            flashinfer.rope.apply_rope_pos_ids_inplace(
+                k[:, :0, :],
+                k,
+                pos.to(torch.int32),
+                interleave=False,
+                rope_theta=self.config.rope_theta,
+            )
+            return k
+        return _apply_neox_rope_torch(k, pos, self.config.rope_theta)
+
+    def _mlp_activation(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if gate.is_cuda:
+            return flashinfer.activation.silu_and_mul(torch.cat([gate, up], dim=-1))
+        return F.silu(gate) * up
+
+    def _block_attention(
+        self,
+        q: torch.Tensor,
+        k_all: torch.Tensor,
+        v_all: torch.Tensor,
+        valid: torch.Tensor,
+    ) -> torch.Tensor:
+        # q [bs, gamma, qo, hd]; k_all/v_all [bs, width, kv, hd]; valid [bs, width].
+        bs, gamma, qo_heads, head_dim = q.shape
+        if q.is_cuda:
+            # ponytail: per-request fixed-capacity dense KV gather + FlashInfer
+            # single_prefill custom mask; replace with fused non-causal paged attention
+            # if profiling shows the gather/mask overhead matters.
+            out = torch.empty(
+                (bs, gamma, qo_heads, head_dim), dtype=q.dtype, device=q.device
+            )
+            for b in range(bs):
+                mask = valid[b].view(1, -1).expand(gamma, -1).contiguous()
+                out[b].copy_(
+                    flashinfer.single_prefill_with_kv_cache(
+                        q[b],
+                        k_all[b],
+                        v_all[b],
+                        custom_mask=mask,
+                        causal=False,
+                        kv_layout="NHD",
+                    )
+                )
+            return out.reshape(bs, gamma, qo_heads * head_dim)
+        # CPU-only reference fallback for tiny unit tests.
+        repeat = qo_heads // int(k_all.shape[2])
+        k_rep = k_all.repeat_interleave(repeat, dim=2)
+        v_rep = v_all.repeat_interleave(repeat, dim=2)
+        q_t = q.permute(0, 2, 1, 3)
+        k_t = k_rep.permute(0, 2, 1, 3)
+        v_t = v_rep.permute(0, 2, 1, 3)
+        scores = torch.matmul(q_t, k_t.transpose(-1, -2)) * (head_dim**-0.5)
+        scores = scores.masked_fill(~valid[:, None, None, :], float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        return (
+            torch.matmul(probs, v_t)
+            .permute(0, 2, 1, 3)
+            .reshape(bs, gamma, qo_heads * head_dim)
+        )
 
     def project_target_hidden(self, packed_aux: torch.Tensor) -> torch.Tensor:
         cfg = self.config
@@ -386,7 +486,7 @@ class DSparkDraftModel:
             )
         if self.fc is None or self.hidden_norm is None:
             raise ValueError("DSpark draft weights are not loaded")
-        return _rmsnorm(self.fc(packed_aux), self.hidden_norm.weight, cfg.rms_norm_eps)
+        return self._rmsnorm(self.fc(packed_aux), self.hidden_norm.weight, cfg.rms_norm_eps)
 
     def write_context_kv(
         self,
@@ -396,8 +496,7 @@ class DSparkDraftModel:
         page_table_gpu: torch.Tensor,
         draft_kv_pool: KVPool,
     ) -> None:
-        # ponytail: explicit PyTorch K/V projection and scatter in Phase 1; Phase 2
-        # replaces this with a FlashInfer fused context-KV kernel + CUDA Graph.
+        # ponytail: per-layer eager K/V projection and scatter; fuse in Phase 4 if hot.
         cfg = self.config
         pos = positions.reshape(-1)
         req = req_slots.reshape(-1)
@@ -414,10 +513,10 @@ class DSparkDraftModel:
         head_dim = cfg.head_dim
         for layer_idx, layer in enumerate(self.layers):
             attn = layer.self_attn
-            k = F.linear(ctx, attn.k_proj.weight).view(-1, kv_heads, head_dim)
-            k = _rmsnorm(k, attn.k_norm.weight, cfg.rms_norm_eps)
-            k = _apply_neox_rope(k, pos, cfg.rope_theta)
-            v = F.linear(ctx, attn.v_proj.weight).view(-1, kv_heads, head_dim)
+            k = attn.k_proj(ctx).view(-1, kv_heads, head_dim)
+            k = self._rmsnorm(k, attn.k_norm.weight, cfg.rms_norm_eps)
+            k = self._rope_k(k, pos)
+            v = attn.v_proj(ctx).view(-1, kv_heads, head_dim)
             _write_kv_tokens(
                 draft_kv_pool.kv_cache,
                 layer_idx,
@@ -445,50 +544,44 @@ class DSparkDraftModel:
         bs = int(x.shape[0])
         gamma = int(x.shape[1])
         kv_heads = cfg.num_key_value_heads
+        qo_heads = cfg.num_attention_heads
         head_dim = cfg.head_dim
-        repeat = cfg.num_attention_heads // kv_heads
-        scale = head_dim**-0.5
+        eps = cfg.rms_norm_eps
         for layer_idx, layer in enumerate(self.layers):
             attn = layer.self_attn
-            h = _rmsnorm(x, layer.input_layernorm.weight, cfg.rms_norm_eps)
-            q = F.linear(h, attn.q_proj.weight).view(
-                bs, gamma, cfg.num_attention_heads, head_dim
-            )
-            k = F.linear(h, attn.k_proj.weight).view(bs, gamma, kv_heads, head_dim)
-            v = F.linear(h, attn.v_proj.weight).view(bs, gamma, kv_heads, head_dim)
-            q = _rmsnorm(q, attn.q_norm.weight, cfg.rms_norm_eps)
-            k = _rmsnorm(k, attn.k_norm.weight, cfg.rms_norm_eps)
-            q = _apply_neox_rope(q, block_positions, cfg.rope_theta)
-            k = _apply_neox_rope(k, block_positions, cfg.rope_theta)
+            h = self._rmsnorm(x, layer.input_layernorm.weight, eps)
+            q = attn.q_proj(h).view(bs * gamma, qo_heads, head_dim)
+            k = attn.k_proj(h).view(bs * gamma, kv_heads, head_dim)
+            v = attn.v_proj(h).view(bs * gamma, kv_heads, head_dim)
+            q = self._rmsnorm(q, attn.q_norm.weight, eps)
+            k = self._rmsnorm(k, attn.k_norm.weight, eps)
+            q, k = self._rope_qk(q, k, block_positions)
             block_req = req[:, None].expand(bs, gamma)
             _write_kv_tokens(
                 draft_kv_pool.kv_cache,
                 layer_idx,
-                k.reshape(-1, kv_heads, head_dim),
-                v.reshape(-1, kv_heads, head_dim),
+                k,
+                v,
                 block_positions.reshape(-1),
                 block_req.reshape(-1),
                 page_table_gpu,
                 draft_kv_pool.page_size,
             )
             cache = draft_kv_pool.kv_cache[layer_idx]
-            k_all = cache[phys, 0, offsets[None, :]].repeat_interleave(repeat, dim=2)
-            v_all = cache[phys, 1, offsets[None, :]].repeat_interleave(repeat, dim=2)
-            q_t = q.transpose(1, 2)
-            k_t = k_all.transpose(1, 2)
-            v_t = v_all.transpose(1, 2)
-            scores = torch.matmul(q_t, k_t.transpose(-1, -2)) * scale
-            scores = scores.masked_fill(~valid[:, None, None, :], float("-inf"))
-            probs = torch.softmax(scores, dim=-1)
-            attn_out = torch.matmul(probs, v_t).transpose(1, 2).reshape(
-                bs, gamma, cfg.num_attention_heads * head_dim
+            k_all = cache[phys, 0, offsets[None, :]]
+            v_all = cache[phys, 1, offsets[None, :]]
+            attn_out = self._block_attention(
+                q.view(bs, gamma, qo_heads, head_dim),
+                k_all,
+                v_all,
+                valid,
             )
-            x = x + F.linear(attn_out, attn.o_proj.weight)
-            h2 = _rmsnorm(x, layer.post_attention_layernorm.weight, cfg.rms_norm_eps)
-            gate = F.linear(h2, layer.mlp.gate_proj.weight)
-            up = F.linear(h2, layer.mlp.up_proj.weight)
-            x = x + F.linear(F.silu(gate) * up, layer.mlp.down_proj.weight)
-        return _rmsnorm(x, self.norm.weight, cfg.rms_norm_eps)
+            x = x + attn.o_proj(attn_out)
+            h2 = self._rmsnorm(x, layer.post_attention_layernorm.weight, eps)
+            gate = layer.mlp.gate_proj(h2)
+            up = layer.mlp.up_proj(h2)
+            x = x + layer.mlp.down_proj(self._mlp_activation(gate, up))
+        return self._rmsnorm(x, self.norm.weight, eps)
 
     def forward_block_hidden(
         self,
@@ -498,8 +591,7 @@ class DSparkDraftModel:
         page_table_gpu: torch.Tensor,
         draft_kv_pool: KVPool,
     ) -> torch.Tensor:
-        # ponytail: explicit PyTorch non-causal attention and KV gather in Phase 1;
-        # Phase 2 replaces this with FlashInfer non-causal paged attention + CUDA Graph.
+        # ponytail: eager dynamic max_len host read; overlap uses the fixed device path.
         cfg = self.config
         if self._shared_embed_tokens is None:
             raise ValueError("shared target embed_tokens are not attached")
@@ -548,8 +640,8 @@ class DSparkDraftModel:
         draft_kv_pool: KVPool,
     ) -> torch.Tensor:
         """Fixed-capacity non-causal draft block forward using only device tensor ops."""
-        # ponytail: eager PyTorch fixed-capacity attention; Phase 3/4 can replace with
-        # FlashInfer non-causal paged attention + CUDA Graph once correctness gates pass.
+        # ponytail: eager fixed-capacity FlashInfer gather/mask attention; Phase 4 can
+        # wrap this in CUDA Graph buckets once parity/overlap gates are stable.
         cfg = self.config
         if self._shared_embed_tokens is None:
             raise ValueError("shared target embed_tokens are not attached")
@@ -661,10 +753,10 @@ class DSparkDraftModel:
         head_dim = cfg.head_dim
         for layer_idx, layer in enumerate(self.layers):
             attn = layer.self_attn
-            k = F.linear(ctx, attn.k_proj.weight).view(-1, kv_heads, head_dim)
-            k = _rmsnorm(k, attn.k_norm.weight, cfg.rms_norm_eps)
-            k = _apply_neox_rope(k, positions, cfg.rope_theta)
-            v = F.linear(ctx, attn.v_proj.weight).view(-1, kv_heads, head_dim)
+            k = attn.k_proj(ctx).view(-1, kv_heads, head_dim)
+            k = self._rmsnorm(k, attn.k_norm.weight, cfg.rms_norm_eps)
+            k = self._rope_k(k, positions)
+            v = attn.v_proj(ctx).view(-1, kv_heads, head_dim)
             cache = draft_kv_pool.kv_cache[layer_idx]
             cache[phys_flat, 0, offsets_flat] = k.to(cache.dtype)
             cache[phys_flat, 1, offsets_flat] = v.to(cache.dtype)
@@ -681,7 +773,7 @@ class DSparkDraftModel:
         if self.markov_head is None:
             raise ValueError("DSpark draft weights are not loaded")
         w1 = self.markov_head.markov_w1.weight
-        w2 = self.markov_head.markov_w2.weight
+        w2 = self.markov_head.markov_w2
         gamma = int(base_logits.shape[1])
         device = base_logits.device
         prev = anchor_tokens.reshape(-1).to(device=device, dtype=torch.long)
@@ -689,7 +781,7 @@ class DSparkDraftModel:
             (int(base_logits.shape[0]), gamma), dtype=torch.long, device=device
         )
         for step in range(gamma):
-            bias = F.linear(w1[prev], w2)
+            bias = w2(w1[prev])
             prev = (base_logits[:, step] + bias).argmax(dim=-1)
             out[:, step] = prev
         return out

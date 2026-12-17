@@ -22,8 +22,10 @@ from finfer import (
     EngineBuilder,
     Executor,
     KVPool,
+    NormAdapter,
     Qwen3,
     TensorParallel,
+    TorchLinearAdapter,
     TorchRefAttention,
 )
 from finfer.speculative import (
@@ -100,7 +102,7 @@ def test_qwen3_aux_hidden_matches_hf_output_hidden_states() -> None:
         )
 
 
-def write_tiny_dspark_checkpoint(root: Path) -> Path:
+def write_tiny_dspark_checkpoint(root: Path, *, head_dim: int = 8) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     config = {
         "hidden_size": 16,
@@ -108,7 +110,7 @@ def write_tiny_dspark_checkpoint(root: Path) -> Path:
         "num_hidden_layers": 2,
         "num_attention_heads": 2,
         "num_key_value_heads": 1,
-        "head_dim": 8,
+        "head_dim": head_dim,
         "vocab_size": 32,
         "block_size": 3,
         "mask_token_id": 31,
@@ -136,17 +138,19 @@ def write_tiny_dspark_checkpoint(root: Path) -> Path:
         "confidence_head.proj.weight": (1, 20),
         "confidence_head.proj.bias": (1,),
     }
+    q_out = 2 * head_dim
+    kv_out = head_dim
     for i in range(2):
         p = f"layers.{i}"
         shapes |= {
             f"{p}.input_layernorm.weight": (16,),
             f"{p}.post_attention_layernorm.weight": (16,),
-            f"{p}.self_attn.q_norm.weight": (8,),
-            f"{p}.self_attn.k_norm.weight": (8,),
-            f"{p}.self_attn.q_proj.weight": (16, 16),
-            f"{p}.self_attn.k_proj.weight": (8, 16),
-            f"{p}.self_attn.v_proj.weight": (8, 16),
-            f"{p}.self_attn.o_proj.weight": (16, 16),
+            f"{p}.self_attn.q_norm.weight": (head_dim,),
+            f"{p}.self_attn.k_norm.weight": (head_dim,),
+            f"{p}.self_attn.q_proj.weight": (q_out, 16),
+            f"{p}.self_attn.k_proj.weight": (kv_out, 16),
+            f"{p}.self_attn.v_proj.weight": (kv_out, 16),
+            f"{p}.self_attn.o_proj.weight": (16, q_out),
             f"{p}.mlp.gate_proj.weight": (24, 16),
             f"{p}.mlp.up_proj.weight": (24, 16),
             f"{p}.mlp.down_proj.weight": (16, 24),
@@ -174,6 +178,38 @@ def test_dspark_config_and_weight_loader(tmp_path: Path) -> None:
     draft.attach_shared_modules(embed, head)
     assert draft._shared_embed_tokens is embed
     assert draft._shared_lm_head is head
+
+
+def test_dspark_modules_reuse_framework_adapters(tmp_path: Path) -> None:
+    draft = _tiny_draft_with_shared(tmp_path / "dspark")
+    assert isinstance(draft.norm_adapter, NormAdapter)
+    assert isinstance(draft.fc, TorchLinearAdapter)
+    assert isinstance(draft.hidden_norm, torch.nn.Module)
+    layer = draft.layers[0]
+    for module in (
+        layer.self_attn.q_proj,
+        layer.self_attn.k_proj,
+        layer.self_attn.v_proj,
+        layer.self_attn.o_proj,
+        layer.mlp.gate_proj,
+        layer.mlp.up_proj,
+        layer.mlp.down_proj,
+        draft.markov_head.markov_w1,
+        draft.markov_head.markov_w2,
+        draft.confidence_head.proj,
+    ):
+        assert isinstance(module, TorchLinearAdapter)
+        assert hasattr(module, "weight")
+    x = torch.randn(2, 20, dtype=torch.float32)
+    expected = F.linear(
+        x, draft.confidence_head.proj.weight, draft.confidence_head.proj.bias
+    )
+    assert torch.allclose(draft.confidence_head.proj(x), expected)
+    head_w1 = draft.markov_head.markov_w1.weight
+    head_w2 = draft.markov_head.markov_w2
+    assert torch.allclose(
+        head_w2(head_w1[:2]), F.linear(head_w1[:2], head_w2.weight)
+    )
 
 
 def test_dspark_loader_rejects_missing_or_mismatched_weights(tmp_path: Path) -> None:
@@ -206,8 +242,9 @@ def _tiny_draft_with_shared(
     *,
     device: str | torch.device = "cpu",
     dtype: torch.dtype = torch.float32,
+    head_dim: int = 8,
 ) -> DSparkDraftModel:
-    path = write_tiny_dspark_checkpoint(root)
+    path = write_tiny_dspark_checkpoint(root, head_dim=head_dim)
     draft = DSparkDraftModel(path, device=device, dtype=dtype)
     draft.load_weights()
     with safe_open(str(path / "model.safetensors"), framework="pt") as handle:
@@ -224,11 +261,12 @@ def _tiny_kv_pool(
     *,
     device: str | torch.device = "cpu",
     dtype: torch.dtype = torch.float32,
+    head_dim: int = 8,
 ) -> KVPool:
     pool = KVPool(
         num_layers=2,
         num_kv_heads=1,
-        head_dim=8,
+        head_dim=head_dim,
         num_pages=8,
         page_size=4,
         max_batch=2,
@@ -249,7 +287,11 @@ def _ref_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Ten
 def _ref_rope(x: torch.Tensor, positions: torch.Tensor, theta: float) -> torch.Tensor:
     head_dim = x.shape[-1]
     inv_freq = 1.0 / (
-        theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+        theta
+        ** (
+            torch.arange(0, head_dim, 2, device=x.device, dtype=torch.float32)
+            / head_dim
+        )
     )
     freqs = positions.float()[..., None] * inv_freq
     emb = torch.cat([freqs, freqs], dim=-1)
@@ -298,10 +340,12 @@ def _ref_block_hidden(
     cfg = draft.config
     embed = draft._shared_embed_tokens
     _, ctx_pairs = _ref_context_kv(draft, packed_aux, context_positions)
-    input_ids = torch.full((cfg.gamma,), draft.mask_token_id, dtype=torch.long)
+    input_ids = torch.full(
+        (cfg.gamma,), draft.mask_token_id, dtype=torch.long, device=embed.device
+    )
     input_ids[0] = anchor_token
     x = F.embedding(input_ids, embed)
-    positions = context_len + torch.arange(cfg.gamma)
+    positions = context_len + torch.arange(cfg.gamma, device=embed.device)
     scale = cfg.head_dim**-0.5
     repeat = cfg.num_attention_heads // cfg.num_key_value_heads
     block_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
@@ -478,11 +522,17 @@ def test_dspark_block_forward_masks_per_request_context_len(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_dspark_block_forward_device_matches_cpu(tmp_path: Path) -> None:
     device = torch.device("cuda")
-    draft = _tiny_draft_with_shared(tmp_path / "dspark", device=device)
-    pool = _tiny_kv_pool(device=device)
+    draft = _tiny_draft_with_shared(
+        tmp_path / "dspark", device=device, dtype=torch.bfloat16, head_dim=64
+    )
+    pool = _tiny_kv_pool(device=device, dtype=torch.bfloat16, head_dim=64)
     g = torch.Generator().manual_seed(13)
-    packed_a = torch.randn(6, 32, generator=g, dtype=torch.float32).to(device)
-    packed_b = torch.randn(2, 32, generator=g, dtype=torch.float32).to(device)
+    packed_a = torch.randn(6, 32, generator=g, dtype=torch.float32).to(
+        device=device, dtype=torch.bfloat16
+    )
+    packed_b = torch.randn(2, 32, generator=g, dtype=torch.float32).to(
+        device=device, dtype=torch.bfloat16
+    )
     draft.write_context_kv(
         packed_a,
         torch.arange(6, dtype=torch.long, device=device),
@@ -511,8 +561,8 @@ def test_dspark_block_forward_device_matches_cpu(tmp_path: Path) -> None:
         anchors, context_lens, req_slots, pool.page_table_gpu, pool
     )
     assert device_out.shape == (2, 3, 16)
-    assert torch.allclose(device_out, cpu_out, atol=1e-4)
-    assert torch.allclose(pool.kv_cache, device_kv, atol=1e-5)
+    assert torch.allclose(device_out, cpu_out, atol=1e-2)
+    assert torch.allclose(pool.kv_cache, device_kv, atol=1e-2)
     # Block KV writes land on mapped physical pages, never on the scratch page.
     assert torch.equal(pool.kv_cache[:, pool.scratch_page_id], scratch_before)
     # Static capacity check only: page table capacity must hold the whole block.
@@ -541,15 +591,21 @@ def test_dspark_block_forward_device_matches_cpu(tmp_path: Path) -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_dspark_write_context_kv_device_matches_cpu(tmp_path: Path) -> None:
     device = torch.device("cuda")
-    draft = _tiny_draft_with_shared(tmp_path / "dspark", device=device)
-    pool_dev = _tiny_kv_pool(device=device)
-    pool_ref = _tiny_kv_pool(device=device)
+    draft = _tiny_draft_with_shared(
+        tmp_path / "dspark", device=device, dtype=torch.bfloat16, head_dim=64
+    )
+    pool_dev = _tiny_kv_pool(device=device, dtype=torch.bfloat16, head_dim=64)
+    pool_ref = _tiny_kv_pool(device=device, dtype=torch.bfloat16, head_dim=64)
     g = torch.Generator().manual_seed(29)
-    sentinel = torch.randn(pool_dev.kv_cache.shape, generator=g, dtype=torch.float32).to(device)
+    sentinel = torch.randn(pool_dev.kv_cache.shape, generator=g, dtype=torch.float32).to(
+        device=device, dtype=torch.bfloat16
+    )
     pool_dev.kv_cache.copy_(sentinel)
     pool_ref.kv_cache.copy_(sentinel)
 
-    packed = torch.randn(2 * 4, 32, generator=g, dtype=torch.float32).to(device)
+    packed = torch.randn(2 * 4, 32, generator=g, dtype=torch.float32).to(
+        device=device, dtype=torch.bfloat16
+    )
     context_lens = torch.tensor([5, 7], dtype=torch.long, device=device)
     counts = torch.tensor([3, 1], dtype=torch.int32, device=device)
     req_slots = torch.tensor([1, 0], dtype=torch.long, device=device)
@@ -569,10 +625,159 @@ def test_dspark_write_context_kv_device_matches_cpu(tmp_path: Path) -> None:
     )
 
     live = slice(0, pool_dev.num_pages)
-    assert torch.allclose(pool_dev.kv_cache[:, live], pool_ref.kv_cache[:, live], atol=1e-4)
+    assert torch.allclose(pool_dev.kv_cache[:, live], pool_ref.kv_cache[:, live], atol=1e-2)
     # Scratch page is the only place invalid grid columns may write.
     expected_scratch = sentinel[:, pool_dev.scratch_page_id].clone()
     assert not torch.equal(pool_dev.kv_cache[:, pool_dev.scratch_page_id], expected_scratch)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_flashinfer_context_kv_matches_torch_reference(tmp_path: Path) -> None:
+    device = torch.device("cuda")
+    draft = _tiny_draft_with_shared(
+        tmp_path / "dspark", device=device, dtype=torch.bfloat16, head_dim=64
+    )
+    pool = _tiny_kv_pool(device=device, dtype=torch.bfloat16, head_dim=64)
+    g = torch.Generator().manual_seed(7)
+    packed = torch.randn(6, 32, generator=g, dtype=torch.float32).to(
+        device=device, dtype=torch.bfloat16
+    )
+    positions = torch.arange(6, device=device, dtype=torch.long)
+    req_slots = torch.zeros(6, device=device, dtype=torch.long)
+
+    draft.write_context_kv(packed, positions, req_slots, pool.page_table_gpu, pool)
+
+    expected_ctx, expected_kv = _ref_context_kv(draft, packed, positions)
+    assert torch.allclose(
+        draft.project_target_hidden(packed), expected_ctx, atol=5e-2, rtol=2e-2
+    )
+    for layer_idx, (exp_k, exp_v) in enumerate(expected_kv):
+        for i in range(6):
+            pos = int(positions[i].item())
+            page = int(pool.page_table_gpu[int(req_slots[i]), pos // pool.page_size].item())
+            off = pos % pool.page_size
+            assert torch.allclose(
+                pool.kv_cache[layer_idx, page, 0, off], exp_k[i], atol=5e-2, rtol=2e-2
+            )
+            assert torch.allclose(
+                pool.kv_cache[layer_idx, page, 1, off], exp_v[i], atol=5e-2, rtol=2e-2
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_flashinfer_block_forward_matches_torch_reference(tmp_path: Path) -> None:
+    device = torch.device("cuda")
+    draft = _tiny_draft_with_shared(
+        tmp_path / "dspark", device=device, dtype=torch.bfloat16, head_dim=64
+    )
+    pool = _tiny_kv_pool(device=device, dtype=torch.bfloat16, head_dim=64)
+    g = torch.Generator().manual_seed(13)
+    packed_a = torch.randn(6, 32, generator=g, dtype=torch.float32).to(
+        device=device, dtype=torch.bfloat16
+    )
+    packed_b = torch.randn(2, 32, generator=g, dtype=torch.float32).to(
+        device=device, dtype=torch.bfloat16
+    )
+    draft.write_context_kv(
+        packed_a,
+        torch.arange(6, device=device),
+        torch.zeros(6, device=device, dtype=torch.long),
+        pool.page_table_gpu,
+        pool,
+    )
+    draft.write_context_kv(
+        packed_b,
+        torch.arange(2, device=device),
+        torch.ones(2, device=device, dtype=torch.long),
+        pool.page_table_gpu,
+        pool,
+    )
+
+    actual = draft.forward_block_hidden_device(
+        torch.tensor([5, 7], device=device),
+        torch.tensor([6, 2], device=device),
+        torch.tensor([0, 1], device=device),
+        pool.page_table_gpu,
+        pool,
+    )
+    ref_a, _ = _ref_block_hidden(
+        draft, packed_a, torch.arange(6, device=device), 5, context_len=6, causal=False
+    )
+    ref_b, block_kv_b = _ref_block_hidden(
+        draft, packed_b, torch.arange(2, device=device), 7, context_len=2, causal=False
+    )
+    assert torch.allclose(actual[0], ref_a.to(actual.dtype), atol=1e-1, rtol=2e-2)
+    assert torch.allclose(actual[1], ref_b.to(actual.dtype), atol=1e-1, rtol=2e-2)
+    layer0_k, layer0_v = block_kv_b[0]
+    for rel, pos in enumerate(range(2, 5)):
+        page = int(pool.page_table_gpu[1, pos // pool.page_size].item())
+        off = pos % pool.page_size
+        assert torch.allclose(
+            pool.kv_cache[0, page, 0, off].float(), layer0_k[rel].float(), atol=5e-2, rtol=2e-2
+        )
+        assert torch.allclose(
+            pool.kv_cache[0, page, 1, off].float(), layer0_v[rel].float(), atol=5e-2, rtol=2e-2
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_cuda_path_uses_flashinfer_ops(tmp_path: Path, monkeypatch) -> None:
+    import flashinfer
+
+    calls = {"norm": 0, "rope": 0, "silu": 0, "attention": 0}
+    orig_norm = flashinfer.norm.rmsnorm
+    orig_rope = flashinfer.rope.apply_rope_pos_ids_inplace
+    orig_silu = flashinfer.activation.silu_and_mul
+    orig_attn = flashinfer.single_prefill_with_kv_cache
+
+    def spy_norm(*args, **kwargs):
+        calls["norm"] += 1
+        return orig_norm(*args, **kwargs)
+
+    def spy_rope(*args, **kwargs):
+        calls["rope"] += 1
+        return orig_rope(*args, **kwargs)
+
+    def spy_silu(*args, **kwargs):
+        calls["silu"] += 1
+        return orig_silu(*args, **kwargs)
+
+    def spy_attn(*args, **kwargs):
+        calls["attention"] += 1
+        return orig_attn(*args, **kwargs)
+
+    monkeypatch.setattr(flashinfer.norm, "rmsnorm", spy_norm)
+    monkeypatch.setattr(flashinfer.rope, "apply_rope_pos_ids_inplace", spy_rope)
+    monkeypatch.setattr(flashinfer.activation, "silu_and_mul", spy_silu)
+    monkeypatch.setattr(flashinfer, "single_prefill_with_kv_cache", spy_attn)
+
+    device = torch.device("cuda")
+    draft = _tiny_draft_with_shared(
+        tmp_path / "dspark", device=device, dtype=torch.bfloat16, head_dim=64
+    )
+    pool = _tiny_kv_pool(device=device, dtype=torch.bfloat16, head_dim=64)
+    g = torch.Generator().manual_seed(7)
+    packed = torch.randn(4, 32, generator=g, dtype=torch.float32).to(
+        device=device, dtype=torch.bfloat16
+    )
+    draft.write_context_kv(
+        packed,
+        torch.arange(4, device=device),
+        torch.zeros(4, device=device, dtype=torch.long),
+        pool.page_table_gpu,
+        pool,
+    )
+    draft.forward_block_hidden_device(
+        torch.tensor([5], device=device),
+        torch.tensor([4], device=device),
+        torch.tensor([0], device=device),
+        pool.page_table_gpu,
+        pool,
+    )
+    assert calls["norm"] > 0
+    assert calls["rope"] > 0
+    assert calls["silu"] > 0
+    assert calls["attention"] > 0
 
 
 def test_greedy_accept_tokens_gpu_matches_reference() -> None:
@@ -1499,6 +1704,67 @@ def test_builder_draft_overlap_page_table_slack(monkeypatch) -> None:
                 ex.submit([1, 2, 3], max_new_tokens=54, temperature=0.0)
         finally:
             engine.close()
+
+
+@pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")
+def test_builder_loads_target_weights_kv_before_draft(monkeypatch) -> None:
+    import finfer.builder as builder_module
+
+    events: list[str] = []
+    target_pools: list[KVPool] = []
+    draft_pools: list[KVPool] = []
+    model = Qwen3(_QWEN3_06B, device="cpu")
+    monkeypatch.setattr(
+        model, "load_weights", lambda *args, **kwargs: events.append("target_load")
+    )
+
+    class _LoggingDraft(_SmallDraftStub):
+        def load_weights(self, *args, **kwargs) -> None:
+            events.append("draft_load")
+
+        def attach_shared_modules(self, *args, **kwargs) -> None:
+            events.append("draft_attach")
+
+    real_kvpool = builder_module.KVPool
+
+    class _LoggingKVPool(real_kvpool):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            num_layers = kwargs.get("num_layers", args[0] if args else None)
+            if num_layers == model.config.num_hidden_layers:
+                events.append("target_kv")
+                target_pools.append(self)
+            else:
+                events.append("draft_kv")
+                draft_pools.append(self)
+
+    monkeypatch.setattr(builder_module, "KVPool", _LoggingKVPool)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *args, **kwargs: 0)
+    engine = EngineBuilder(
+        model=model,
+        draft_model=_LoggingDraft(),
+        attention=TorchRefAttention(),
+        max_batch=2,
+        max_seq_len=64,
+        max_prefill_tokens=32,
+        page_size=16,
+        enable_overlap=False,
+    ).build()
+    try:
+        assert events == [
+            "target_load",
+            "target_kv",
+            "draft_load",
+            "draft_attach",
+            "draft_kv",
+        ]
+        assert len(target_pools) == 1 and len(draft_pools) == 1
+        ex = engine.executor
+        assert ex.kv_pool is target_pools[0]
+        assert ex.spec_runner.draft_kv_pool is draft_pools[0]
+        assert ex.spec_runner.draft_kv_pool.page_table_gpu is ex.kv_pool.page_table_gpu
+    finally:
+        engine.close()
 
 
 @pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")
