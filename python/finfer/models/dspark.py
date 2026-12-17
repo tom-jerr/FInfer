@@ -766,6 +766,50 @@ class DSparkDraftModel:
             raise ValueError("shared target lm_head is not attached")
         return self._shared_lm_head(hidden)
 
+    def compute_confidence(
+        self,
+        hidden: torch.Tensor,
+        anchor_tokens: torch.Tensor,
+        draft_tokens: torch.Tensor,
+    ) -> torch.Tensor:
+        cfg = self.config
+        if hidden.ndim != 3:
+            raise ValueError(
+                f"hidden must have shape [bs, gamma, {cfg.hidden_size}], "
+                f"got {tuple(hidden.shape)}"
+            )
+        bs, gamma, hidden_dim = hidden.shape
+        if hidden_dim != cfg.hidden_size:
+            raise ValueError(
+                f"hidden last dim must be {cfg.hidden_size}, got {hidden_dim}"
+            )
+        anchor = anchor_tokens.reshape(-1).to(device=hidden.device, dtype=torch.long)
+        if anchor.shape[0] != bs:
+            raise ValueError(
+                f"anchor_tokens batch {anchor.shape[0]} does not match hidden batch {bs}"
+            )
+        drafts = draft_tokens.to(device=hidden.device, dtype=torch.long)
+        if drafts.ndim != 2 or tuple(drafts.shape) != (bs, gamma):
+            raise ValueError(
+                f"draft_tokens must have shape [{bs}, {gamma}], "
+                f"got {tuple(draft_tokens.shape)}"
+            )
+        if self.confidence_head is None:
+            return torch.ones((bs, gamma), dtype=torch.float32, device=hidden.device)
+        prev_tokens = torch.cat([anchor[:, None], drafts[:, :-1]], dim=1)
+        features = hidden
+        if cfg.confidence_head_with_markov:
+            if self.markov_head is None:
+                raise ValueError("DSpark draft weights are not loaded")
+            w1 = self.markov_head.markov_w1.weight
+            markov_embed = w1.index_select(0, prev_tokens.reshape(-1)).view(
+                bs, gamma, cfg.markov_rank
+            )
+            features = torch.cat([hidden, markov_embed.to(hidden.dtype)], dim=-1)
+        proj = self.confidence_head.proj
+        raw = proj(features.to(proj.weight.dtype))
+        return torch.sigmoid(raw.squeeze(-1).float())
+
     def sample_markov_greedy(
         self, anchor_tokens: torch.Tensor, base_logits: torch.Tensor
     ) -> torch.Tensor:

@@ -102,7 +102,14 @@ def test_qwen3_aux_hidden_matches_hf_output_hidden_states() -> None:
         )
 
 
-def write_tiny_dspark_checkpoint(root: Path, *, head_dim: int = 8) -> Path:
+def write_tiny_dspark_checkpoint(
+    root: Path,
+    *,
+    head_dim: int = 8,
+    block_size: int = 3,
+    enable_confidence_head: bool = True,
+    confidence_head_with_markov: bool = True,
+) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     config = {
         "hidden_size": 16,
@@ -112,14 +119,14 @@ def write_tiny_dspark_checkpoint(root: Path, *, head_dim: int = 8) -> Path:
         "num_key_value_heads": 1,
         "head_dim": head_dim,
         "vocab_size": 32,
-        "block_size": 3,
+        "block_size": block_size,
         "mask_token_id": 31,
         "target_layer_ids": [0, 1],
         "num_target_layers": 2,
         "markov_rank": 4,
         "markov_head_type": "vanilla",
-        "enable_confidence_head": True,
-        "confidence_head_with_markov": True,
+        "enable_confidence_head": enable_confidence_head,
+        "confidence_head_with_markov": confidence_head_with_markov,
         "rms_norm_eps": 1e-6,
         "rope_theta": 1_000_000,
         "max_position_embeddings": 128,
@@ -135,9 +142,11 @@ def write_tiny_dspark_checkpoint(root: Path, *, head_dim: int = 8) -> Path:
         "norm.weight": (16,),
         "markov_head.markov_w1.weight": (32, 4),
         "markov_head.markov_w2.weight": (32, 4),
-        "confidence_head.proj.weight": (1, 20),
-        "confidence_head.proj.bias": (1,),
     }
+    if enable_confidence_head:
+        conf_in = 20 if confidence_head_with_markov else 16
+        shapes["confidence_head.proj.weight"] = (1, conf_in)
+        shapes["confidence_head.proj.bias"] = (1,)
     q_out = 2 * head_dim
     kv_out = head_dim
     for i in range(2):
@@ -243,8 +252,17 @@ def _tiny_draft_with_shared(
     device: str | torch.device = "cpu",
     dtype: torch.dtype = torch.float32,
     head_dim: int = 8,
+    block_size: int = 3,
+    enable_confidence_head: bool = True,
+    confidence_head_with_markov: bool = True,
 ) -> DSparkDraftModel:
-    path = write_tiny_dspark_checkpoint(root, head_dim=head_dim)
+    path = write_tiny_dspark_checkpoint(
+        root,
+        head_dim=head_dim,
+        block_size=block_size,
+        enable_confidence_head=enable_confidence_head,
+        confidence_head_with_markov=confidence_head_with_markov,
+    )
     draft = DSparkDraftModel(path, device=device, dtype=dtype)
     draft.load_weights()
     with safe_open(str(path / "model.safetensors"), framework="pt") as handle:
@@ -876,6 +894,7 @@ def test_dspark_device_paths_have_no_host_sync_or_dynamic_shape_ops() -> None:
         DSparkDraftModel.forward_block_hidden_device,
         DSparkDraftModel.write_context_kv_device,
         DSparkDraftModel._forward_block_layers,
+        DSparkDraftModel.compute_confidence,
         accept_fn,
         DSparkRunner.launch_decode_device,
         KVStoreAdapter.prepare_verify_device,
@@ -937,6 +956,124 @@ def test_dspark_markov_greedy_sampling(tmp_path: Path) -> None:
     expected = torch.stack(steps, dim=1)
     assert actual.shape == (1, 3)
     assert torch.equal(actual, expected)
+
+
+def _ref_confidence(
+    draft: DSparkDraftModel,
+    hidden: torch.Tensor,
+    anchor: torch.Tensor,
+    draft_tokens: torch.Tensor,
+) -> torch.Tensor:
+    prev = torch.cat([anchor[:, None], draft_tokens[:, :-1]], dim=1)
+    features = hidden
+    if draft.config.confidence_head_with_markov:
+        embedding = F.embedding(prev, draft.markov_head.markov_w1.weight).to(hidden.dtype)
+        features = torch.cat([hidden, embedding], dim=-1)
+    proj = draft.confidence_head.proj
+    raw = F.linear(features.to(proj.weight.dtype), proj.weight, proj.bias)
+    return torch.sigmoid(raw.float().squeeze(-1))
+
+
+def test_dspark_confidence_head_with_markov_matches_reference(tmp_path: Path) -> None:
+    draft = _tiny_draft_with_shared(tmp_path / "dspark")
+    g = torch.Generator().manual_seed(21)
+    hidden = torch.randn(2, 3, 16, generator=g, dtype=torch.float32)
+    anchor = torch.tensor([5, 7], dtype=torch.long)
+    drafts = torch.tensor([[1, 2, 3], [4, 6, 8]], dtype=torch.long)
+
+    confidence = draft.compute_confidence(hidden, anchor, drafts)
+
+    expected = _ref_confidence(draft, hidden, anchor, drafts)
+    assert confidence.shape == (2, 3)
+    assert confidence.dtype == torch.float32
+    assert torch.allclose(confidence, expected, atol=1e-6)
+    assert torch.all((confidence >= 0.0) & (confidence <= 1.0))
+
+
+def test_dspark_confidence_head_hidden_only_matches_reference(tmp_path: Path) -> None:
+    draft = _tiny_draft_with_shared(
+        tmp_path / "dspark", confidence_head_with_markov=False
+    )
+    g = torch.Generator().manual_seed(23)
+    hidden = torch.randn(2, 3, 16, generator=g, dtype=torch.float32)
+    anchor = torch.tensor([5, 7], dtype=torch.long)
+    drafts = torch.tensor([[1, 2, 3], [4, 6, 8]], dtype=torch.long)
+
+    confidence = draft.compute_confidence(hidden, anchor, drafts)
+
+    expected = _ref_confidence(draft, hidden, anchor, drafts)
+    assert confidence.shape == (2, 3)
+    assert confidence.dtype == torch.float32
+    assert torch.allclose(confidence, expected, atol=1e-6)
+
+
+def test_dspark_confidence_head_gamma_one_uses_anchor_only(tmp_path: Path) -> None:
+    draft = _tiny_draft_with_shared(tmp_path / "dspark", block_size=1)
+    g = torch.Generator().manual_seed(27)
+    hidden = torch.randn(2, 1, 16, generator=g, dtype=torch.float32)
+    anchor = torch.tensor([5, 7], dtype=torch.long)
+    drafts = torch.tensor([[9], [11]], dtype=torch.long)
+
+    confidence = draft.compute_confidence(hidden, anchor, drafts)
+
+    expected = _ref_confidence(draft, hidden, anchor, drafts)
+    assert confidence.shape == (2, 1)
+    assert torch.allclose(confidence, expected, atol=1e-6)
+
+
+def test_dspark_confidence_head_disabled_returns_ones(tmp_path: Path) -> None:
+    draft = _tiny_draft_with_shared(
+        tmp_path / "dspark", enable_confidence_head=False
+    )
+    assert draft.confidence_head is None
+    hidden = torch.zeros(2, 3, 16, dtype=torch.float32)
+    anchor = torch.tensor([5, 7], dtype=torch.long)
+    drafts = torch.tensor([[1, 2, 3], [4, 6, 8]], dtype=torch.long)
+
+    confidence = draft.compute_confidence(hidden, anchor, drafts)
+
+    assert confidence.shape == (2, 3)
+    assert confidence.dtype == torch.float32
+    assert confidence.device == hidden.device
+    assert torch.equal(confidence, torch.ones(2, 3, dtype=torch.float32))
+
+
+def test_dspark_confidence_head_validates_shapes(tmp_path: Path) -> None:
+    draft = _tiny_draft_with_shared(tmp_path / "dspark")
+    hidden = torch.zeros(2, 3, 16, dtype=torch.float32)
+    anchor = torch.tensor([5, 7], dtype=torch.long)
+    drafts = torch.tensor([[1, 2, 3], [4, 6, 8]], dtype=torch.long)
+
+    with pytest.raises(ValueError):
+        draft.compute_confidence(hidden[:, :, :8], anchor, drafts)
+    with pytest.raises(ValueError):
+        draft.compute_confidence(hidden, anchor[:1], drafts)
+    with pytest.raises(ValueError):
+        draft.compute_confidence(hidden, anchor, drafts[:, :2])
+    with pytest.raises(ValueError):
+        draft.compute_confidence(hidden[0], anchor, drafts)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_confidence_head_cuda_bf16_matches_reference(tmp_path: Path) -> None:
+    device = torch.device("cuda")
+    draft = _tiny_draft_with_shared(
+        tmp_path / "dspark", device=device, dtype=torch.bfloat16, head_dim=64
+    )
+    g = torch.Generator().manual_seed(31)
+    hidden = torch.randn(2, 3, 16, generator=g, dtype=torch.float32).to(
+        device=device, dtype=torch.bfloat16
+    )
+    anchor = torch.tensor([5, 7], dtype=torch.long, device=device)
+    drafts = torch.tensor([[1, 2, 3], [4, 6, 8]], dtype=torch.long, device=device)
+
+    confidence = draft.compute_confidence(hidden, anchor, drafts)
+
+    expected = _ref_confidence(draft, hidden, anchor, drafts)
+    assert confidence.shape == (2, 3)
+    assert confidence.dtype == torch.float32
+    assert torch.allclose(confidence, expected, atol=1e-4)
+    assert torch.all((confidence >= 0.0) & (confidence <= 1.0))
 
 
 @pytest.mark.skipif(not Path(_DSPARK_4B).is_dir(), reason="Qwen3-4B DSpark checkpoint missing")
