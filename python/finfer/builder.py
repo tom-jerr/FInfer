@@ -262,9 +262,28 @@ class EngineBuilder:
         enable_mixed_batch: bool = True,
         enable_overlap: bool = True,
         draft_model: Any | None = None,
+        draft_budget_planner: Any | None = None,
+        draft_verify_mode: str = "compact",
     ) -> None:
+        if draft_verify_mode not in {"cap-accept", "compact"}:
+            raise ValueError(
+                f"draft_verify_mode must be 'cap-accept' or 'compact', got {draft_verify_mode!r}"
+            )
+        if draft_budget_planner is not None:
+            if not callable(getattr(draft_budget_planner, "plan_batch_budget", None)):
+                raise ValueError(
+                    "draft_budget_planner must provide a callable plan_batch_budget"
+                )
+            if draft_model is None:
+                raise ValueError("draft_budget_planner requires draft_model")
+        if draft_model is None and draft_verify_mode != "compact":
+            raise ValueError(
+                f"draft_verify_mode={draft_verify_mode!r} requires draft_model"
+            )
         self.model = model
         self.draft_model = draft_model
+        self.draft_budget_planner = draft_budget_planner
+        self.draft_verify_mode = draft_verify_mode
         self.parallel: ParallelStrategy = parallel if parallel is not None else SingleGPU()
         if attention is None:
             attention = (
@@ -793,6 +812,8 @@ class EngineBuilder:
                 target_attention=self.attention,
                 target_kv_store=kv_store,
                 eos_token_ids=frozenset(int(t) for t in model_eos),
+                budget_planner=self.draft_budget_planner,
+                verify_mode=self.draft_verify_mode,
             )
         if device.type == "cuda":
             torch.cuda.empty_cache()

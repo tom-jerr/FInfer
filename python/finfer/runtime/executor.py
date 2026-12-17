@@ -573,8 +573,15 @@ class Executor:
         set_activity(
             f"decode overlap launch spec step {int(plan_view.step_id)}", watch=True
         )
+        launch_kwargs: dict[str, int] = {}
+        plan_budget = getattr(self.spec_runner, "plan_budget", None)
+        if callable(plan_budget):
+            launch_kwargs["total_budget"] = int(plan_budget(plan_view))
         handle = self.spec_runner.launch_decode_device(
-            plan_view, initial_state=initial_state, buf_idx=buf_idx
+            plan_view,
+            initial_state=initial_state,
+            buf_idx=buf_idx,
+            **launch_kwargs,
         )
         event = self._spec_done_events[buf_idx]
         event.record()
@@ -1022,9 +1029,18 @@ class Executor:
                 is_deferred=False,
             )
         remaining = [r.max_new_tokens - len(r.token_ids) for r in recs]
-        blocks = self.spec_runner.decode_step(
-            plan_view, remaining, ignore_eos=[r.ignore_eos for r in recs]
-        )
+        ignore_eos = [r.ignore_eos for r in recs]
+        use_device_sync = callable(
+            getattr(self.spec_runner, "decode_step_device_sync", None)
+        ) and callable(getattr(self.attention, "prepare_verify_device", None))
+        if use_device_sync:
+            blocks = self.spec_runner.decode_step_device_sync(
+                plan_view, remaining, ignore_eos=ignore_eos
+            )
+        else:
+            blocks = self.spec_runner.decode_step(
+                plan_view, remaining, ignore_eos=ignore_eos
+            )
         log.debug(
             "executor step %s: mode=decode reqs=%d tokens=%d spec blocks=%d",
             step_id,
@@ -1196,6 +1212,17 @@ class Executor:
                 "req_ids": [int(x) for x in pending_spec.req_ids],
                 "buf_idx": int(pending_spec.buf_idx),
                 "deferred": bool(pending_spec.deferred),
+            },
+            "spec": None
+            if self.spec_runner is None
+            else {
+                "verify_mode": getattr(self.spec_runner, "verify_mode", None),
+                "last_verify_lens": [
+                    int(x) for x in getattr(self.spec_runner, "last_verify_lens", ())
+                ],
+                "last_total_verify_rows": int(
+                    getattr(self.spec_runner, "last_total_verify_rows", 0)
+                ),
             },
             "requests": active_requests,
         }

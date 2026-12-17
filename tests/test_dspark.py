@@ -2034,7 +2034,7 @@ def test_dspark_runner_dynamic_launch_read_and_metrics(mode: str) -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_dspark_runner_decode_step_device_sync_dynamic() -> None:
     device = torch.device("cuda")
-    planner = _FixedBudgetPlanner(4)
+    planner = FixedBudgetPlanner(4)
     runner, draft, target, kv_store, attention, _ = _dynamic_runner_setup(
         device, verify_mode="compact", budget_planner=planner
     )
@@ -2335,7 +2335,7 @@ def test_allocate_verify_lens_rejects_bad_inputs_and_avoids_host_sync() -> None:
         assert token not in source
 
 
-class _FixedBudgetPlanner:
+class FixedBudgetPlanner:
     def __init__(self, budget: int) -> None:
         self.budget = budget
         self.calls: list[list[tuple[float, ...] | None]] = []
@@ -2343,6 +2343,10 @@ class _FixedBudgetPlanner:
     def plan_batch_budget(self, histories) -> int:
         self.calls.append(list(histories))
         return self.budget
+
+
+class RecordingPlanner(FixedBudgetPlanner):
+    """Records the histories passed on every planning call."""
 
 
 def _history_plan(slots: list[int], gens: list[int]) -> SimpleNamespace:
@@ -2356,7 +2360,7 @@ def _history_plan(slots: list[int], gens: list[int]) -> SimpleNamespace:
 def test_dspark_runner_history_and_budget_lag() -> None:
     draft = _RecordingDraft(torch.zeros((2, 2), dtype=torch.long))
     target = _RecordingTarget(torch.zeros(1), torch.zeros(1))
-    planner = _FixedBudgetPlanner(5)
+    planner = FixedBudgetPlanner(5)
     runner, _, _ = _runner(draft, target, budget_planner=planner)
     assert runner.verify_mode == "compact"
     assert runner.last_verify_lens == []
@@ -2690,6 +2694,54 @@ def test_builder_rejects_multi_gpu_draft_model() -> None:
         ).build()
 
 
+def test_builder_rejects_invalid_verify_mode_and_planner() -> None:
+    base = dict(model=object(), attention=TorchRefAttention())
+    with pytest.raises(ValueError, match="verify_mode"):
+        EngineBuilder(**base, draft_verify_mode="bogus")
+    with pytest.raises(ValueError, match="plan_batch_budget"):
+        EngineBuilder(**base, draft_budget_planner=object())
+    with pytest.raises(ValueError, match="plan_batch_budget"):
+        EngineBuilder(
+            **base,
+            draft_model=_SmallDraftStub(),
+            draft_budget_planner=object(),
+        )
+    with pytest.raises(ValueError, match="draft_model"):
+        EngineBuilder(**base, draft_budget_planner=FixedBudgetPlanner(1))
+    with pytest.raises(ValueError, match="draft_model"):
+        EngineBuilder(**base, draft_verify_mode="cap-accept")
+    # Defaults stay accepted without a draft model.
+    default = EngineBuilder(**base)
+    assert default.draft_budget_planner is None
+    assert default.draft_verify_mode == "compact"
+
+
+@pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")
+def test_builder_wires_dspark_budget_planner_and_verify_mode(monkeypatch) -> None:
+    model = Qwen3(_QWEN3_06B, device="cpu")
+    monkeypatch.setattr(model, "load_weights", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *args, **kwargs: 0)
+    planner = FixedBudgetPlanner(4)
+    engine = EngineBuilder(
+        model=model,
+        draft_model=_SmallDraftStub(),
+        attention=TorchRefAttention(),
+        max_batch=1,
+        max_seq_len=64,
+        max_prefill_tokens=32,
+        page_size=16,
+        enable_overlap=False,
+        draft_budget_planner=planner,
+        draft_verify_mode="cap-accept",
+    ).build()
+    try:
+        runner = engine.executor.spec_runner
+        assert runner.budget_planner is planner
+        assert runner.verify_mode == "cap-accept"
+    finally:
+        engine.close()
+
+
 def test_executor_spec_runner_requires_mixed_batch_false_and_device_metadata() -> None:
     dummy = object()
     base = dict(
@@ -2709,6 +2761,44 @@ def test_executor_spec_runner_requires_mixed_batch_false_and_device_metadata() -
         Executor(**base, enable_overlap=True, enable_mixed_batch=False)
     with pytest.raises(ValueError, match="enable_mixed_batch=False"):
         Executor(**base, enable_overlap=False, enable_mixed_batch=True)
+
+
+def test_executor_spec_sync_selects_device_path_only_with_attention_metadata() -> None:
+    calls: list[tuple] = []
+
+    class _Runner:
+        target_layer_ids = (0,)
+
+        def decode_step(self, plan_view, remaining, ignore_eos=None):
+            calls.append(("decode_step", remaining, ignore_eos))
+            return [TokenBlock(tokens=[7], stop=False)]
+
+        def decode_step_device_sync(self, plan_view, remaining, ignore_eos=None):
+            calls.append(("device_sync", remaining, ignore_eos))
+            return [TokenBlock(tokens=[8], stop=False)]
+
+    class _Attention:
+        def prepare_verify_device(self, batch, max_q_len=8):
+            pass
+
+    rec = SimpleNamespace(max_new_tokens=5, token_ids=[1, 2], ignore_eos=True)
+    plan = SimpleNamespace(is_prefill=False, step_id=3, num_requests=1, num_tokens=2)
+
+    def run(attention):
+        calls.clear()
+        fake = SimpleNamespace(
+            spec_runner=_Runner(),
+            attention=attention,
+            _complete_decode_blocks=lambda step_id, blocks: (
+                calls.append(("complete", step_id, blocks)) or []
+            ),
+        )
+        assert Executor._execute_spec_sync(fake, plan, [rec], [2]) == []
+        assert calls[0] == ("decode_step" if attention is None else "device_sync", [3], [True])
+        assert calls[1][0] == "complete" and calls[1][1] == 3
+
+    run(None)
+    run(_Attention())
 
 
 @pytest.mark.skipif(
@@ -2770,15 +2860,30 @@ def _dspark_4b_engine(
     max_batch: int = 2,
     max_seq_len: int = 64,
     max_prefill_tokens: int = 32,
+    draft_model: bool = True,
+    draft_budget_planner=None,
+    draft_verify_mode: str = "compact",
 ):
-    return EngineBuilder(
+    kwargs = dict(
         model=Qwen3(_TARGET_DIR, device="cuda"),
-        draft_model=DSparkDraftModel(_DRAFT_DIR),
         max_batch=max_batch,
         max_seq_len=max_seq_len,
         max_prefill_tokens=max_prefill_tokens,
         vram_budget_gb=5.5,
-    ).build()
+    )
+    if draft_model:
+        kwargs.update(
+            draft_model=DSparkDraftModel(_DRAFT_DIR),
+            draft_budget_planner=draft_budget_planner,
+            draft_verify_mode=draft_verify_mode,
+        )
+    else:
+        kwargs.update(
+            enable_cuda_graph=False,
+            enable_overlap=False,
+            enable_mixed_batch=False,
+        )
+    return EngineBuilder(**kwargs).build()
 
 
 _DSPARK_4B_SKIP = pytest.mark.skipif(
@@ -3039,5 +3144,241 @@ def test_dspark_overlap_handles_short_finish_and_cancel() -> None:
     finally:
         overlap_engine.close()
         del overlap_engine
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def _run_4b_baseline(
+    prompt: list[int],
+    max_new_tokens: int,
+    *,
+    max_batch: int = 1,
+) -> list[int]:
+    import gc
+
+    engine = _dspark_4b_engine(draft_model=False, max_batch=max_batch)
+    try:
+        rid, _, _ = engine.submit(
+            prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=0.0,
+            top_k=1,
+            ignore_eos=True,
+        )
+        engine.run_until_done(overlap=False)
+        return engine.outputs(rid).token_ids
+    finally:
+        engine.close()
+        del engine
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def _run_4b_spec_request(
+    prompt: list[int],
+    max_new_tokens: int,
+    *,
+    overlap: bool,
+    planner_budget: int | None = None,
+    verify_mode: str = "compact",
+    max_batch: int = 1,
+) -> tuple[list[int], list[tuple[int, int, list[int]]]]:
+    import gc
+
+    planner = None if planner_budget is None else FixedBudgetPlanner(planner_budget)
+    engine = _dspark_4b_engine(
+        max_batch=max_batch,
+        draft_budget_planner=planner,
+        draft_verify_mode=verify_mode,
+    )
+    try:
+        ex = engine.executor
+        runner = ex.spec_runner
+        assert runner is not None
+        rid, _, _ = engine.submit(
+            prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=0.0,
+            top_k=1,
+            ignore_eos=True,
+        )
+        observed: list[tuple[int, int, list[int]]] = []
+        while engine.live_requests() > 0 or ex._pending_spec_decode is not None:
+            res = (
+                engine.step_overlap_with_outputs()
+                if overlap
+                else engine.step_with_outputs()
+            )
+            assert res is not None
+            if runner.last_total_verify_rows > 0:
+                observed.append(
+                    (
+                        int(runner.last_total_verify_rows),
+                        int(sum(runner.last_verify_lens)),
+                        list(runner.last_verify_lens),
+                    )
+                )
+        return engine.outputs(rid).token_ids, observed
+    finally:
+        engine.close()
+        del engine
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_compact_dynamic_budget_parity() -> None:
+    # Non-tied greedy logits; verify row count changes attention Q-block scale.
+    prompt = [785, 6722, 315, 9625, 374]
+    max_new_tokens = 16
+    baseline = _run_4b_baseline(prompt, max_new_tokens)
+    sync_tokens, sync_metrics = _run_4b_spec_request(
+        prompt,
+        max_new_tokens,
+        overlap=False,
+        planner_budget=4,
+        verify_mode="compact",
+    )
+    overlap_tokens, overlap_metrics = _run_4b_spec_request(
+        prompt,
+        max_new_tokens,
+        overlap=True,
+        planner_budget=4,
+        verify_mode="compact",
+    )
+    assert len(baseline) == max_new_tokens
+    assert sync_tokens == baseline
+    assert overlap_tokens == baseline
+    assert sync_metrics and overlap_metrics
+    for observed in sync_metrics + overlap_metrics:
+        assert observed == (4, 4, [4])
+    assert len(sync_metrics) >= 4
+    assert len(overlap_metrics) >= 4
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_compact_budget_one_parity() -> None:
+    # Non-tied greedy logits; verify row count changes attention Q-block scale.
+    prompt = [785, 6722, 315, 9625, 374]
+    max_new_tokens = 8
+    baseline = _run_4b_baseline(prompt, max_new_tokens)
+    sync_tokens, sync_metrics = _run_4b_spec_request(
+        prompt,
+        max_new_tokens,
+        overlap=False,
+        planner_budget=1,
+        verify_mode="compact",
+    )
+    overlap_tokens, overlap_metrics = _run_4b_spec_request(
+        prompt,
+        max_new_tokens,
+        overlap=True,
+        planner_budget=1,
+        verify_mode="compact",
+    )
+    assert len(baseline) == max_new_tokens
+    assert sync_tokens == baseline
+    assert overlap_tokens == baseline
+    assert sync_metrics and overlap_metrics
+    for observed in sync_metrics + overlap_metrics:
+        assert observed == (1, 1, [1])
+    assert len(sync_metrics) >= max_new_tokens - 1
+    assert len(overlap_metrics) >= max_new_tokens - 1
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_cap_accept_dynamic_budget_parity() -> None:
+    # Non-tied greedy logits; verify row count changes attention Q-block scale.
+    prompt = [785, 6722, 315, 9625, 374]
+    max_new_tokens = 16
+    baseline = _run_4b_baseline(prompt, max_new_tokens)
+    assert len(baseline) == max_new_tokens
+    for budget in (4, 1):
+        for overlap in (False, True):
+            tokens, metrics = _run_4b_spec_request(
+                prompt,
+                max_new_tokens,
+                overlap=overlap,
+                planner_budget=budget,
+                verify_mode="cap-accept",
+            )
+            assert tokens == baseline
+            assert metrics
+            # cap-accept allocates the budget but still computes full batch*W rows.
+            for observed in metrics:
+                assert observed == (8, budget, [budget])
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_budget_planner_default_verify_all_parity() -> None:
+    # Non-tied greedy logits; verify row count changes attention Q-block scale.
+    prompt = [785, 6722, 315, 9625, 374]
+    max_new_tokens = 8
+    baseline = _run_4b_baseline(prompt, max_new_tokens)
+    sync_tokens, sync_metrics = _run_4b_spec_request(
+        prompt, max_new_tokens, overlap=False
+    )
+    overlap_tokens, overlap_metrics = _run_4b_spec_request(
+        prompt, max_new_tokens, overlap=True
+    )
+    assert sync_tokens == baseline
+    assert overlap_tokens == baseline
+    assert sync_metrics and overlap_metrics
+    for observed in sync_metrics + overlap_metrics:
+        assert observed == (8, 8, [8])
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_overlap_history_lag() -> None:
+    import gc
+
+    # Non-tied greedy logits; verify row count changes attention Q-block scale.
+    prompt = [785, 6722, 315, 9625, 374]
+    planner = RecordingPlanner(4)
+    engine = _dspark_4b_engine(max_batch=1, draft_budget_planner=planner)
+    try:
+        ex = engine.executor
+        runner = ex.spec_runner
+        assert runner is not None
+        rid, slot, gen = engine.submit(
+            prompt,
+            max_new_tokens=24,
+            temperature=0.0,
+            top_k=1,
+            ignore_eos=True,
+        )
+        # Prefill emits the first token and resets confidence history.
+        assert engine.step_overlap_with_outputs() is not None
+        assert ex._pending_spec_decode is None
+        assert planner.calls == []
+        assert (slot, gen) not in runner._confidence_history
+        # Launch N from empty history.
+        assert engine.step_overlap_with_outputs() == []
+        assert ex._pending_spec_decode is not None
+        assert planner.calls == [[None]]
+        # Launch N+1 before reading N: its budget still sees no confidence.
+        emitted_n = engine.step_overlap_with_outputs()
+        assert emitted_n
+        assert len(planner.calls) == 2
+        assert planner.calls[-1] == [None]
+        hist_n = runner._confidence_history[(slot, gen)]
+        assert hist_n is not None and len(hist_n) == runner.verify_width - 1
+        # Launch N+2 before reading N+1: budget sees N's history only.
+        emitted_n1 = engine.step_overlap_with_outputs()
+        assert emitted_n1
+        assert len(planner.calls) >= 3
+        assert planner.calls[2] == [hist_n]
+        hist_n1 = runner._confidence_history[(slot, gen)]
+        assert hist_n1 is not None
+        assert hist_n1 != hist_n
+        assert ex._pending_spec_decode is not None
+        engine.run_until_done(overlap=True)
+        assert len(engine.outputs(rid).token_ids) == 24
+        assert engine.live_requests() == 0
+        assert engine.active_pages() == 0
+        assert ex.core.leaked_pages() == 0
+    finally:
+        engine.close()
+        del engine
         gc.collect()
         torch.cuda.empty_cache()
