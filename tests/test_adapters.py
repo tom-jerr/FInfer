@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import inspect
 import sys
 from types import MappingProxyType
 
@@ -988,6 +989,93 @@ def test_kv_store_device_metadata_matches_cpu_metadata() -> None:
     assert kv_store._prepared_for_graph is False
     assert kv_store._prepared_is_decode_fast is False
     assert kv_store._prepared_total_pages == meta.kv_indices_gpu.numel()
+
+
+@pytest.mark.parametrize("device_name", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_kv_store_prepare_verify_device_packed_metadata(device_name: str) -> None:
+    device = torch.device(device_name)
+    page_size = 4
+    width = 4
+    batch = 3
+    kv_pool = KVPool(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=8,
+        num_pages=16,
+        page_size=page_size,
+        max_batch=batch,
+        max_pages_per_req=4,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    page_table = torch.tensor(
+        [
+            [5, 6, 7, 8],
+            [9, 10, 11, 12],
+            [1, 2, 3, 4],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    kv_pool.page_table_gpu.copy_(page_table)
+    kv_store = KVStoreAdapter(
+        rope_theta=1_000_000.0,
+        max_batch=batch,
+        max_tokens=32,
+        max_pages_per_req=4,
+        device=device,
+        kv_dtype=torch.bfloat16,
+    )
+    plan = _make_plan_view(
+        step_id=17,
+        step_mode=StepMode.DECODE,
+        req_slots=[2, 0, 1],
+        q_lens=[width] * batch,
+        seq_lens=[2 + width, 3 + width, 7 + width],
+    )
+    context_lens = torch.tensor([2, 3, 7], dtype=torch.long, device=device)
+    verify_lens = torch.tensor([1, 3, 4], dtype=torch.int32, device=device)
+    total_rows = 8
+    meta = kv_store.metadata
+
+    kv_store.prepare_verify_device_packed(
+        plan, kv_pool, context_lens, verify_lens, total_rows
+    )
+
+    assert meta.qo_indptr_gpu[: batch + 1].tolist() == [0, 1, 4, 8]
+    assert meta.kv_indptr_gpu[: batch + 1].tolist() == [0, 1, 3, 6]
+    assert meta.seq_lens_gpu[:batch].tolist() == [3, 6, 11]
+    assert meta.kv_last_page_len_gpu[:batch].tolist() == [3, 2, 3]
+    assert meta.pages_per_req_gpu[:batch].tolist() == [1, 2, 3]
+    assert meta.kv_indices_gpu[:6].tolist() == [1, 5, 6, 9, 10, 11]
+    assert meta.tok_pos_gpu[:total_rows].tolist() == [2, 3, 4, 5, 7, 8, 9, 10]
+    assert meta.tok_batch_idx_gpu[:total_rows].tolist() == [
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+    ]
+    assert kv_store._prepared_key == (id(kv_pool), 17, batch, total_rows)
+    assert kv_store._prepared_batch == batch
+    assert kv_store._prepared_nnz == total_rows
+    assert kv_store._prepared_total_pages == meta.kv_indices_gpu.numel()
+    assert kv_store._prepared_for_graph is False
+    assert kv_store._prepared_is_decode_fast is False
+
+    src = inspect.getsource(KVStoreAdapter.prepare_verify_device_packed)
+    for token in (
+        ".item(",
+        ".tolist(",
+        ".cpu(",
+        ".numpy(",
+        "masked_select",
+        "nonzero(",
+    ):
+        assert token not in src, f"prepare_verify_device_packed contains {token!r}"
 
 
 def test_adallm_prepare_verify_device_sets_batch_and_max_q_len() -> None:

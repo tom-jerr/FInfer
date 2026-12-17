@@ -794,7 +794,11 @@ class Qwen3:
 
         hidden_size = self.config.hidden_size
         batch_size = int(plan_view.num_requests)
-        nnz = int(plan_view.num_tokens)
+        nnz = (
+            int(plan_view.num_tokens)
+            if input_ids is None
+            else int(input_ids.numel())
+        )
         if batch_size == 0 or nnz == 0:
             return (
                 torch.empty((0, self.config.vocab_size), dtype=self.dtype, device=self.device),

@@ -10,7 +10,9 @@ from finfer.speculative.dspark import (
     finalize_emitted_tokens,
     finalize_tokens,
     greedy_accept,
+    greedy_accept_tokens_capped_gpu,
     greedy_accept_tokens_gpu,
+    greedy_accept_tokens_packed_gpu,
 )
 
 __all__ = [
@@ -23,5 +25,7 @@ __all__ = [
     "finalize_emitted_tokens",
     "finalize_tokens",
     "greedy_accept",
+    "greedy_accept_tokens_capped_gpu",
     "greedy_accept_tokens_gpu",
+    "greedy_accept_tokens_packed_gpu",
 ]

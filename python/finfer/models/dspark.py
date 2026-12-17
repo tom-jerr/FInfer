@@ -761,6 +761,93 @@ class DSparkDraftModel:
             cache[phys_flat, 0, offsets_flat] = k.to(cache.dtype)
             cache[phys_flat, 1, offsets_flat] = v.to(cache.dtype)
 
+    def write_context_kv_device_packed(
+        self,
+        packed_aux: torch.Tensor,
+        qo_indptr_gpu: torch.Tensor,
+        context_lens: torch.Tensor,
+        counts: torch.Tensor,
+        req_slots: torch.Tensor,
+        page_table_gpu: torch.Tensor,
+        draft_kv_pool: KVPool,
+        width: int | None = None,
+    ) -> None:
+        """Writes compact packed context KV rows; invalid grid entries hit scratch only."""
+        # ponytail: explicit projection + fixed-grid scatter; fuse into a kernel in Phase 4.
+        cfg = self.config
+        if self.fc is None or self.hidden_norm is None:
+            raise ValueError("DSpark draft weights are not loaded")
+        if packed_aux.ndim != 2:
+            raise ValueError(
+                f"packed_aux must be 2D [total_rows, aux_dim], got {tuple(packed_aux.shape)}"
+            )
+        total_rows = int(packed_aux.shape[0])
+        if width is None:
+            width = int(cfg.verify_width)
+        width = int(width)
+        if width < 1:
+            raise ValueError(f"width must be > 0, got {width}")
+        req = req_slots.reshape(-1)
+        bs = int(req.shape[0])
+        if bs == 0:
+            return
+        if total_rows < 1:
+            raise ValueError("packed_aux must have at least one row")
+        ctx_lens = context_lens.reshape(-1)
+        cnt = counts.reshape(-1)
+        if int(ctx_lens.shape[0]) != bs or int(cnt.shape[0]) != bs:
+            raise ValueError(
+                f"context_lens/counts/req_slots batch mismatch: "
+                f"{int(ctx_lens.shape[0])}, {int(cnt.shape[0])}, {bs}"
+            )
+        qo = qo_indptr_gpu.reshape(-1)
+        if int(qo.shape[0]) != bs + 1:
+            raise ValueError(
+                f"qo_indptr length {int(qo.shape[0])} != batch+1 {bs + 1}"
+            )
+        device = packed_aux.device
+        qo = qo.to(device=device, dtype=torch.long)
+        ctx_lens = ctx_lens.to(device=device, dtype=torch.long)
+        cnt = cnt.to(device=device, dtype=torch.long)
+        req = req.to(device=device, dtype=torch.long)
+        col = torch.arange(width, dtype=torch.long, device=device)
+        valid = col[None, :] < cnt[:, None]
+        grid = qo[:bs, None] + col[None, :]
+        src_rows = torch.where(
+            valid, grid, torch.zeros_like(grid)
+        )
+        ctx = self.project_target_hidden(packed_aux)
+        ctx_rows = ctx.index_select(0, src_rows.reshape(-1))
+        positions_grid = ctx_lens[:, None] + col[None, :]
+        page_size = int(draft_kv_pool.page_size)
+        scratch = int(draft_kv_pool.scratch_page_id)
+        logical = torch.where(
+            valid, positions_grid // page_size, torch.zeros_like(positions_grid)
+        )
+        offsets = torch.where(
+            valid, positions_grid % page_size, torch.zeros_like(positions_grid)
+        )
+        req_grid = req[:, None].expand(bs, width)
+        phys_valid = page_table_gpu[req_grid, logical].to(torch.long)
+        scratch_grid = torch.full(
+            (bs, width), scratch, dtype=torch.long, device=device
+        )
+        phys = torch.where(valid, phys_valid, scratch_grid)
+        positions = positions_grid.reshape(-1)
+        phys_flat = phys.reshape(-1)
+        offsets_flat = offsets.reshape(-1)
+        kv_heads = cfg.num_key_value_heads
+        head_dim = cfg.head_dim
+        for layer_idx, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            k = attn.k_proj(ctx_rows).view(-1, kv_heads, head_dim)
+            k = self._rmsnorm(k, attn.k_norm.weight, cfg.rms_norm_eps)
+            k = self._rope_k(k, positions)
+            v = attn.v_proj(ctx_rows).view(-1, kv_heads, head_dim)
+            cache = draft_kv_pool.kv_cache[layer_idx]
+            cache[phys_flat, 0, offsets_flat] = k.to(cache.dtype)
+            cache[phys_flat, 1, offsets_flat] = v.to(cache.dtype)
+
     def compute_base_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         if self._shared_lm_head is None:
             raise ValueError("shared target lm_head is not attached")

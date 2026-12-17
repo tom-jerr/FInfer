@@ -35,7 +35,8 @@ class KVStoreAdapter:
         self._meta = PagedMetadataWorkspace(
             max_batch=max_batch,
             max_pages=max_batch * max_pages_per_req + max_batch,
-            max_tokens=max(max_tokens, max_batch),
+            # +1 leaves a scratch destination past the packed verify rows.
+            max_tokens=max(max_tokens, max_batch) + 1,
             device=canonical_device(device),
         )
         self._prepared_key: tuple[int, int, int, int] | None = None
@@ -234,6 +235,148 @@ class KVStoreAdapter:
         self._prepared_key = (id(kv_pool), step_id, batch, nnz)
         self._prepared_batch = batch
         self._prepared_nnz = nnz
+        self._prepared_total_pages = capacity
+        self._prepared_for_graph = False
+        self._prepared_is_decode_fast = False
+
+    def prepare_verify_device_packed(
+        self,
+        plan_view: PlanView,
+        kv_pool: KVPool,
+        context_lens_gpu: torch.Tensor,
+        verify_lens_gpu: torch.Tensor,
+        total_rows: int,
+    ) -> None:
+        """Fills packed verify metadata on device from GPU context/verify lengths."""
+        # ponytail: eager per-step device metadata fill; graph buckets follow in Phase 4.
+        batch = int(plan_view.num_requests)
+        step_id = int(plan_view.step_id)
+        if batch == 0:
+            self._prepared_key = (id(kv_pool), step_id, 0, 0)
+            self._prepared_batch = 0
+            self._prepared_nnz = 0
+            self._prepared_total_pages = 0
+            self._prepared_for_graph = False
+            self._prepared_is_decode_fast = False
+            return
+        ctx = context_lens_gpu.reshape(-1)
+        if int(ctx.shape[0]) != batch:
+            raise ValueError(
+                f"context_lens_gpu length {int(ctx.shape[0])} != num_requests {batch}"
+            )
+        verify_lens_in = verify_lens_gpu.reshape(-1)
+        if int(verify_lens_in.shape[0]) != batch:
+            raise ValueError(
+                f"verify_lens_gpu length {int(verify_lens_in.shape[0])} != "
+                f"num_requests {batch}"
+            )
+        total_rows = int(total_rows)
+        if total_rows < 1:
+            raise ValueError(f"total_rows must be > 0, got {total_rows}")
+        device = self._meta.device
+        page_size = int(kv_pool.page_size)
+        page_table = kv_pool.page_table_gpu
+        max_pages_per_req = int(page_table.shape[1])
+        if max_pages_per_req <= 0:
+            raise ValueError("page_table_gpu must have at least one logical page column")
+        meta = self._meta
+        capacity = int(meta.kv_indices_gpu.numel())
+        if capacity < batch * max_pages_per_req + 1:
+            raise ValueError(
+                f"kv_indices capacity {capacity} cannot hold "
+                f"{batch * max_pages_per_req} pages plus scratch slot"
+            )
+        token_capacity = int(meta.tok_pos_gpu.numel())
+        if token_capacity < total_rows + 1:
+            raise ValueError(
+                f"token metadata capacity {token_capacity} cannot hold "
+                f"{total_rows} packed rows plus scratch slot"
+            )
+        scratch_slot = capacity - 1
+        token_scratch = token_capacity - 1
+
+        ctx_i32 = ctx.to(device=device, dtype=torch.int32)
+        verify_i32 = verify_lens_in.to(device=device, dtype=torch.int32)
+        req_slots = meta.req_slots_gpu[:batch]
+        req_slots.copy_(plan_view.req_slots[:batch], non_blocking=True)
+
+        seq_lens = ctx_i32 + verify_i32
+        meta.seq_lens_gpu[:batch].copy_(seq_lens)
+        qo_indptr = meta.qo_indptr_gpu[: batch + 1]
+        qo_indptr[0].zero_()
+        qo_indptr[1 : batch + 1].copy_(
+            torch.cumsum(verify_i32, dim=0, dtype=torch.int32)
+        )
+        meta.kv_last_page_len_gpu[:batch].copy_(
+            ((seq_lens - 1) % page_size) + 1
+        )
+        pages_per_req = (seq_lens + page_size - 1) // page_size
+        meta.pages_per_req_gpu[:batch].copy_(pages_per_req)
+        indptr = meta.kv_indptr_gpu[: batch + 1]
+        indptr[0].zero_()
+        indptr[1 : batch + 1].copy_(
+            torch.cumsum(pages_per_req, dim=0, dtype=torch.int32)
+        )
+
+        j_grid = torch.arange(
+            max_pages_per_req, dtype=torch.long, device=device
+        )[None, :].expand(batch, max_pages_per_req)
+        valid_pages = j_grid < pages_per_req.to(torch.long)[:, None]
+        dest_valid = indptr[:batch].to(torch.long)[:, None] + j_grid
+        dest = torch.where(
+            valid_pages,
+            dest_valid,
+            torch.full_like(dest_valid, scratch_slot),
+        )
+        logical = torch.where(
+            valid_pages, j_grid, torch.zeros_like(j_grid)
+        )
+        phys = page_table[
+            req_slots.to(torch.long)[:, None].expand(batch, max_pages_per_req),
+            logical,
+        ]
+        src = torch.where(
+            valid_pages,
+            phys,
+            torch.full_like(phys, int(kv_pool.scratch_page_id)),
+        )
+        meta.kv_indices_gpu.index_copy_(0, dest.reshape(-1), src.reshape(-1))
+
+        q_lens = getattr(plan_view, "q_lens", None)
+        max_q_len = 0
+        if q_lens is not None and int(q_lens.shape[0]) >= batch:
+            for value in q_lens[:batch]:
+                max_q_len = max(max_q_len, int(value))
+        width = max(max_q_len, total_rows, 1)
+        col = torch.arange(width, dtype=torch.long, device=device)
+        verify_long = verify_i32.to(torch.long)
+        grid_valid = col[None, :] < verify_long[:, None]
+        dest_grid = qo_indptr[:batch].to(torch.long)[:, None] + col[None, :]
+        tok_dest = torch.where(
+            grid_valid,
+            dest_grid,
+            torch.full_like(dest_grid, token_scratch),
+        )
+        pos_grid = ctx_i32[:, None] + col.to(torch.int32)[None, :]
+        pos_src = torch.where(grid_valid, pos_grid, torch.zeros_like(pos_grid))
+        batch_grid = (
+            torch.arange(batch, dtype=torch.long, device=device)[:, None]
+            .expand(batch, width)
+            .to(torch.int32)
+        )
+        batch_src = torch.where(
+            grid_valid, batch_grid, torch.zeros_like(batch_grid)
+        )
+        meta.tok_pos_gpu.index_copy_(
+            0, tok_dest.reshape(-1), pos_src.reshape(-1)
+        )
+        meta.tok_batch_idx_gpu.index_copy_(
+            0, tok_dest.reshape(-1), batch_src.reshape(-1)
+        )
+
+        self._prepared_key = (id(kv_pool), step_id, batch, total_rows)
+        self._prepared_batch = batch
+        self._prepared_nnz = total_rows
         self._prepared_total_pages = capacity
         self._prepared_for_graph = False
         self._prepared_is_decode_fast = False
