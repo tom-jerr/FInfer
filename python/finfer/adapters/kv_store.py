@@ -170,8 +170,10 @@ class KVStoreAdapter:
             raise ValueError("page_table_gpu must have at least one logical page column")
         nnz = batch * width
         meta = self._meta
+        # +1 token slot leaves the packed-path scratch destination available if
+        # both prepare_verify_device variants share one workspace in a step.
         meta.ensure_capacity(
-            batch, batch * max_pages_per_req + 1, nnz, device
+            batch, batch * max_pages_per_req + 1, nnz + 1, device
         )
         capacity = int(meta.kv_indices_gpu.numel())
         if capacity < batch * max_pages_per_req + 1:
@@ -347,7 +349,13 @@ class KVStoreAdapter:
         if q_lens is not None and int(q_lens.shape[0]) >= batch:
             for value in q_lens[:batch]:
                 max_q_len = max(max_q_len, int(value))
-        width = max(max_q_len, total_rows, 1)
+        # Packed grid width is the verify window W (from plan q_lens), never
+        # total_rows: using total_rows makes the grid bs * B = bs^2 * W.
+        width = max(max_q_len, 1)
+        if total_rows > batch * width:
+            raise ValueError(
+                f"total_rows {total_rows} exceeds batch*verify_width {batch * width}"
+            )
         col = torch.arange(width, dtype=torch.long, device=device)
         verify_long = verify_i32.to(torch.long)
         grid_valid = col[None, :] < verify_long[:, None]

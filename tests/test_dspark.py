@@ -40,6 +40,7 @@ from finfer.speculative import (
     greedy_accept_tokens_capped_gpu,
     greedy_accept_tokens_gpu,
     greedy_accept_tokens_packed_gpu,
+    verify_logit_margins,
 )
 
 _QWEN3_06B = "/home/lzy/models/Qwen3-0.6B"
@@ -166,6 +167,18 @@ def test_qwen3_forward_accepts_shorter_input_ids_override() -> None:
     )
     assert torch.equal(logits, logits_ref)
     assert torch.equal(aux, aux_ref)
+
+    logits_last, _ = model.forward_step_with_hidden(
+        _plan(8),
+        None,
+        _ZeroAttention(),
+        _NoopKVStore(),
+        (0,),
+        input_ids=ids,
+        return_all_logits=False,
+    )
+    assert logits_last.shape == (1, model.config.vocab_size)
+    assert torch.equal(logits_last, logits[-1:])
 
 
 def write_tiny_dspark_checkpoint(
@@ -300,6 +313,11 @@ def test_dspark_loader_rejects_missing_or_mismatched_weights(tmp_path: Path) -> 
     tensors["layers.0.self_attn.q_proj.weight"] = torch.zeros(8, 16)
     save_file(tensors, str(path / "model.safetensors"))
     with pytest.raises(ValueError, match="layers.0.self_attn.q_proj.weight"):
+        draft.load_weights()
+
+    tensors["unexpected.extra.weight"] = torch.zeros(1, 16)
+    save_file(tensors, str(path / "model.safetensors"))
+    with pytest.raises(ValueError, match="unexpected extra DSpark weights.*unexpected.extra.weight"):
         draft.load_weights()
 
 
@@ -948,6 +966,24 @@ def test_dspark_cuda_path_uses_flashinfer_ops(tmp_path: Path, monkeypatch) -> No
     assert calls["attention"] > 0
 
 
+def test_verify_logit_margins_top1_top2() -> None:
+    logits = torch.tensor(
+        [[10.0, 8.0, 1.0], [2.0, 2.0, -3.0], [-1.0, -2.0, -3.0]],
+        dtype=torch.float32,
+    )
+    margins = verify_logit_margins(logits)
+    assert margins.dtype == torch.float32
+    assert torch.allclose(
+        margins, torch.tensor([2.0, 0.0, 1.0], dtype=torch.float32)
+    )
+    assert verify_logit_margins(torch.zeros(0, 4)).shape == (0,)
+    assert torch.equal(
+        verify_logit_margins(torch.zeros(2, 1)), torch.zeros(2)
+    )
+    with pytest.raises(ValueError):
+        verify_logit_margins(torch.zeros(4))
+
+
 def test_greedy_accept_tokens_gpu_matches_reference() -> None:
     devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
     draft = torch.tensor(
@@ -1165,16 +1201,25 @@ def test_dspark_device_paths_have_no_host_sync_or_dynamic_shape_ops() -> None:
     from finfer.speculative.dspark import (
         greedy_accept_tokens_packed_gpu as accept_packed_fn,
     )
+    from finfer.speculative.dspark import (
+        verify_logit_margins as margins_fn,
+    )
 
     functions = [
         DSparkDraftModel.forward_block_hidden_device,
         DSparkDraftModel.write_context_kv_device,
         DSparkDraftModel.write_context_kv_device_packed,
         DSparkDraftModel._forward_block_layers,
+        DSparkDraftModel._block_attention,
+        DSparkDraftModel._rmsnorm,
+        DSparkDraftModel._rope_qk,
+        DSparkDraftModel._rope_k,
+        DSparkDraftModel._mlp_activation,
         DSparkDraftModel.compute_confidence,
         accept_fn,
         accept_capped_fn,
         accept_packed_fn,
+        margins_fn,
         DSparkRunner.launch_decode_device,
         DSparkRunner.decode_step_device_sync,
         KVStoreAdapter.prepare_verify_device,
@@ -1979,6 +2024,13 @@ def test_dspark_runner_dynamic_launch_read_and_metrics(mode: str) -> None:
     assert counts == [2, 2]
     assert runner.last_verify_lens == [2, 2]
     assert runner.last_total_verify_rows == (4 if mode == "compact" else 8)
+    expected_margin_rows = 4 if mode == "compact" else 8
+    assert runner.last_counts == [2, 2]
+    assert len(runner.last_verify_margins) == expected_margin_rows
+    assert runner.last_verify_margins == pytest.approx(
+        [20.0] * expected_margin_rows
+    )
+    assert runner.last_verify_margin_min == pytest.approx(20.0)
     hist0 = runner._confidence_history[(1, 1)]
     hist1 = runner._confidence_history[(0, 1)]
     assert hist0 == pytest.approx(tuple(float(v) for v in confidence[0]))
@@ -2057,6 +2109,76 @@ def test_dspark_runner_decode_step_device_sync_dynamic() -> None:
     assert attention.calls == [(2, 4)]
     assert len(kv_store.packed_calls) == 1
     assert len(draft.kv_packed_calls) == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("mode", ["compact", "cap-accept"])
+def test_dspark_sync_dynamic_truncates_before_draft_kv_injection(mode: str) -> None:
+    device = torch.device("cuda")
+    planner = FixedBudgetPlanner(4)
+    runner, draft, _target, _kv_store, _attention, _ = _dynamic_runner_setup(
+        device, verify_mode=mode, budget_planner=planner
+    )
+    plan = _pinned_plan_view(
+        step_id=11,
+        token_ids=[10, 99, 99, 99, 20, 99, 99, 99],
+        seq_lens=[7, 5],
+        req_slots=[1, 0],
+        width=4,
+    )
+    # req 0 truncates [11, 12] to remaining=1; req 1 keeps [21, 22].
+    blocks = runner.decode_step_device_sync(plan, [1, 10])
+    assert [block.tokens for block in blocks] == [[11], [21, 22]]
+    assert [block.stop for block in blocks] == [True, False]
+
+    # Deferred launch does not advance device state by the untruncated block.
+    state = runner.device_state
+    assert int(state.context_len[1].item()) == 3
+    assert int(state.context_len[0].item()) == 1
+    assert int(state.anchor[1].item()) == 10
+    assert int(state.anchor[0].item()) == 20
+
+    if mode == "compact":
+        assert len(draft.kv_packed_calls) == 1
+        _aux, qo_indptr, _ctx, counts, _slots, width = draft.kv_packed_calls[0]
+        assert qo_indptr.tolist() == [0, 2, 4]
+        assert counts.tolist() == [1, 2]
+        assert width == 4
+        assert draft.kv_calls == []
+    else:
+        assert len(draft.kv_calls) == 1
+        _aux, _ctx, counts, _slots = draft.kv_calls[0]
+        assert counts.tolist() == [1, 2]
+        assert draft.kv_packed_calls == []
+
+    # EOS truncation also keeps committed counts only.
+    runner.eos_token_ids = frozenset({11})
+    blocks_eos = runner.decode_step_device_sync(plan, [10, 10])
+    assert [block.tokens for block in blocks_eos] == [[11], [21, 22]]
+    assert [block.stop for block in blocks_eos] == [True, False]
+    if mode == "compact":
+        counts = draft.kv_packed_calls[-1][3]
+    else:
+        counts = draft.kv_calls[-1][2]
+    assert counts.tolist() == [1, 2]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_launch_rejects_req_generations_length_mismatch() -> None:
+    device = torch.device("cuda")
+    runner, _draft, _target, _kv_store, _attention, _ = _dynamic_runner_setup(device)
+    plan = _pinned_plan_view(
+        step_id=12,
+        token_ids=[10, 99, 99, 99, 20, 99, 99, 99],
+        seq_lens=[7, 5],
+        req_slots=[1, 0],
+        width=4,
+    )
+    plan.req_generations = plan.req_generations[:1]
+    with pytest.raises(ValueError, match="req_generations"):
+        runner.launch_decode_device(
+            plan, initial_state=True, buf_idx=0, total_budget=4
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -2393,6 +2515,14 @@ def test_dspark_runner_history_and_budget_lag() -> None:
         runner.update_history([0], [1], [[0.5]])
     with pytest.raises(ValueError):
         runner.update_history([0, 1], [1], [[0.5, 0.5]])
+    with pytest.raises(ValueError, match="num_requests"):
+        runner.plan_budget(
+            SimpleNamespace(
+                num_requests=1,
+                req_slots=torch.tensor([0, 1], dtype=torch.int32),
+                req_generations=torch.tensor([1, 1], dtype=torch.int32),
+            )
+        )
     with pytest.raises(ValueError, match="verify_mode"):
         _runner(draft, target, verify_mode="bogus")
     with pytest.raises(ValueError, match="plan_batch_budget"):
@@ -2768,6 +2898,7 @@ def test_executor_spec_sync_selects_device_path_only_with_attention_metadata() -
 
     class _Runner:
         target_layer_ids = (0,)
+        verify_mode = "compact"
 
         def decode_step(self, plan_view, remaining, ignore_eos=None):
             calls.append(("decode_step", remaining, ignore_eos))
@@ -2781,24 +2912,45 @@ def test_executor_spec_sync_selects_device_path_only_with_attention_metadata() -
         def prepare_verify_device(self, batch, max_q_len=8):
             pass
 
+    class _FullKVStore:
+        def prepare_verify_device(self, plan_view, kv_pool, context_lens_gpu, q_len=8):
+            pass
+
+    class _PackedKVStore:
+        def prepare_verify_device_packed(
+            self, plan_view, kv_pool, context_lens_gpu, verify_lens_gpu, total_rows
+        ):
+            pass
+
+    class _BothKVStore(_FullKVStore, _PackedKVStore):
+        pass
+
     rec = SimpleNamespace(max_new_tokens=5, token_ids=[1, 2], ignore_eos=True)
     plan = SimpleNamespace(is_prefill=False, step_id=3, num_requests=1, num_tokens=2)
 
-    def run(attention):
+    def run(attention, kv_store, *, mode: str = "compact", expect: str):
         calls.clear()
+        runner = _Runner()
+        runner.verify_mode = mode
         fake = SimpleNamespace(
-            spec_runner=_Runner(),
+            spec_runner=runner,
             attention=attention,
+            kv_store=kv_store,
             _complete_decode_blocks=lambda step_id, blocks: (
                 calls.append(("complete", step_id, blocks)) or []
             ),
         )
         assert Executor._execute_spec_sync(fake, plan, [rec], [2]) == []
-        assert calls[0] == ("decode_step" if attention is None else "device_sync", [3], [True])
+        assert calls[0] == (expect, [3], [True])
         assert calls[1][0] == "complete" and calls[1][1] == 3
 
-    run(None)
-    run(_Attention())
+    run(None, None, expect="decode_step")
+    run(_Attention(), None, expect="decode_step")
+    run(_Attention(), _FullKVStore(), expect="decode_step")
+    run(_Attention(), _PackedKVStore(), expect="device_sync")
+    run(_Attention(), _BothKVStore(), expect="device_sync")
+    run(_Attention(), _FullKVStore(), mode="cap-accept", expect="device_sync")
+    run(_Attention(), _PackedKVStore(), mode="cap-accept", expect="decode_step")
 
 
 @pytest.mark.skipif(
@@ -2849,10 +3001,11 @@ def test_dspark_qwen3_4b_greedy_matches_non_speculative() -> None:
     with pytest.raises(ValueError, match="greedy"):
         spec_engine.submit(prompt, max_new_tokens=4, temperature=0.7)
     rid, _, _ = spec_engine.submit(prompt, max_new_tokens=8, temperature=0.0, top_k=1, ignore_eos=True)
-    spec_engine.run_until_done(overlap=False)
-    spec = spec_engine.outputs(rid).token_ids
+    tokens, _observed, events = _drive_4b_engine(spec_engine, [rid], overlap=False)
+    spec = tokens[0]
     spec_engine.close()
-    assert spec == baseline
+    _assert_tokens_match(0, spec, baseline, events, "greedy sync")
+    _assert_margins_recorded(events, "greedy sync")
 
 
 def _dspark_4b_engine(
@@ -3148,25 +3301,227 @@ def test_dspark_overlap_handles_short_finish_and_cancel() -> None:
         torch.cuda.empty_cache()
 
 
+def _drive_4b_engine(
+    engine,
+    rids: list[int],
+    *,
+    overlap: bool,
+) -> tuple[list[list[int]], list[tuple[int, int, list[int]]], list[dict]]:
+    ex = engine.executor
+    runner = ex.spec_runner
+    observed: list[tuple[int, int, list[int]]] = []
+    events: list[dict] = []
+    last_margins_obj = (
+        runner.last_verify_margins if runner is not None else None
+    )
+    rid_to_idx = {int(r): i for i, r in enumerate(rids)}
+    while engine.live_requests() > 0 or ex._pending_spec_decode is not None:
+        res = (
+            engine.step_overlap_with_outputs()
+            if overlap
+            else engine.step_with_outputs()
+        )
+        assert res is not None
+        emitted: dict[int, list[int]] = {}
+        for req_id, token_id, _finished in res:
+            idx = rid_to_idx.get(int(req_id))
+            if idx is not None:
+                emitted.setdefault(idx, []).append(int(token_id))
+        new_read = (
+            runner is not None
+            and runner.last_verify_margins is not last_margins_obj
+        )
+        if new_read:
+            assert runner is not None
+            last_margins_obj = runner.last_verify_margins
+            observed.append(
+                (
+                    int(runner.last_total_verify_rows),
+                    int(sum(runner.last_verify_lens)),
+                    list(runner.last_verify_lens),
+                )
+            )
+        if new_read or emitted:
+            events.append(
+                {
+                    "emitted": emitted,
+                    "new_read": new_read,
+                    "margin_min": (
+                        runner.last_verify_margin_min
+                        if new_read and runner is not None
+                        else None
+                    ),
+                    "margins": (
+                        list(runner.last_verify_margins)
+                        if new_read and runner is not None
+                        else []
+                    ),
+                    "verify_lens": (
+                        list(runner.last_verify_lens)
+                        if new_read and runner is not None
+                        else []
+                    ),
+                    "verify_rows": (
+                        int(runner.last_total_verify_rows)
+                        if new_read and runner is not None
+                        else None
+                    ),
+                    "counts": (
+                        list(runner.last_counts)
+                        if new_read and runner is not None
+                        else []
+                    ),
+                }
+            )
+    tokens = [list(engine.outputs(r).token_ids) for r in rids]
+    assert engine.live_requests() == 0
+    assert engine.active_pages() == 0
+    assert engine.free_pages() == engine.total_pages()
+    assert ex.core.leaked_pages() == 0
+    assert ex._pending_spec_decode is None
+    return tokens, observed, events
+
+
+def _assert_tokens_match(
+    req_index: int,
+    actual: list[int],
+    expected: list[int],
+    events: list[dict],
+    label: str,
+) -> None:
+    if actual == expected:
+        return
+    diff = next(
+        (
+            i
+            for i, (a, b) in enumerate(zip(actual, expected))
+            if a != b
+        ),
+        min(len(actual), len(expected)),
+    )
+    position = 0
+    step_index = None
+    step_event = None
+    for i, ev in enumerate(events):
+        seq = ev["emitted"].get(req_index, [])
+        if position <= diff < position + len(seq):
+            step_index = i
+            step_event = ev
+            break
+        position += len(seq)
+    mins = [
+        ev["margin_min"]
+        for ev in events
+        if ev["new_read"] and ev["margin_min"] is not None
+    ]
+    actual_tok = actual[diff] if diff < len(actual) else None
+    expected_tok = expected[diff] if diff < len(expected) else None
+    pytest.fail(
+        f"{label}: greedy mismatch for request {req_index} at token {diff}: "
+        f"spec={actual_tok} non_spec={expected_tok}; "
+        f"matched_step={step_index}; "
+        f"step_min_margin="
+        f"{None if step_event is None else step_event['margin_min']}; "
+        f"step_margins="
+        f"{[] if step_event is None else step_event['margins'][:32]}; "
+        f"step_verify_lens="
+        f"{[] if step_event is None else step_event['verify_lens']}; "
+        f"step_counts="
+        f"{[] if step_event is None else step_event['counts']}; "
+        f"all_step_min_margins={mins}; "
+        f"overall_min_margin={min(mins) if mins else None}"
+    )
+
+
+def _assert_margins_recorded(events: list[dict], label: str) -> float:
+    read_events = [ev for ev in events if ev["new_read"]]
+    assert read_events, f"{label}: no verify margin readback recorded"
+    all_margins: list[float] = []
+    for ev in read_events:
+        assert ev["margin_min"] is not None
+        assert ev["verify_rows"] is not None
+        assert len(ev["margins"]) == int(ev["verify_rows"])
+        for margin in ev["margins"]:
+            assert margin >= 0.0
+        assert float(ev["margin_min"]) == pytest.approx(min(ev["margins"]))
+        all_margins.extend(float(m) for m in ev["margins"])
+    assert all_margins
+    return min(all_margins)
+
+
+def _run_4b_baseline_batch(
+    requests: list[tuple[list[int], int]],
+    *,
+    max_batch: int | None = None,
+) -> list[list[int]]:
+    import gc
+
+    batch = max_batch if max_batch is not None else len(requests)
+    engine = _dspark_4b_engine(draft_model=False, max_batch=batch)
+    try:
+        rids = [
+            engine.submit(
+                prompt,
+                max_new_tokens=max_new_tokens,
+                temperature=0.0,
+                top_k=1,
+                ignore_eos=True,
+            )[0]
+            for prompt, max_new_tokens in requests
+        ]
+        tokens, _, _ = _drive_4b_engine(engine, rids, overlap=False)
+        return tokens
+    finally:
+        engine.close()
+        del engine
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
 def _run_4b_baseline(
     prompt: list[int],
     max_new_tokens: int,
     *,
     max_batch: int = 1,
 ) -> list[int]:
+    return _run_4b_baseline_batch(
+        [(prompt, max_new_tokens)], max_batch=max_batch
+    )[0]
+
+
+def _run_4b_spec_batch(
+    requests: list[tuple[list[int], int]],
+    *,
+    overlap: bool,
+    planner_budget: int | None = None,
+    verify_mode: str = "compact",
+    max_batch: int | None = None,
+) -> tuple[list[list[int]], list[tuple[int, int, list[int]]], list[dict]]:
     import gc
 
-    engine = _dspark_4b_engine(draft_model=False, max_batch=max_batch)
+    batch = max_batch if max_batch is not None else len(requests)
+    planner = (
+        None if planner_budget is None else FixedBudgetPlanner(planner_budget)
+    )
+    engine = _dspark_4b_engine(
+        max_batch=batch,
+        draft_budget_planner=planner,
+        draft_verify_mode=verify_mode,
+    )
     try:
-        rid, _, _ = engine.submit(
-            prompt,
-            max_new_tokens=max_new_tokens,
-            temperature=0.0,
-            top_k=1,
-            ignore_eos=True,
-        )
-        engine.run_until_done(overlap=False)
-        return engine.outputs(rid).token_ids
+        ex = engine.executor
+        assert ex.spec_runner is not None
+        rids = [
+            engine.submit(
+                prompt,
+                max_new_tokens=max_new_tokens,
+                temperature=0.0,
+                top_k=1,
+                ignore_eos=True,
+            )[0]
+            for prompt, max_new_tokens in requests
+        ]
+        return _drive_4b_engine(engine, rids, overlap=overlap)
     finally:
         engine.close()
         del engine
@@ -3182,48 +3537,15 @@ def _run_4b_spec_request(
     planner_budget: int | None = None,
     verify_mode: str = "compact",
     max_batch: int = 1,
-) -> tuple[list[int], list[tuple[int, int, list[int]]]]:
-    import gc
-
-    planner = None if planner_budget is None else FixedBudgetPlanner(planner_budget)
-    engine = _dspark_4b_engine(
+) -> tuple[list[int], list[tuple[int, int, list[int]]], list[dict]]:
+    tokens, observed, events = _run_4b_spec_batch(
+        [(prompt, max_new_tokens)],
+        overlap=overlap,
+        planner_budget=planner_budget,
+        verify_mode=verify_mode,
         max_batch=max_batch,
-        draft_budget_planner=planner,
-        draft_verify_mode=verify_mode,
     )
-    try:
-        ex = engine.executor
-        runner = ex.spec_runner
-        assert runner is not None
-        rid, _, _ = engine.submit(
-            prompt,
-            max_new_tokens=max_new_tokens,
-            temperature=0.0,
-            top_k=1,
-            ignore_eos=True,
-        )
-        observed: list[tuple[int, int, list[int]]] = []
-        while engine.live_requests() > 0 or ex._pending_spec_decode is not None:
-            res = (
-                engine.step_overlap_with_outputs()
-                if overlap
-                else engine.step_with_outputs()
-            )
-            assert res is not None
-            if runner.last_total_verify_rows > 0:
-                observed.append(
-                    (
-                        int(runner.last_total_verify_rows),
-                        int(sum(runner.last_verify_lens)),
-                        list(runner.last_verify_lens),
-                    )
-                )
-        return engine.outputs(rid).token_ids, observed
-    finally:
-        engine.close()
-        del engine
-        gc.collect()
-        torch.cuda.empty_cache()
+    return tokens[0], observed, events
 
 
 @_DSPARK_4B_SKIP
@@ -3232,14 +3554,14 @@ def test_dspark_compact_dynamic_budget_parity() -> None:
     prompt = [785, 6722, 315, 9625, 374]
     max_new_tokens = 16
     baseline = _run_4b_baseline(prompt, max_new_tokens)
-    sync_tokens, sync_metrics = _run_4b_spec_request(
+    sync_tokens, sync_metrics, sync_events = _run_4b_spec_request(
         prompt,
         max_new_tokens,
         overlap=False,
         planner_budget=4,
         verify_mode="compact",
     )
-    overlap_tokens, overlap_metrics = _run_4b_spec_request(
+    overlap_tokens, overlap_metrics, overlap_events = _run_4b_spec_request(
         prompt,
         max_new_tokens,
         overlap=True,
@@ -3247,8 +3569,12 @@ def test_dspark_compact_dynamic_budget_parity() -> None:
         verify_mode="compact",
     )
     assert len(baseline) == max_new_tokens
-    assert sync_tokens == baseline
-    assert overlap_tokens == baseline
+    _assert_tokens_match(0, sync_tokens, baseline, sync_events, "compact sync")
+    _assert_tokens_match(
+        0, overlap_tokens, baseline, overlap_events, "compact overlap"
+    )
+    _assert_margins_recorded(sync_events, "compact sync")
+    _assert_margins_recorded(overlap_events, "compact overlap")
     assert sync_metrics and overlap_metrics
     for observed in sync_metrics + overlap_metrics:
         assert observed == (4, 4, [4])
@@ -3262,14 +3588,14 @@ def test_dspark_compact_budget_one_parity() -> None:
     prompt = [785, 6722, 315, 9625, 374]
     max_new_tokens = 8
     baseline = _run_4b_baseline(prompt, max_new_tokens)
-    sync_tokens, sync_metrics = _run_4b_spec_request(
+    sync_tokens, sync_metrics, sync_events = _run_4b_spec_request(
         prompt,
         max_new_tokens,
         overlap=False,
         planner_budget=1,
         verify_mode="compact",
     )
-    overlap_tokens, overlap_metrics = _run_4b_spec_request(
+    overlap_tokens, overlap_metrics, overlap_events = _run_4b_spec_request(
         prompt,
         max_new_tokens,
         overlap=True,
@@ -3277,8 +3603,14 @@ def test_dspark_compact_budget_one_parity() -> None:
         verify_mode="compact",
     )
     assert len(baseline) == max_new_tokens
-    assert sync_tokens == baseline
-    assert overlap_tokens == baseline
+    _assert_tokens_match(
+        0, sync_tokens, baseline, sync_events, "compact budget1 sync"
+    )
+    _assert_tokens_match(
+        0, overlap_tokens, baseline, overlap_events, "compact budget1 overlap"
+    )
+    _assert_margins_recorded(sync_events, "compact budget1 sync")
+    _assert_margins_recorded(overlap_events, "compact budget1 overlap")
     assert sync_metrics and overlap_metrics
     for observed in sync_metrics + overlap_metrics:
         assert observed == (1, 1, [1])
@@ -3295,14 +3627,16 @@ def test_dspark_cap_accept_dynamic_budget_parity() -> None:
     assert len(baseline) == max_new_tokens
     for budget in (4, 1):
         for overlap in (False, True):
-            tokens, metrics = _run_4b_spec_request(
+            tokens, metrics, events = _run_4b_spec_request(
                 prompt,
                 max_new_tokens,
                 overlap=overlap,
                 planner_budget=budget,
                 verify_mode="cap-accept",
             )
-            assert tokens == baseline
+            label = f"cap-accept budget={budget} overlap={overlap}"
+            _assert_tokens_match(0, tokens, baseline, events, label)
+            _assert_margins_recorded(events, label)
             assert metrics
             # cap-accept allocates the budget but still computes full batch*W rows.
             for observed in metrics:
@@ -3315,17 +3649,94 @@ def test_dspark_budget_planner_default_verify_all_parity() -> None:
     prompt = [785, 6722, 315, 9625, 374]
     max_new_tokens = 8
     baseline = _run_4b_baseline(prompt, max_new_tokens)
-    sync_tokens, sync_metrics = _run_4b_spec_request(
+    sync_tokens, sync_metrics, sync_events = _run_4b_spec_request(
         prompt, max_new_tokens, overlap=False
     )
-    overlap_tokens, overlap_metrics = _run_4b_spec_request(
+    overlap_tokens, overlap_metrics, overlap_events = _run_4b_spec_request(
         prompt, max_new_tokens, overlap=True
     )
-    assert sync_tokens == baseline
-    assert overlap_tokens == baseline
+    _assert_tokens_match(
+        0, sync_tokens, baseline, sync_events, "verify-all sync"
+    )
+    _assert_tokens_match(
+        0, overlap_tokens, baseline, overlap_events, "verify-all overlap"
+    )
+    _assert_margins_recorded(sync_events, "verify-all sync")
+    _assert_margins_recorded(overlap_events, "verify-all overlap")
     assert sync_metrics and overlap_metrics
     for observed in sync_metrics + overlap_metrics:
         assert observed == (8, 8, [8])
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_batch2_variable_verify_lens_parity() -> None:
+    prompts = [
+        [785, 6722, 315, 9625, 374],
+        [42, 100, 999, 12345, 54321, 777],
+    ]
+    max_new_tokens = 10
+    requests = [(p, max_new_tokens) for p in prompts]
+    baseline = _run_4b_baseline_batch(requests, max_batch=2)
+    assert all(len(tokens) == max_new_tokens for tokens in baseline)
+    for verify_mode in ("compact", "cap-accept"):
+        for overlap in (False, True):
+            tokens, metrics, events = _run_4b_spec_batch(
+                requests,
+                overlap=overlap,
+                planner_budget=3,
+                verify_mode=verify_mode,
+                max_batch=2,
+            )
+            label = f"batch2 {verify_mode} overlap={overlap}"
+            for req_index, expected in enumerate(baseline):
+                _assert_tokens_match(
+                    req_index, tokens[req_index], expected, events, label
+                )
+            _assert_margins_recorded(events, label)
+            assert metrics
+            saw_variable = False
+            for rows, total, lens in metrics:
+                assert total == 3
+                if verify_mode == "compact":
+                    assert rows == 3
+                else:
+                    assert rows == 8 * len(lens)
+                if len(lens) == 2:
+                    assert sorted(lens) == [1, 2]
+                    assert lens[0] != lens[1]
+                    saw_variable = True
+                else:
+                    assert lens == [3]
+            assert saw_variable, f"{label}: verify_lens never differed across batch2"
+
+
+@_DSPARK_4B_SKIP
+def test_dspark_dynamic_budget_length_truncation_parity() -> None:
+    prompt = [785, 6722, 315, 9625, 374]
+    max_new_tokens = 2
+    baseline = _run_4b_baseline(prompt, max_new_tokens)
+    assert len(baseline) == max_new_tokens
+    for verify_mode in ("compact", "cap-accept"):
+        for overlap in (False, True):
+            tokens, metrics, events = _run_4b_spec_request(
+                prompt,
+                max_new_tokens,
+                overlap=overlap,
+                planner_budget=4,
+                verify_mode=verify_mode,
+            )
+            label = f"trunc {verify_mode} overlap={overlap}"
+            _assert_tokens_match(0, tokens, baseline, events, label)
+            _assert_margins_recorded(events, label)
+            assert metrics
+            # Prefill consumes one token, leaving remaining=1 at the decode step;
+            # a counts>1 read proves the block was truncated before draft-KV commit.
+            assert any(
+                ev["new_read"]
+                and ev["counts"]
+                and ev["counts"][0] > 1
+                for ev in events
+            ), f"{label}: decode block was not length-truncated"
 
 
 @_DSPARK_4B_SKIP
@@ -3373,6 +3784,8 @@ def test_dspark_overlap_history_lag() -> None:
         assert hist_n1 != hist_n
         assert ex._pending_spec_decode is not None
         engine.run_until_done(overlap=True)
+        assert runner.last_verify_margin_min is not None
+        assert runner.last_verify_margin_min >= 0.0
         assert len(engine.outputs(rid).token_ids) == 24
         assert engine.live_requests() == 0
         assert engine.active_pages() == 0

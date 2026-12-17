@@ -1066,6 +1066,22 @@ def test_kv_store_prepare_verify_device_packed_metadata(device_name: str) -> Non
     assert kv_store._prepared_for_graph is False
     assert kv_store._prepared_is_decode_fast is False
 
+    with pytest.raises(ValueError, match="verify_width"):
+        kv_store.prepare_verify_device_packed(
+            plan, kv_pool, context_lens, verify_lens, batch * width + 1
+        )
+
+    # Full verify metadata reserves the extra scratch token slot in the workspace.
+    small_store = KVStoreAdapter(
+        rope_theta=1_000_000.0,
+        max_batch=batch,
+        max_tokens=1,
+        max_pages_per_req=4,
+        device=device,
+    )
+    small_store.prepare_verify_device(plan, kv_pool, context_lens, q_len=width)
+    assert small_store.metadata.max_tokens >= batch * width + 1
+
     src = inspect.getsource(KVStoreAdapter.prepare_verify_device_packed)
     for token in (
         ".item(",

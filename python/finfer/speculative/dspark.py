@@ -128,6 +128,23 @@ def allocate_verify_lens(
     return (k + 1).to(torch.int32)
 
 
+def verify_logit_margins(logits: torch.Tensor) -> torch.Tensor:
+    """Returns per-row top-1 minus top-2 logit margins (float32) on device."""
+    if logits.ndim != 2:
+        raise ValueError(
+            f"logits must be 2D [rows, vocab], got {tuple(logits.shape)}"
+        )
+    rows = int(logits.shape[0])
+    if rows == 0:
+        return torch.zeros(0, dtype=torch.float32, device=logits.device)
+    if int(logits.shape[1]) < 2:
+        return torch.zeros(rows, dtype=torch.float32, device=logits.device)
+    top2 = torch.topk(logits, k=2, dim=-1).values
+    # Margin telemetry explains rare argmax flips from verify-row-dependent
+    # Q-block quantization without adding a host sync to the launch path.
+    return top2[:, 0].float() - top2[:, 1].float()
+
+
 @dataclass
 class TokenBlock:
     tokens: list[int]
@@ -148,6 +165,9 @@ class DeviceStepHandle:
     confidence: torch.Tensor | None = None
     verify_lens: torch.Tensor | None = None
     verify_rows: int | None = None
+    margins: torch.Tensor | None = None
+    aux_hidden: torch.Tensor | None = None
+    qo_indptr: torch.Tensor | None = None
 
     @property
     def num_requests(self) -> int:
@@ -164,6 +184,7 @@ class DSparkDeviceState:
     out_counts: tuple[torch.Tensor, torch.Tensor]
     out_confidence: tuple[torch.Tensor, torch.Tensor]
     out_verify_lens: tuple[torch.Tensor, torch.Tensor]
+    out_margins: tuple[torch.Tensor, torch.Tensor]
     req_slots_buf: torch.Tensor
     tmp_seq: torch.Tensor
     tmp_tokens: torch.Tensor
@@ -512,6 +533,9 @@ class DSparkRunner:
         self._confidence_history: dict[tuple[int, int], tuple[float, ...]] = {}
         self.last_verify_lens: list[int] = []
         self.last_total_verify_rows = 0
+        self.last_verify_margins: list[float] = []
+        self.last_verify_margin_min: float | None = None
+        self.last_counts: list[int] = []
 
         width = self.verify_width
         max_batch = max(
@@ -546,6 +570,10 @@ class DSparkRunner:
                 torch.zeros(max_batch, dtype=torch.int32, device=device),
                 torch.zeros(max_batch, dtype=torch.int32, device=device),
             ),
+            out_margins=(
+                torch.zeros(max_batch * width, dtype=torch.float32, device=device),
+                torch.zeros(max_batch * width, dtype=torch.float32, device=device),
+            ),
             req_slots_buf=torch.zeros(max_batch, dtype=torch.int64, device=device),
             tmp_seq=torch.zeros(max_batch, dtype=torch.int64, device=device),
             tmp_tokens=torch.zeros(max_batch * width, dtype=torch.int64, device=device),
@@ -571,6 +599,10 @@ class DSparkRunner:
             torch.zeros(max_batch, dtype=torch.int32, pin_memory=pin)
             for _ in range(2)
         )
+        self._pinned_margins = tuple(
+            torch.zeros(max_batch * width, dtype=torch.float32, pin_memory=pin)
+            for _ in range(2)
+        )
         self._copy_stream: torch.cuda.Stream | None = None
         self._copy_done_events: tuple[torch.cuda.Event, ...] = ()
         if pin:
@@ -592,6 +624,11 @@ class DSparkRunner:
         """Returns the CPU total verify-row budget from stored history."""
         req_slots = _cpu_int_list(getattr(plan_view, "req_slots", None))
         batch = len(req_slots)
+        num_requests = int(getattr(plan_view, "num_requests", batch))
+        if num_requests != batch:
+            raise ValueError(
+                f"req_slots length {batch} != num_requests {num_requests}"
+            )
         if batch == 0:
             return 0
         req_gens = _cpu_int_list(getattr(plan_view, "req_generations", None))
@@ -788,8 +825,14 @@ class DSparkRunner:
         buf_idx: int,
         total_budget: int | None = None,
         verify_mode: str | None = None,
+        defer_injection: bool = False,
     ) -> DeviceStepHandle:
-        """Launches draft + verify + KV injection on the current stream without host sync."""
+        """Launches draft + verify + KV injection on the current stream without host sync.
+
+        ``defer_injection`` skips draft-KV injection and device-state advance so the
+        synchronous path can inject only CPU-finalized committed rows (the next
+        sync launch reinitializes device state from the plan).
+        """
         # ponytail: eager device launch; Phase 4 graph buckets can wrap this once metadata is
         # graph-safe (Phase 3 dynamic verify_lens stays GPU-generated).
         if buf_idx not in (0, 1):
@@ -812,6 +855,10 @@ class DSparkRunner:
                 f"req_slots length {int(req_slots_cpu.shape[0])} != num_requests {batch}"
             )
         req_gens = _cpu_int_list(getattr(plan_view, "req_generations", None))
+        if len(req_gens) != batch:
+            raise ValueError(
+                f"req_generations length {len(req_gens)} != num_requests {batch}"
+            )
         req_ids = _cpu_int_list(getattr(plan_view, "req_ids", None))
         state = self.device_state
         out_tokens = state.out_tokens[buf_idx][:batch]
@@ -916,20 +963,23 @@ class DSparkRunner:
             tokens, counts = greedy_accept_tokens_gpu(draft_tokens, target_logits)
             out_tokens.copy_(tokens)
             out_counts.copy_(counts)
-
-            self.draft_model.write_context_kv_device(
-                aux_hidden,
-                ctx_dev,
-                counts,
-                req_dev,
-                page_table,
-                self.draft_kv_pool,
-            )
-            counts_long = counts.to(torch.int64)
-            state.context_len.index_add_(0, req_dev, counts_long)
-            row_idx = torch.arange(batch, device=state.context_len.device)
-            new_anchors = tokens[row_idx, counts_long - 1]
-            state.anchor.index_copy_(0, req_dev, new_anchors)
+            margins = verify_logit_margins(logits)
+            margin_buf = state.out_margins[buf_idx][: int(margins.shape[0])]
+            margin_buf.copy_(margins)
+            if not defer_injection:
+                self.draft_model.write_context_kv_device(
+                    aux_hidden,
+                    ctx_dev,
+                    counts,
+                    req_dev,
+                    page_table,
+                    self.draft_kv_pool,
+                )
+                counts_long = counts.to(torch.int64)
+                state.context_len.index_add_(0, req_dev, counts_long)
+                row_idx = torch.arange(batch, device=state.context_len.device)
+                new_anchors = tokens[row_idx, counts_long - 1]
+                state.anchor.index_copy_(0, req_dev, new_anchors)
 
             return DeviceStepHandle(
                 step_id=int(plan_view.step_id),
@@ -939,6 +989,8 @@ class DSparkRunner:
                 buf_idx=buf_idx,
                 tokens=out_tokens,
                 counts=out_counts,
+                margins=margin_buf,
+                aux_hidden=aux_hidden if defer_injection else None,
             )
 
         mode = self.verify_mode if verify_mode is None else verify_mode
@@ -1020,16 +1072,20 @@ class DSparkRunner:
             )
             out_tokens.copy_(tokens)
             out_counts.copy_(counts)
-            self.draft_model.write_context_kv_device_packed(
-                aux_hidden,
-                qo_indptr,
-                ctx_dev,
-                counts,
-                req_dev,
-                page_table,
-                self.draft_kv_pool,
-                width=width,
-            )
+            margins = verify_logit_margins(logits)
+            margin_buf = state.out_margins[buf_idx][: int(margins.shape[0])]
+            margin_buf.copy_(margins)
+            if not defer_injection:
+                self.draft_model.write_context_kv_device_packed(
+                    aux_hidden,
+                    qo_indptr,
+                    ctx_dev,
+                    counts,
+                    req_dev,
+                    page_table,
+                    self.draft_kv_pool,
+                    width=width,
+                )
             verify_rows = total_rows
         else:
             verify_ids = torch.cat(
@@ -1071,21 +1127,26 @@ class DSparkRunner:
             )
             out_tokens.copy_(tokens)
             out_counts.copy_(counts)
-            self.draft_model.write_context_kv_device(
-                aux_hidden,
-                ctx_dev,
-                counts,
-                req_dev,
-                page_table,
-                self.draft_kv_pool,
-            )
+            margins = verify_logit_margins(logits)
+            margin_buf = state.out_margins[buf_idx][: int(margins.shape[0])]
+            margin_buf.copy_(margins)
+            if not defer_injection:
+                self.draft_model.write_context_kv_device(
+                    aux_hidden,
+                    ctx_dev,
+                    counts,
+                    req_dev,
+                    page_table,
+                    self.draft_kv_pool,
+                )
             verify_rows = batch * width
 
-        counts_long = counts.to(torch.int64)
-        state.context_len.index_add_(0, req_dev, counts_long)
-        row_idx = torch.arange(batch, device=state.context_len.device)
-        new_anchors = tokens[row_idx, counts_long - 1]
-        state.anchor.index_copy_(0, req_dev, new_anchors)
+        if not defer_injection:
+            counts_long = counts.to(torch.int64)
+            state.context_len.index_add_(0, req_dev, counts_long)
+            row_idx = torch.arange(batch, device=state.context_len.device)
+            new_anchors = tokens[row_idx, counts_long - 1]
+            state.anchor.index_copy_(0, req_dev, new_anchors)
         return DeviceStepHandle(
             step_id=int(plan_view.step_id),
             req_slots=_cpu_int_list(req_slots_cpu),
@@ -1097,6 +1158,11 @@ class DSparkRunner:
             confidence=conf_buf,
             verify_lens=vl_buf,
             verify_rows=verify_rows,
+            margins=margin_buf,
+            aux_hidden=aux_hidden if defer_injection else None,
+            qo_indptr=(
+                qo_indptr if defer_injection and mode == "compact" else None
+            ),
         )
 
     @torch.no_grad()
@@ -1127,20 +1193,56 @@ class DSparkRunner:
             )
         budget = self.plan_budget(plan_view)
         handle = self.launch_decode_device(
-            plan_view, initial_state=True, buf_idx=0, total_budget=budget
+            plan_view,
+            initial_state=True,
+            buf_idx=0,
+            total_budget=budget,
+            defer_injection=True,
         )
         event = None
         if handle.tokens.is_cuda:
             event = torch.cuda.Event()
             event.record()
         rows, counts = self.read_device_tokens(handle, after_event=event)
-        return finalize_emitted_tokens(
+        blocks = finalize_emitted_tokens(
             rows,
             counts,
             remaining_new_tokens,
             self.eos_token_ids,
             ignore_eos=ignore_eos,
         )
+        # Inject draft context KV only for CPU-finalized committed rows; EOS or
+        # remaining-length truncation must not leave extra draft-KV rows visible.
+        device = self.draft_kv_pool.device
+        committed_counts = torch.tensor(
+            [len(block.tokens) for block in blocks],
+            dtype=torch.int64,
+            device=device,
+        )
+        ctx_dev = (plan_view.seq_lens.to(torch.long) - width).to(device=device)
+        req_dev = plan_view.req_slots[:batch].to(device=device, dtype=torch.long)
+        assert handle.aux_hidden is not None
+        if handle.qo_indptr is not None:
+            self.draft_model.write_context_kv_device_packed(
+                handle.aux_hidden,
+                handle.qo_indptr,
+                ctx_dev,
+                committed_counts,
+                req_dev,
+                self.target_kv_pool.page_table_gpu,
+                self.draft_kv_pool,
+                width=width,
+            )
+        else:
+            self.draft_model.write_context_kv_device(
+                handle.aux_hidden,
+                ctx_dev,
+                committed_counts,
+                req_dev,
+                self.target_kv_pool.page_table_gpu,
+                self.draft_kv_pool,
+            )
+        return blocks
 
     def read_device_tokens(
         self,
@@ -1158,12 +1260,18 @@ class DSparkRunner:
         tokens_pin = self._pinned_tokens[buf_idx][:batch]
         counts_pin = self._pinned_counts[buf_idx][:batch]
         has_dynamic = handle.confidence is not None and handle.verify_lens is not None
+        has_margins = handle.margins is not None
         if has_dynamic:
             confidence_pin = self._pinned_confidence[buf_idx][:batch]
             verify_lens_pin = self._pinned_verify_lens[buf_idx][:batch]
         else:
             confidence_pin = None
             verify_lens_pin = None
+        if has_margins:
+            margin_count = int(handle.margins.numel())
+            margins_pin = self._pinned_margins[buf_idx][:margin_count]
+        else:
+            margins_pin = None
         if self._copy_stream is not None:
             copy_stream = self._copy_stream
             if after_event is not None:
@@ -1178,6 +1286,8 @@ class DSparkRunner:
                 if confidence_pin is not None and verify_lens_pin is not None:
                     confidence_pin.copy_(handle.confidence, non_blocking=True)
                     verify_lens_pin.copy_(handle.verify_lens, non_blocking=True)
+                if margins_pin is not None and handle.margins is not None:
+                    margins_pin.copy_(handle.margins, non_blocking=True)
             done = self._copy_done_events[buf_idx]
             done.record(copy_stream)
             done.synchronize()
@@ -1187,8 +1297,21 @@ class DSparkRunner:
             if confidence_pin is not None and verify_lens_pin is not None:
                 confidence_pin.copy_(handle.confidence)
                 verify_lens_pin.copy_(handle.verify_lens)
+            if margins_pin is not None and handle.margins is not None:
+                margins_pin.copy_(handle.margins)
         rows = [[int(t) for t in row] for row in tokens_pin.tolist()]
         counts = [int(c) for c in counts_pin.tolist()]
+        self.last_counts = counts
+        if has_margins:
+            assert margins_pin is not None
+            margins_host = [float(v) for v in margins_pin.tolist()]
+            self.last_verify_margins = margins_host
+            self.last_verify_margin_min = (
+                min(margins_host) if margins_host else None
+            )
+        else:
+            self.last_verify_margins = []
+            self.last_verify_margin_min = None
         if has_dynamic:
             assert confidence_pin is not None
             assert verify_lens_pin is not None

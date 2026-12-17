@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import flashinfer
+from safetensors import safe_open
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -330,6 +331,18 @@ class DSparkDraftModel:
                 f"DSpark weights not found at {self.model_path / 'model.safetensors'}"
             ) from exc
         expected = self._weight_shapes()
+        allowed_keys = set(expected) | {"embed_tokens.weight", "lm_head.weight"}
+        extra_keys: list[str] = []
+        for sf_path in files:
+            with safe_open(str(sf_path), framework="pt", device="cpu") as handle:
+                extra_keys.extend(
+                    key for key in handle.keys() if key not in allowed_keys
+                )
+        if extra_keys:
+            raise ValueError(
+                "unexpected extra DSpark weights: "
+                + ", ".join(sorted(extra_keys))
+            )
         shapes, tasks = discover_named_tensor_tasks(files, list(expected))
         for name, shape in expected.items():
             if name not in shapes:

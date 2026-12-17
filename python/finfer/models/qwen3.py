@@ -835,14 +835,16 @@ class Qwen3:
         self, hidden: torch.Tensor, plan_view: PlanView, *, return_all_logits: bool = False
     ) -> torch.Tensor:
         assert self.lm_head is not None
-        batch_size, nnz = plan_view.num_requests, plan_view.num_tokens
-        if return_all_logits or nnz == batch_size:
+        batch_size = int(plan_view.num_requests)
+        actual_rows = int(hidden.shape[0])
+        if return_all_logits or actual_rows == batch_size:
             selected = hidden
         elif batch_size == 1:
-            selected = hidden[nnz - 1 : nnz]
+            selected = hidden[actual_rows - 1 : actual_rows]
         else:
             q_lens_gpu = plan_view.q_lens.to(device=self.device, dtype=torch.int64, non_blocking=True)
             last_idx = torch.cumsum(q_lens_gpu, dim=0) - 1
+            last_idx = last_idx.clamp(max=actual_rows - 1)
             selected = hidden.index_select(0, last_idx)
 
         return self.lm_head(selected)

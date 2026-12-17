@@ -1030,9 +1030,18 @@ class Executor:
             )
         remaining = [r.max_new_tokens - len(r.token_ids) for r in recs]
         ignore_eos = [r.ignore_eos for r in recs]
-        use_device_sync = callable(
-            getattr(self.spec_runner, "decode_step_device_sync", None)
-        ) and callable(getattr(self.attention, "prepare_verify_device", None))
+        kv_store = getattr(self, "kv_store", None)
+        verify_mode = getattr(self.spec_runner, "verify_mode", "compact")
+        kv_method = (
+            "prepare_verify_device_packed"
+            if verify_mode == "compact"
+            else "prepare_verify_device"
+        )
+        use_device_sync = (
+            callable(getattr(self.spec_runner, "decode_step_device_sync", None))
+            and callable(getattr(self.attention, "prepare_verify_device", None))
+            and callable(getattr(kv_store, kv_method, None))
+        )
         if use_device_sync:
             blocks = self.spec_runner.decode_step_device_sync(
                 plan_view, remaining, ignore_eos=ignore_eos
@@ -1222,6 +1231,9 @@ class Executor:
                 ],
                 "last_total_verify_rows": int(
                     getattr(self.spec_runner, "last_total_verify_rows", 0)
+                ),
+                "last_verify_margin_min": getattr(
+                    self.spec_runner, "last_verify_margin_min", None
                 ),
             },
             "requests": active_requests,
