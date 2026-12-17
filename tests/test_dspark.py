@@ -29,9 +29,11 @@ from finfer import (
     TorchRefAttention,
 )
 from finfer.speculative import (
+    DSparkBudgetPlanner,
     DSparkRunner,
     DeviceStepHandle,
     TokenBlock,
+    allocate_verify_lens,
     finalize_emitted_tokens,
     finalize_tokens,
     greedy_accept,
@@ -1252,11 +1254,14 @@ def _plan_view(
     seq_lens: list[int],
     req_slots: list[int],
     q_lens: list[int] | None = None,
+    req_generations: list[int] | None = None,
 ) -> SimpleNamespace:
     batch = len(seq_lens)
     if q_lens is None:
         assert len(token_ids) % batch == 0
         q_lens = [len(token_ids) // batch] * batch
+    if req_generations is None:
+        req_generations = [0] * batch
     return SimpleNamespace(
         num_requests=batch,
         num_tokens=len(token_ids),
@@ -1264,6 +1269,7 @@ def _plan_view(
         q_lens=torch.tensor(q_lens, dtype=torch.int32),
         seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
         req_slots=torch.tensor(req_slots, dtype=torch.int32),
+        req_generations=torch.tensor(req_generations, dtype=torch.int32),
     )
 
 
@@ -1272,6 +1278,8 @@ def _runner(
     target: _RecordingTarget,
     *,
     eos_token_ids: frozenset[int] = frozenset(),
+    budget_planner: object | None = None,
+    verify_mode: str = "compact",
 ) -> tuple[DSparkRunner, _FakePool, _FakePool]:
     target_pool = _FakePool()
     draft_pool = _FakePool()
@@ -1283,6 +1291,8 @@ def _runner(
         target_attention=object(),
         target_kv_store=object(),
         eos_token_ids=eos_token_ids,
+        budget_planner=budget_planner,
+        verify_mode=verify_mode,
     )
     return runner, target_pool, draft_pool
 
@@ -1662,6 +1672,217 @@ def test_dspark_runner_inject_prefill_writes_chunk_positions_and_slots() -> None
     assert torch.equal(packed, aux)
     assert positions.tolist() == [3, 4, 4, 5, 6]
     assert slots.tolist() == [0, 0, 1, 1, 1]
+
+
+def test_dspark_budget_planner_flat_and_table() -> None:
+    flat = DSparkBudgetPlanner(gamma=3)
+    assert flat.gamma == 3
+    assert flat.width == 4
+    assert flat.plan_batch_budget([]) == 0
+    assert flat.plan_batch_budget([None, None]) == 8
+    assert flat.plan_batch_budget([None, [0.9, 0.9, 0.9]]) == 8
+
+    # An equal/uninitialized cost table degenerates to verify-all.
+    equal = DSparkBudgetPlanner(
+        gamma=3, cost_table=[0.5, 0.5, 0.5], default_verify_len=2
+    )
+    assert equal.plan_batch_budget([None, [0.1, 0.1, 0.1]]) == 8
+
+    table = DSparkBudgetPlanner(gamma=3, cost_table=[0.4, 0.7, 0.9])
+    histories = [
+        None,  # None -> width 4
+        [0.9, 0.8, 0.95],  # full prefix -> 4
+        [0.9, 0.5, 0.95],  # prefix 1 -> 2
+        [0.1, 0.9, 0.9],  # prefix 0 -> 1
+        [0.4, 0.7, 0.9],  # equals cost, not strictly above -> 1
+    ]
+    assert table.plan_batch_budget(histories) == 4 + 4 + 2 + 1 + 1
+
+    defaulted = DSparkBudgetPlanner(
+        gamma=3, cost_table=[0.4, 0.7, 0.9], default_verify_len=2
+    )
+    assert defaulted.plan_batch_budget([None, [0.9, 0.5, 0.5]]) == 4
+    assert defaulted.plan_batch_budget([None]) == 2
+
+    gamma1 = DSparkBudgetPlanner(gamma=1)
+    assert gamma1.width == 2
+    assert gamma1.plan_batch_budget([[0.6], [0.5], None]) == 6
+    # A single-entry cost table is necessarily flat -> verify-all.
+    assert (
+        DSparkBudgetPlanner(gamma=1, cost_table=[0.5]).plan_batch_budget([[0.6]])
+        == 2
+    )
+
+    with pytest.raises(ValueError):
+        DSparkBudgetPlanner(gamma=0)
+    with pytest.raises(ValueError):
+        DSparkBudgetPlanner(gamma=3, width=3)
+    with pytest.raises(ValueError):
+        DSparkBudgetPlanner(gamma=3, cost_table=[0.5, 0.5])
+    with pytest.raises(ValueError):
+        DSparkBudgetPlanner(gamma=3, default_verify_len=0)
+    with pytest.raises(ValueError):
+        DSparkBudgetPlanner(gamma=3, default_verify_len=5)
+    with pytest.raises(ValueError):
+        table.plan_batch_budget([[0.5, 0.5]])
+
+
+_ALLOC_DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+@pytest.mark.parametrize("device_name", _ALLOC_DEVICES)
+def test_allocate_verify_lens_budget_and_prefix(device_name: str) -> None:
+    device = torch.device(device_name)
+    confidence = torch.tensor(
+        [[0.9, 0.1, 0.1], [0.9, 0.8, 0.7]], dtype=torch.float32, device=device
+    )
+    at_min = allocate_verify_lens(confidence, 2)
+    assert at_min.tolist() == [1, 1]
+    assert at_min.dtype == torch.int32
+    assert at_min.device.type == device.type
+    assert allocate_verify_lens(confidence, 8).tolist() == [4, 4]
+    assert allocate_verify_lens(confidence, 3).tolist() == [2, 1]
+    assert allocate_verify_lens(confidence, 5).tolist() == [2, 3]
+    assert allocate_verify_lens(confidence, 6).tolist() == [2, 4]
+    # Clamp out-of-range budgets to [bs, bs * width].
+    assert allocate_verify_lens(confidence, 0).tolist() == [1, 1]
+    assert allocate_verify_lens(confidence, -7).tolist() == [1, 1]
+    assert allocate_verify_lens(confidence, 100).tolist() == [4, 4]
+
+    # Ties go to the lowest request index.
+    tied = torch.tensor(
+        [[0.5, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=torch.float32, device=device
+    )
+    assert allocate_verify_lens(tied, 3).tolist() == [2, 1]
+
+    # gamma=1 edge: width defaults to 2.
+    one_pos = torch.tensor(
+        [[0.9], [0.2]], dtype=torch.float32, device=device
+    )
+    assert allocate_verify_lens(one_pos, 2).tolist() == [1, 1]
+    assert allocate_verify_lens(one_pos, 3).tolist() == [2, 1]
+    assert allocate_verify_lens(one_pos, 4).tolist() == [2, 2]
+
+    for budget in range(2, 9):
+        lens = allocate_verify_lens(confidence, budget)
+        assert lens.dtype == torch.int32
+        assert int(lens.sum()) == budget
+        assert int(lens.min()) >= 1
+        assert int(lens.max()) <= 4
+        assert torch.equal(lens, allocate_verify_lens(confidence, budget))
+
+
+def test_allocate_verify_lens_rejects_bad_inputs_and_avoids_host_sync() -> None:
+    conf = torch.rand((2, 3))
+    with pytest.raises(ValueError):
+        allocate_verify_lens(torch.rand(3), 3)
+    with pytest.raises(ValueError):
+        allocate_verify_lens(torch.rand((2, 3, 1)), 3)
+    with pytest.raises(ValueError):
+        allocate_verify_lens(torch.zeros((2, 0)), 2)
+    with pytest.raises(ValueError):
+        allocate_verify_lens(conf, 3, width=3)
+    empty = allocate_verify_lens(torch.zeros((0, 3)), 4)
+    assert empty.shape == (0,)
+    assert empty.dtype == torch.int32
+
+    source = inspect.getsource(allocate_verify_lens)
+    for token in (
+        ".item(",
+        ".tolist(",
+        ".cpu(",
+        ".numpy(",
+        "masked_select",
+        "nonzero",
+    ):
+        assert token not in source
+
+
+class _FixedBudgetPlanner:
+    def __init__(self, budget: int) -> None:
+        self.budget = budget
+        self.calls: list[list[tuple[float, ...] | None]] = []
+
+    def plan_batch_budget(self, histories) -> int:
+        self.calls.append(list(histories))
+        return self.budget
+
+
+def _history_plan(slots: list[int], gens: list[int]) -> SimpleNamespace:
+    return SimpleNamespace(
+        num_requests=len(slots),
+        req_slots=torch.tensor(slots, dtype=torch.int32),
+        req_generations=torch.tensor(gens, dtype=torch.int32),
+    )
+
+
+def test_dspark_runner_history_and_budget_lag() -> None:
+    draft = _RecordingDraft(torch.zeros((2, 2), dtype=torch.long))
+    target = _RecordingTarget(torch.zeros(1), torch.zeros(1))
+    planner = _FixedBudgetPlanner(5)
+    runner, _, _ = _runner(draft, target, budget_planner=planner)
+    assert runner.verify_mode == "compact"
+    assert runner.last_verify_lens == []
+    assert runner.last_total_verify_rows == 0
+
+    assert runner.plan_budget(_history_plan([], [])) == 0
+    assert planner.calls == []
+
+    plan = _history_plan([0, 1], [1, 1])
+    assert runner.plan_budget(plan) == 5
+    assert planner.calls[-1] == [None, None]
+
+    planner.budget = 100
+    assert runner.plan_budget(plan) == 6
+    planner.budget = -4
+    assert runner.plan_budget(plan) == 2
+    planner.budget = 5
+
+    runner.update_history([0, 1], [1, 1], [[0.9, 0.8], [0.2, 0.1]])
+    assert runner.plan_budget(plan) == 5
+    assert planner.calls[-1] == [(0.9, 0.8), (0.2, 0.1)]
+
+    # Slot/generation keys are isolated.
+    runner.update_history([0], [2], [[0.4, 0.3]])
+    plan_gen2 = _history_plan([0, 1], [2, 1])
+    assert runner.plan_budget(plan_gen2) == 5
+    assert planner.calls[-1] == [(0.4, 0.3), (0.2, 0.1)]
+
+    with pytest.raises(ValueError):
+        runner.update_history([0], [1], [[0.5]])
+    with pytest.raises(ValueError):
+        runner.update_history([0, 1], [1], [[0.5, 0.5]])
+    with pytest.raises(ValueError, match="verify_mode"):
+        _runner(draft, target, verify_mode="bogus")
+    with pytest.raises(ValueError, match="plan_batch_budget"):
+        _runner(draft, target, budget_planner=object())
+
+    prefill_plan = _plan_view(
+        token_ids=[1, 2],
+        q_lens=[2],
+        seq_lens=[2],
+        req_slots=[0],
+        req_generations=[3],
+    )
+    runner.reset_history(prefill_plan)
+    assert (0, 1) not in runner._confidence_history
+    assert (0, 2) not in runner._confidence_history
+    assert runner._confidence_history[(1, 1)] == (0.2, 0.1)
+
+    runner.update_history([1], [2], [[0.7, 0.6]])
+    assert (1, 2) in runner._confidence_history
+    aux = torch.arange(2 * 4, dtype=torch.float32).reshape(2, 4)
+    runner.inject_prefill(prefill_plan, aux)
+    assert (0, 1) not in runner._confidence_history
+    assert (1, 1) in runner._confidence_history
+    assert (1, 2) in runner._confidence_history
+
+    # Default planner is flat verify-all even when history exists.
+    default_runner, _, _ = _runner(draft, target)
+    assert isinstance(default_runner.budget_planner, DSparkBudgetPlanner)
+    assert default_runner.verify_mode == "compact"
+    default_runner.update_history([0, 1], [1, 1], [[0.9, 0.9], [0.1, 0.1]])
+    assert default_runner.plan_budget(plan) == 6
 
 
 @pytest.mark.skipif(not Path(_QWEN3_06B).is_dir(), reason="Qwen3-0.6B required")

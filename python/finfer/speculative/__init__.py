@@ -1,10 +1,12 @@
 """Speculative decoding helpers."""
 
 from finfer.speculative.dspark import (
+    DSparkBudgetPlanner,
     DSparkDeviceState,
     DSparkRunner,
     DeviceStepHandle,
     TokenBlock,
+    allocate_verify_lens,
     finalize_emitted_tokens,
     finalize_tokens,
     greedy_accept,
@@ -12,10 +14,12 @@ from finfer.speculative.dspark import (
 )
 
 __all__ = [
+    "DSparkBudgetPlanner",
     "DSparkDeviceState",
     "DSparkRunner",
     "DeviceStepHandle",
     "TokenBlock",
+    "allocate_verify_lens",
     "finalize_emitted_tokens",
     "finalize_tokens",
     "greedy_accept",

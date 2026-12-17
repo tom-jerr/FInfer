@@ -3,12 +3,129 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
 
 if TYPE_CHECKING:
     from finfer.runtime.plan_ring import PlanView
+
+
+class DSparkBudgetPlanner:
+    """CPU batch budget planner from per-request historical confidence."""
+
+    def __init__(
+        self,
+        *,
+        gamma: int,
+        width: int | None = None,
+        cost_table: Sequence[float] | None = None,
+        default_verify_len: int | None = None,
+    ) -> None:
+        gamma = int(gamma)
+        if gamma < 1:
+            raise ValueError(f"gamma must be >= 1, got {gamma}")
+        if width is None:
+            width = gamma + 1
+        width = int(width)
+        if width != gamma + 1:
+            raise ValueError(
+                f"width must equal gamma+1 ({gamma + 1}), got {width}"
+            )
+        if cost_table is not None:
+            cost_table = tuple(float(c) for c in cost_table)
+            if len(cost_table) != gamma:
+                raise ValueError(
+                    f"cost_table length {len(cost_table)} != gamma {gamma}"
+                )
+        if default_verify_len is not None:
+            default_verify_len = int(default_verify_len)
+            if not 1 <= default_verify_len <= width:
+                raise ValueError(
+                    f"default_verify_len {default_verify_len} out of range 1..{width}"
+                )
+        self.gamma = gamma
+        self.width = width
+        self.cost_table = cost_table
+        self.default_verify_len = default_verify_len
+
+    @property
+    def _flat(self) -> bool:
+        table = self.cost_table
+        return table is None or all(c == table[0] for c in table)
+
+    def plan_batch_budget(
+        self, histories: Sequence[Sequence[float] | None]
+    ) -> int:
+        batch = len(histories)
+        if batch == 0:
+            return 0
+        if self._flat:
+            return batch * self.width
+        table = self.cost_table
+        assert table is not None
+        total = 0
+        for history in histories:
+            if history is None:
+                total += (
+                    self.default_verify_len
+                    if self.default_verify_len is not None
+                    else self.width
+                )
+                continue
+            if len(history) != self.gamma:
+                raise ValueError(
+                    f"history length {len(history)} != gamma {self.gamma}"
+                )
+            prefix = 0
+            for i in range(self.gamma):
+                if float(history[i]) > table[i]:
+                    prefix += 1
+                else:
+                    break
+            total += 1 + min(prefix, self.gamma)
+        low = max(1, batch)
+        high = batch * self.width
+        return max(low, min(high, total))
+
+
+def allocate_verify_lens(
+    confidence: torch.Tensor,
+    total_budget: int,
+    *,
+    width: int | None = None,
+) -> torch.Tensor:
+    """Allocates per-request verify_len greedily from confidence on device."""
+    if confidence.ndim != 2:
+        raise ValueError(
+            f"confidence must be 2D [bs, gamma], got {tuple(confidence.shape)}"
+        )
+    batch = int(confidence.shape[0])
+    gamma = int(confidence.shape[1])
+    if gamma < 1:
+        raise ValueError(f"confidence requires gamma >= 1, got {gamma}")
+    if width is None:
+        width = gamma + 1
+    width = int(width)
+    if width != gamma + 1:
+        raise ValueError(
+            f"width must equal gamma+1 ({gamma + 1}), got {width}"
+        )
+    if batch == 0:
+        return torch.zeros(0, dtype=torch.int32, device=confidence.device)
+    budget = int(total_budget)
+    budget = min(max(budget, batch), batch * width)
+    remaining = budget - batch
+    device = confidence.device
+    conf = confidence.float()
+    k = torch.zeros(batch, dtype=torch.long, device=device)
+    for _ in range(remaining):
+        idx = k.clamp(max=gamma - 1).unsqueeze(1)
+        next_conf = conf.gather(1, idx).squeeze(1)
+        next_conf = next_conf.masked_fill(k >= gamma, float("-inf"))
+        best = torch.argmax(next_conf)
+        k = k + torch.nn.functional.one_hot(best, num_classes=batch).to(k.dtype)
+    return (k + 1).to(torch.int32)
 
 
 @dataclass
@@ -238,7 +355,19 @@ class DSparkRunner:
         target_attention: Any,
         target_kv_store: Any,
         eos_token_ids: frozenset[int],
+        budget_planner: Any | None = None,
+        verify_mode: str = "compact",
     ) -> None:
+        if verify_mode not in {"cap-accept", "compact"}:
+            raise ValueError(
+                f"verify_mode must be 'cap-accept' or 'compact', got {verify_mode!r}"
+            )
+        if budget_planner is not None and not callable(
+            getattr(budget_planner, "plan_batch_budget", None)
+        ):
+            raise ValueError(
+                "budget_planner must provide a callable plan_batch_budget"
+            )
         self.target_model = target_model
         self.draft_model = draft_model
         self.target_kv_pool = target_kv_pool
@@ -246,6 +375,19 @@ class DSparkRunner:
         self.target_attention = target_attention
         self.target_kv_store = target_kv_store
         self.eos_token_ids = frozenset(int(t) for t in eos_token_ids)
+        self.verify_mode = verify_mode
+        gamma = getattr(getattr(draft_model, "config", None), "gamma", None)
+        if gamma is None:
+            gamma = self.verify_width - 1
+        self._gamma = int(gamma)
+        if budget_planner is None:
+            budget_planner = DSparkBudgetPlanner(
+                gamma=self._gamma, width=self.verify_width
+            )
+        self.budget_planner = budget_planner
+        self._confidence_history: dict[tuple[int, int], tuple[float, ...]] = {}
+        self.last_verify_lens: list[int] = []
+        self.last_total_verify_rows = 0
 
         width = self.verify_width
         max_batch = max(
@@ -304,9 +446,60 @@ class DSparkRunner:
     def target_layer_ids(self) -> tuple[int, ...]:
         return tuple(self.draft_model.target_layer_ids)
 
+    def plan_budget(self, plan_view: PlanView) -> int:
+        """Returns the CPU total verify-row budget from stored history."""
+        req_slots = _cpu_int_list(getattr(plan_view, "req_slots", None))
+        batch = len(req_slots)
+        if batch == 0:
+            return 0
+        req_gens = _cpu_int_list(getattr(plan_view, "req_generations", None))
+        if len(req_gens) != batch:
+            raise ValueError(
+                f"req_generations length {len(req_gens)} != num_requests {batch}"
+            )
+        histories = [
+            self._confidence_history.get((slot, gen))
+            for slot, gen in zip(req_slots, req_gens)
+        ]
+        width = self.verify_width
+        budget = int(self.budget_planner.plan_batch_budget(histories))
+        return max(batch, min(batch * width, budget))
+
+    def update_history(
+        self,
+        req_slots: Any,
+        req_gens: Any,
+        confidence_rows: Sequence[Sequence[float]],
+    ) -> None:
+        """Stores host-read confidence rows keyed by (slot, generation)."""
+        slots = _cpu_int_list(req_slots)
+        gens = _cpu_int_list(req_gens)
+        rows = list(confidence_rows)
+        if not (len(slots) == len(gens) == len(rows)):
+            raise ValueError(
+                "req_slots, req_gens, and confidence_rows lengths differ"
+            )
+        for slot, gen, row in zip(slots, gens, rows):
+            values = tuple(float(v) for v in row)
+            if len(values) != self._gamma:
+                raise ValueError(
+                    f"confidence history length {len(values)} != gamma {self._gamma}"
+                )
+            self._confidence_history[(int(slot), int(gen))] = values
+
+    def reset_history(self, plan_view: PlanView) -> None:
+        """Drops stale confidence history for slots starting a new prefill."""
+        slots = set(_cpu_int_list(getattr(plan_view, "req_slots", None)))
+        if not slots:
+            return
+        for key in tuple(self._confidence_history.keys()):
+            if key[0] in slots:
+                del self._confidence_history[key]
+
     @torch.no_grad()
     def inject_prefill(self, plan_view: PlanView, aux_hidden: torch.Tensor) -> None:
         """Projects target aux hidden rows of a prefill chunk into draft context KV."""
+        self.reset_history(plan_view)
         q_lens = plan_view.q_lens.to(torch.long)
         num_tokens = int(q_lens.sum().item())
         if int(aux_hidden.shape[0]) != num_tokens:
