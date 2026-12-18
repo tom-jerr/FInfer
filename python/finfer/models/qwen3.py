@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 import json
 import os
@@ -59,6 +59,7 @@ log = get_logger(__name__)
 @dataclass(frozen=True)
 class _PrefillGraph:
     input_ids: torch.Tensor
+    min_tokens: int
     buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     segments: tuple[torch.cuda.CUDAGraph, ...]
     hidden: torch.Tensor
@@ -675,6 +676,7 @@ class Qwen3:
     @torch.no_grad()
     def capture_prefill_graphs(
         self, buckets: tuple[int, ...], *, aux_layer_ids: tuple[int, ...] = (), max_batch: int = 0,
+        consume_aux: Callable[[torch.Tensor, int], None] | None = None,
     ) -> tuple[_PrefillGraph, ...]:
         """Captures fixed token buckets, with KV append and attention between segments."""
         graphs = []
@@ -701,6 +703,8 @@ class Qwen3:
                     targets = self._aux_targets(aux[:bucket], aux_layer_ids)
                     for _ in self._transformer_segments(input_ids, *buffers, aux_targets=targets):
                         pass
+                    if consume_aux is not None:
+                        consume_aux(aux[:bucket], batch)
                     stream.synchronize()
 
                     # ponytail: share memory in capture order within each bucket.
@@ -712,12 +716,20 @@ class Qwen3:
                         graph.capture_begin(pool=pool)
                         try:
                             hidden = next(stages)
+                            if hidden is not None and consume_aux is not None:
+                                consume_aux(aux[:bucket], batch)
                         finally:
                             graph.capture_end()
                         segments.append(graph)
                     assert hidden is not None
+                    # Match the GEMV and split-K dispatch ranges in nvfp4_fp8_gemm_sm89.cu.
+                    # Crossing one with padding can change the reduction order.
+                    min_tokens = 1
+                    if self.is_nvfp4:
+                        min_tokens = max(n for n in (1, 8, 17, 33, 65, 97, 385) if n <= bucket)
                     graphs.append(_PrefillGraph(
-                        input_ids, buffers, tuple(segments), hidden, aux[:bucket], indices, selected, logits
+                        input_ids, min_tokens, buffers, tuple(segments), hidden, aux[:bucket],
+                        indices, selected, logits,
                     ))
             current.wait_stream(stream)
         return tuple(graphs)
@@ -745,8 +757,12 @@ class Qwen3:
             attention_adapter.forward(q, k, v, kv_pool, layer_idx, out)
             if pad:
                 graph.buffers[-1][nnz:].copy_(out[:1])
-        graph.segments[-1].replay()
         batch = plan_view.num_requests
+        # The final segment may project all rows into draft KV. Empty trailing
+        # requests have zero length so padding never reaches a real page.
+        if batch < graph.last_indices.numel():
+            kv_store_adapter.metadata.qo_indptr_gpu[batch + 1 : graph.last_indices.numel() + 1].fill_(nnz)
+        graph.segments[-1].replay()
         if not graph.last_indices.numel():
             return self._step_logits(graph.hidden[:nnz], plan_view)
         if batch == 1:
@@ -808,7 +824,10 @@ class Qwen3:
             graph_verify=(batch, nnz),
             aux_targets=aux_targets,
         )
-        logits_out_buf[:nnz].copy_(self.lm_head(hidden))
+        if isinstance(self.lm_head, TorchLinearAdapter) and hidden.dtype == logits_out_buf.dtype:
+            self.lm_head(hidden, out=logits_out_buf[:nnz])
+        else:
+            logits_out_buf[:nnz].copy_(self.lm_head(hidden))
 
     @torch.no_grad()
     def forward_step(

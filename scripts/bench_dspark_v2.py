@@ -265,7 +265,10 @@ def _run_prompts(
             burst_launches = 0
 
             def _on_burst_step(_step_idx: int, info: dict) -> None:
-                counts_trace.append(int(info["eff_counts"][0]))
+                if not info["eff_counts"][0]:
+                    return
+                # Compare proposal quality before the output length/EOS cap, as in overlap.
+                counts_trace.append(int(info["raw_counts"][0]))
                 vlens_trace.append(int(info["verify_lens"][0]))
                 margins_min_trace.append(float(info["min_margin"]))
 
@@ -309,7 +312,8 @@ def _run_prompts(
 
             acc_list = [max(0, c - 1) for c in counts_trace]
             vlen_eff = vlens_trace if vlens_trace else [8] * len(counts_trace)
-            denom_list = [min(a + 1, max(1, v - 1)) for a, v in zip(acc_list, vlen_eff)]
+            # Include the first rejection. An anchor-only step compares no proposals.
+            denom_list = [min(a + 1, v - 1) for a, v in zip(acc_list, vlen_eff, strict=True)]
             alpha = (sum(acc_list) / sum(denom_list)) if sum(denom_list) > 0 else 0.0
             mean_acc = (sum(acc_list) / len(acc_list)) if acc_list else 0.0
             mean_emit = (sum(counts_trace) / len(counts_trace)) if counts_trace else 1.0

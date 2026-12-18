@@ -139,6 +139,9 @@ def main() -> None:
     ap.add_argument("--no-overlap", action="store_true")
     ap.add_argument("--draft-model", default=None)
     ap.add_argument("--draft-sps-json", default=None)
+    ap.add_argument("--draft-vocab-json", help="JSON array of target token IDs for draft proposals")
+    ap.add_argument("--draft-graph-mode", choices=("split", "single"), default="split",
+                    help="Single graph applies to greedy, overlapped DSpark with burst=1")
     ap.add_argument("--draft-kv-update", choices=["all", "last"], default="all")
     ap.add_argument("--spec-burst-steps", type=int, default=1)
     ap.add_argument("--cuda-graph-buckets", nargs="+", type=int, default=None)
@@ -146,6 +149,8 @@ def main() -> None:
     ap.add_argument("--api-key", default=os.environ.get("FINFER_API_KEY", ""),
                     help="require this API key for /v1/* (or set FINFER_API_KEY)")
     args = ap.parse_args()
+    if (args.draft_vocab_json or args.draft_graph_mode == "single") and not args.draft_model:
+        ap.error("draft vocabulary and single graph require --draft-model")
     setup_logging("finfer-serve")
     log.debug(
         "serve config: model=%s name=%s host=%s port=%d transport=%s gpu=%d max_seqs=%d "
@@ -268,6 +273,10 @@ def main() -> None:
             worker_cmd.append("--no-overlap")
         if args.draft_model:
             worker_cmd.extend(["--draft-model", str(args.draft_model)])
+        if args.draft_vocab_json:
+            worker_cmd.extend(["--draft-vocab-json", args.draft_vocab_json])
+        if args.draft_graph_mode == "single":
+            worker_cmd.extend(["--draft-graph-mode", "single"])
         if args.draft_sps_json:
             worker_cmd.extend(["--draft-sps-json", str(args.draft_sps_json)])
         if args.draft_kv_update != "all":

@@ -1,8 +1,12 @@
 """Draft vocabulary projection and multi-request Markov chain regressions."""
 
+from pathlib import Path
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch.nn.functional as F
+from safetensors.torch import load_file, save_file
 
 from test_dspark import write_tiny_dspark_checkpoint
 from finfer import DSparkDraftModel
@@ -12,6 +16,30 @@ from finfer import DSparkDraftModel
 def test_invalid_draft_vocab(tmp_path, ids):
     with pytest.raises(ValueError, match="draft_vocab_ids"):
         DSparkDraftModel(write_tiny_dspark_checkpoint(tmp_path), draft_vocab_ids=ids)
+
+
+@pytest.mark.parametrize("ids", [[8, 1], [8, 1, 31]])
+@pytest.mark.parametrize("has_embed", [True, False])
+def test_compact_draft_uses_trained_embedding_with_target_fallback(tmp_path, ids, has_embed):
+    path = write_tiny_dspark_checkpoint(tmp_path)
+    weights = load_file(path / "model.safetensors")
+    if not has_embed:
+        del weights["embed_tokens.weight"]
+        save_file(weights, path / "new.safetensors.tmp")
+        (path / "new.safetensors.tmp").replace(path / "model.safetensors")
+    draft = DSparkDraftModel(path, dtype=torch.float32, draft_vocab_ids=ids)
+    target = torch.zeros(32, 16)
+    estimate = draft.estimate_weight_bytes()
+    draft.load_weights()
+    draft.attach_shared_modules(target, torch.nn.Linear(16, 32, bias=False))
+    expected = target.clone()
+    if has_embed:
+        selected = ids + [31]
+        expected[selected] = weights["embed_tokens.weight"][selected]
+    tokens = torch.tensor([[1, 31], [8, 31], [30, 31]])
+    assert torch.equal(draft._embed_block(tokens), expected[tokens])
+    assert not target.any()
+    assert draft.estimate_weight_bytes() == estimate
 
 
 @pytest.mark.parametrize("ids", [range(8), [26, 7, 14, 2, 22]])
@@ -91,3 +119,43 @@ def test_four_independent_markov_chains_replay(tmp_path, ids):
     torch.cuda.synchronize()
     assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
     assert torch.equal(out, expected.flip(0))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_compact_draft_single_graph_matches_split():
+    from finfer import EngineBuilder, Qwen3
+    from test_dspark import _TARGET_DIR, _DRAFT_DIR
+
+    if not all(Path(path).is_dir() for path in (_TARGET_DIR, _DRAFT_DIR)):
+        pytest.skip("local Qwen3-4B weights required")
+    ids = list(range(4096)) + [151645]
+    engine = EngineBuilder(
+        model=Qwen3(_TARGET_DIR, device="cuda"),
+        draft_model=DSparkDraftModel(_DRAFT_DIR, draft_vocab_ids=ids),
+        draft_graph_mode="single", max_batch=2, max_seq_len=128,
+        max_prefill_tokens=64, vram_budget_gb=5.5,
+    ).build()
+    try:
+        ex = engine.executor
+        runner = ex.spec_runner
+        assert runner._graph_buffers["base_logits"].shape[-1] == len(ids)
+        assert runner._graph_buffers["verify_logits"].shape[-1] == 151936
+        for i in (1, 2):
+            engine.submit([785, 6722, 315, 9625, i], max_new_tokens=16, ignore_eos=True)
+        engine.step_with_outputs()
+        hdr = ex.core.schedule_step(0, allow_mixed=False)
+        plan = ex.plan_ring.view(hdr[0], hdr)
+        ex.kv_store.apply_page_deltas(plan, ex.kv_pool)
+        key = (2, 16, "compact")
+        whole = Mock(wraps=runner._greedy_graphs[key])
+        runner._greedy_graphs[key] = whole
+        full = runner.launch_decode_device(plan, initial_state=True, buf_idx=0, total_budget=16)
+        whole.replay.assert_called_once_with()
+        runner._greedy_graphs.pop(key)
+        split = runner.launch_decode_device(plan, initial_state=True, buf_idx=1, total_budget=16)
+        for field in ("tokens", "counts", "margins", "confidence", "verify_lens"):
+            assert torch.equal(getattr(full, field), getattr(split, field)), field
+        ex._abort_spec_steps([plan.step_id])
+        assert ex.core.leaked_pages() == 0
+    finally:
+        engine.close()

@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720">
+  <defs>
+    <marker id="aBlue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#2563eb"/>
+    </marker>
+    <marker id="aGreen" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#059669"/>
+    </marker>
+    <marker id="aOrange" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#d97706"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Droid Sans Fallback', 'DejaVu Sans', sans-serif; }
+    .mono { font-family: 'DejaVu Sans Mono', monospace; }
+    .title { font-size: 22px; font-weight: 700; fill: #111827; }
+    .sub { font-size: 13px; fill: #6b7280; }
+    .sec { font-size: 14px; font-weight: 700; fill: #1e3a8a; }
+    .ntitle { font-size: 14px; font-weight: 700; fill: #111827; }
+    .nsub { font-size: 12px; fill: #4b5563; }
+    .code { font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; fill: #1e293b; }
+  </style>
+  <rect width="1200" height="720" fill="#ffffff"/>
+
+  <text x="36" y="40" class="title">4. 提高接受率：8K 短词表 DSpark 自训练输入 Embedding + Mask + 词表外回退</text>
+  <text x="36" y="64" class="sub">python/finfer/models/dspark.py (estimate_weight_bytes L394 · load_weights L435 · _embed_block L540)</text>
+
+  <!-- Left: Startup Load & VRAM Budget -->
+  <rect data-graph-role="container" x="36" y="90" width="340" height="390" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="54" y="118" class="sec">启动期 CPU mmap 切片加载</text>
+
+  <rect x="54" y="136" width="304" height="76" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="68" y="160" class="ntitle">DSpark CPU Checkpoint</text>
+  <text x="68" y="180" class="code">embed_tokens.weight: [151936, 2560]</text>
+  <text x="68" y="198" class="nsub">不整表上 GPU (~742 MiB BF16)，仅 mmap 读取</text>
+
+  <line x1="206" y1="212" x2="206" y2="240" stroke="#2563eb" stroke-width="1.8" marker-end="url(#aBlue)"/>
+  <text x="216" y="232" class="nsub">index_select(ids + mask_id)</text>
+
+  <rect x="54" y="244" width="304" height="96" rx="8" fill="#eff6ff" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="68" y="268" class="ntitle">rows (GPU BF16)</text>
+  <text x="68" y="288" class="code">[8192 + 1, 2560] × 2B = 41,948,160 B</text>
+  <text x="68" y="308" class="nsub">包含 8192 个高频 shortlist token</text>
+  <text x="68" y="326" class="nsub">+ 1 个 mask_token_id (每步 6 列必用!)</text>
+
+  <rect x="54" y="356" width="304" height="106" rx="8" fill="#fff7ed" stroke="#fb923c" stroke-width="1.5"/>
+  <text x="68" y="380" class="ntitle">lookup 表 &amp; 额外显存总计</text>
+  <text x="68" y="400" class="code">lookup[151936] int64 = 1,215,488 B</text>
+  <text x="68" y="420" class="nsub">短表以外默认填 -1，仅词表内填 0..8192</text>
+  <text x="68" y="444" class="ntitle" fill="#c2410c">总额外显存: 43,163,648 B ≈ 41.16 MiB</text>
+
+  <!-- Center: Runtime _embed_block Routing -->
+  <rect data-graph-role="container" x="406" y="90" width="430" height="390" rx="10" fill="#faf5ff" stroke="#c4b5fd" stroke-width="1.5"/>
+  <text x="424" y="118" class="sec" fill="#5b21b6">运行时 _embed_block(input_ids [bs, 7]) 路由</text>
+
+  <!-- Input Tensor -->
+  <rect x="424" y="136" width="394" height="62" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.5"/>
+  <text x="438" y="160" class="ntitle">input_ids: [Anchor | Mask | Mask | ... | Mask]</text>
+  <text x="438" y="182" class="code">col 0 = 目标任意 token；col 1..6 = mask_token_id</text>
+
+  <!-- Lookup step -->
+  <line x1="621" y1="198" x2="621" y2="224" stroke="#2563eb" stroke-width="1.8" marker-end="url(#aBlue)"/>
+  <rect x="470" y="228" width="302" height="44" rx="8" fill="#eff6ff" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="621" y="255" text-anchor="middle" class="code">ids = lookup[input_ids]  (O(1) 张量索引)</text>
+
+  <!-- Branch >= 0 vs < 0 -->
+  <path d="M 550 272 L 510 310" fill="none" stroke="#059669" stroke-width="1.8" marker-end="url(#aGreen)"/>
+  <path d="M 690 272 L 730 310" fill="none" stroke="#d97706" stroke-width="1.8" marker-end="url(#aOrange)"/>
+
+  <rect x="424" y="314" width="184" height="84" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5"/>
+  <text x="436" y="336" class="ntitle" fill="#065f46">ids &gt;= 0 (命中)</text>
+  <text x="436" y="356" class="nsub">• 所有 6 个 Mask 位置</text>
+  <text x="436" y="374" class="nsub">• 8K 短表内的 Anchor</text>
+  <text x="436" y="390" class="code">F.embedding(clamp, rows)</text>
+
+  <rect x="634" y="314" width="184" height="84" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="646" y="336" class="ntitle" fill="#92400e">ids &lt; 0 (词表外锚点)</text>
+  <text x="646" y="356" class="nsub">• 长尾/生僻 Anchor</text>
+  <text x="646" y="374" class="nsub">• 自动回退目标模型表</text>
+  <text x="646" y="390" class="code">_shared_embed_tokens</text>
+
+  <!-- torch.where merge -->
+  <path d="M 516 398 L 570 426" fill="none" stroke="#059669" stroke-width="1.5"/>
+  <path d="M 726 398 L 672 426" fill="none" stroke="#d97706" stroke-width="1.5"/>
+  <rect x="454" y="424" width="334" height="42" rx="8" fill="#ffffff" stroke="#6d28d9" stroke-width="1.5"/>
+  <text x="621" y="450" text-anchor="middle" class="code">torch.where((ids &gt;= 0).unsqueeze(-1), draft, shared)</text>
+
+  <!-- Right: Ablation & Acceptance Gains -->
+  <rect data-graph-role="container" x="866" y="90" width="298" height="390" rx="10" fill="#ffffff" stroke="#d1d5db" stroke-width="1.5"/>
+  <text x="884" y="118" class="sec" fill="#111827">接受率消融与实测提升 (OPT-28)</text>
+
+  <rect x="884" y="138" width="262" height="148" rx="8" fill="#f0fdf4" stroke="#86efac" stroke-width="1.2"/>
+  <text x="898" y="162" class="ntitle" fill="#065f46">主对比 (C4 Airline 4 路满并发)</text>
+  <text x="898" y="186" class="nsub">• 首个提议命中率: 64.51% → 70.18%</text>
+  <text x="898" y="208" class="nsub">• 条件接受率:     64.69% → 67.92%</text>
+  <text x="898" y="226" class="code">  (3175/4908 → 3305/4866)</text>
+  <text x="898" y="248" class="nsub">• 有效 token/req/step: 2.686 → 2.917</text>
+  <text x="898" y="270" class="nsub">• 端到端 HTTP 均值: 298.34 → 315.52 tok/s</text>
+
+  <rect x="884" y="302" width="262" height="160" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="898" y="326" class="ntitle">小词表权重替换消融 (为什么只换输入?)</text>
+  <text x="898" y="350" class="nsub">1. 仅替换 mask 嵌入:        65.86%</text>
+  <text x="898" y="372" class="nsub">2. 同时替换输入 + 输出头:   66.98%</text>
+  <text x="898" y="394" class="nsub">3. 仅替换输入嵌入 (原型):   67.84%</text>
+  <text x="898" y="416" class="nsub">4. 最终 (8K输入+mask+回退): 67.92%</text>
+  <text x="898" y="444" class="code">结论: 输出头仍留给目标切片更稳，</text>
+  <text x="898" y="458" class="code">目标模型验证与采样规则零改动。</text>
+
+  <!-- Bottom Evidence -->
+  <rect x="36" y="504" width="1128" height="184" rx="10" fill="#1e293b"/>
+  <text x="56" y="534" fill="#f8fafc" font-size="14" font-weight="700">关键实现细节与内存/CUDA Graph 兼容性</text>
+  <text x="56" y="564" fill="#93c5fd" class="mono" font-size="12">• 无分支 CUDA Graph 安全：torch.where((ids &gt;= 0).unsqueeze(-1), F.embedding(ids.clamp_min(0), rows), shared)</text>
+  <text x="76" y="584" fill="#e2e8f0" class="mono" font-size="12">全张量固定形状计算，无需 host 判断，可直接捕获进 _draft_backbone_graphs[1..4]。</text>
+  <text x="56" y="614" fill="#86efac" class="mono" font-size="12">• 为什么 mask 独立加进去最关键？DSpark block7 每步 7 个槽位中第 1..6 位全是 mask_token_id，</text>
+  <text x="76" y="634" fill="#e2e8f0" class="mono" font-size="12">原先共用目标词表时目标模型的 mask embedding 与 DSpark 预训练分布不一致，替换后首跳命中率直涨 +5.67pp。</text>
+  <text x="56" y="664" fill="#fcd34d" class="mono" font-size="12">• 向后兼容：若检查点不含 embed_tokens.weight，_draft_embedding=None，自动退回共享路径。</text>
+</svg>

@@ -329,6 +329,7 @@ class DSparkDraftModel:
         self.dtype = dtype
         self.norm_adapter = norm_adapter if norm_adapter is not None else NormAdapter()
         self._shared_embed_tokens: torch.Tensor | None = None
+        self._draft_embedding: tuple[torch.Tensor, torch.Tensor] | None = None
         self._shared_lm_head: nn.Module | None = None
         self.fc: TorchLinearAdapter | None = None
         self.hidden_norm: _DSparkNorm | None = None
@@ -391,14 +392,15 @@ class DSparkDraftModel:
         return shapes
 
     def estimate_weight_bytes(self) -> int:
-        """Include packed draft rows only when the target head cannot be sliced."""
+        """Reserve space for the compact head, optional input rows and their ID map."""
         elements = sum(math.prod(shape) for shape in self._weight_shapes().values())
         index_bytes = 0
         if self._draft_vocab_ids is not None:
             elements -= (self.config.vocab_size - self.draft_vocab_size) * self.config.markov_rank
             if not self._prefix_vocab:
                 elements += self.draft_vocab_size * self.config.hidden_size
-            index_bytes = self._draft_vocab_ids.nbytes
+            elements += (self.draft_vocab_size + 1) * self.config.hidden_size
+            index_bytes = self._draft_vocab_ids.nbytes + self.config.vocab_size * 8
         return elements * self._dtype_bytes() + index_bytes
 
     def kv_bytes_per_token(self) -> int:
@@ -424,11 +426,27 @@ class DSparkDraftModel:
         expected = self._weight_shapes()
         allowed_keys = set(expected) | {"embed_tokens.weight", "lm_head.weight"}
         extra_keys: list[str] = []
+        self._draft_embedding = None
         for sf_path in files:
             with safe_open(str(sf_path), framework="pt", device="cpu") as handle:
                 extra_keys.extend(
                     key for key in handle.keys() if key not in allowed_keys
                 )
+                if self._draft_vocab_ids is not None and "embed_tokens.weight" in handle.keys():
+                    # Gather from the mmap on CPU. The draft's trained inputs may differ
+                    # from the target's even when they use the same tokenizer.
+                    ids = self._draft_vocab_ids.cpu()
+                    if self.mask_token_id not in ids:
+                        ids = torch.cat((ids, ids.new_tensor([self.mask_token_id])))
+                    weight = handle.get_tensor("embed_tokens.weight")
+                    if weight.shape != (self.config.vocab_size, self.config.hidden_size):
+                        raise ValueError("shape mismatch for DSpark embed_tokens.weight")
+                    rows = weight.index_select(0, ids)
+                    lookup = ids.new_full((self.config.vocab_size,), -1)
+                    lookup[ids] = torch.arange(ids.numel(), device="cpu")
+                    self._draft_embedding = (
+                        rows.to(device=target_device, dtype=target_dtype), lookup.to(target_device)
+                    )
         if extra_keys:
             raise ValueError(
                 "unexpected extra DSpark weights: "
@@ -518,6 +536,16 @@ class DSparkDraftModel:
             )
         self._shared_embed_tokens = embed_tokens
         self._shared_lm_head = lm_head
+
+    def _embed_block(self, input_ids: torch.Tensor) -> torch.Tensor:
+        assert self._shared_embed_tokens is not None
+        shared = F.embedding(input_ids, self._shared_embed_tokens)
+        if self._draft_embedding is None:
+            return shared
+        rows, lookup = self._draft_embedding
+        ids = lookup[input_ids]
+        # Any target token, including one outside the shortlist, may be the anchor.
+        return torch.where((ids >= 0).unsqueeze(-1), F.embedding(ids.clamp_min(0), rows), shared)
 
     def _rmsnorm(
         self, x: torch.Tensor, weight: torch.Tensor, eps: float
@@ -627,8 +655,6 @@ class DSparkDraftModel:
         page_table_gpu: torch.Tensor,
         draft_kv_pool: KVPool,
     ) -> None:
-        # ponytail: per-layer eager K/V projection and scatter; fuse in Phase 4 if hot.
-        cfg = self.config
         pos = positions.reshape(-1)
         req = req_slots.reshape(-1)
         page_capacity = int(page_table_gpu.shape[1]) * int(draft_kv_pool.page_size)
@@ -639,25 +665,27 @@ class DSparkDraftModel:
                     f"draft context KV position {max_position} exceeds page-table capacity "
                     f"{page_table_gpu.shape[1]} pages * {draft_kv_pool.page_size} = {page_capacity}"
                 )
+        phys = page_table_gpu[req.long(), pos.long() // draft_kv_pool.page_size]
+        self.write_prefill_kv(packed_aux, pos, phys, draft_kv_pool)
+
+    def write_prefill_kv(
+        self, packed_aux: torch.Tensor, positions: torch.Tensor,
+        physical_pages: torch.Tensor, draft_kv_pool: KVPool,
+    ) -> None:
+        """Use the same projection, norm and RoPE for eager and graphed prefills."""
+        cfg = self.config
         ctx = self.project_target_hidden(packed_aux)
-        kv_heads = cfg.num_key_value_heads
-        head_dim = cfg.head_dim
+        phys = physical_pages.long()
+        offsets = positions.long() % draft_kv_pool.page_size
         for layer_idx, layer in enumerate(self.layers):
             attn = layer.self_attn
-            k = attn.k_proj(ctx).view(-1, kv_heads, head_dim)
+            k = attn.k_proj(ctx).view(-1, cfg.num_key_value_heads, cfg.head_dim)
             k = self._rmsnorm(k, attn.k_norm.weight, cfg.rms_norm_eps)
-            k = self._rope_k(k, pos)
-            v = attn.v_proj(ctx).view(-1, kv_heads, head_dim)
-            _write_kv_tokens(
-                draft_kv_pool.kv_cache,
-                layer_idx,
-                k,
-                v,
-                pos,
-                req,
-                page_table_gpu,
-                draft_kv_pool.page_size,
-            )
+            k = self._rope_k(k, positions)
+            v = attn.v_proj(ctx).view_as(k)
+            cache = draft_kv_pool.kv_cache[layer_idx]
+            cache[phys, 0, offsets] = k.to(cache.dtype)
+            cache[phys, 1, offsets] = v.to(cache.dtype)
 
     def _forward_block_layers(
         self,
@@ -739,7 +767,7 @@ class DSparkDraftModel:
             (bs, gamma), self.mask_token_id, dtype=torch.long, device=device
         )
         input_ids[:, 0] = anchor
-        x = F.embedding(input_ids, self._shared_embed_tokens)
+        x = self._embed_block(input_ids)
         block_positions = ctx_lens[:, None] + torch.arange(gamma, device=device)[None, :]
 
         # Context positions are already in draft KV; block K/V are written per layer below.
@@ -870,7 +898,7 @@ class DSparkDraftModel:
             (bs, gamma), self.mask_token_id, dtype=torch.long, device=device
         )
         input_ids[:, 0] = anchor
-        x = F.embedding(input_ids, self._shared_embed_tokens)
+        x = self._embed_block(input_ids)
         block_positions = ctx_lens[:, None] + torch.arange(
             gamma, dtype=torch.long, device=device
         )[None, :]

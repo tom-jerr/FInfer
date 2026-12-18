@@ -312,6 +312,7 @@ constexpr int kPreWarps = 4;
 constexpr int kPreSqStride = kHeadDim + 16;   // 144 bytes (16B aligned)
 constexpr int kPreSpStride = kPreBc + 16;     // 80 bytes  (16B aligned)
 
+template <bool SPLIT_KV>
 __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     const __nv_bfloat16* __restrict__ Q,          // [total_q, num_qo_heads, 128]
     const uint8_t* __restrict__ KV_cache,         // [num_pages, 2, page_size, num_kv_heads, 128]
@@ -323,20 +324,53 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     float v_scale,
     float sm_scale,
     __nv_bfloat16* __restrict__ Out,              // [total_q, num_qo_heads, 128]
+    float* __restrict__ ws_o,                     // [B, num_qo_heads, num_splits, max_q_len, 128]
+    float* __restrict__ ws_lse,                   // [B, num_qo_heads, num_splits, max_q_len]
     int num_qo_heads,
     int num_kv_heads,
     int gqa_group,
-    int page_size) {
-    const int qo_h = blockIdx.x;
+    int page_size,
+    int num_splits,
+    int max_q_len) {
+    // For short GQA4 queries each warp handles a different Q head, sharing
+    // the same K/V tile. Retain per-head Q scales and per-request causal masks.
+    const bool grouped = SPLIT_KV ? true : (gridDim.x != num_qo_heads);
+    const int qo_h = grouped ? blockIdx.x * 4 + (threadIdx.x >> 5) : blockIdx.x;
     // Schedule the longest causal tiles first to reduce the last wave.
-    const int q_blk = gridDim.y - 1 - blockIdx.y;
+    const int split_id = SPLIT_KV ? static_cast<int>(blockIdx.y) : 0;
+    const int q_blk = SPLIT_KV ? 0 : (gridDim.y - 1 - blockIdx.y);
     const int b = blockIdx.z;
 
     const int q_begin = qo_indptr[b];
     const int q_end = qo_indptr[b + 1];
     const int q_len = q_end - q_begin;
     const int q_start = q_blk * kPreBr;
-    if (q_start >= q_len) return;
+    if (!SPLIT_KV && q_start >= q_len) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int tid_g = lane & 3;
+    const int warp_q_row = warp_id * 16;
+    const int qr0 = warp_q_row + group;
+    const int r0 = q_start + (grouped ? group : qr0);
+    const int r1 = r0 + 8;
+
+    auto write_empty_split = [&]() {
+        if constexpr (SPLIT_KV) {
+            if (tid_g == 0) {
+                const size_t base0 = ((static_cast<size_t>(b) * num_qo_heads + qo_h) * num_splits + split_id) * max_q_len;
+                if (r0 < q_len && r0 < max_q_len) ws_lse[base0 + r0] = -INFINITY;
+                if (r1 < q_len && r1 < max_q_len) ws_lse[base0 + r1] = -INFINITY;
+            }
+        }
+    };
+
+    if (SPLIT_KV && q_start >= q_len) {
+        write_empty_split();
+        return;
+    }
 
     const int kv_h = qo_h / gqa_group;
     const int p_begin = kv_indptr[b];
@@ -347,22 +381,32 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     const int causal_offset = kv_len - q_len;
     const int max_q_pos = causal_offset + min(q_len, q_start + kPreBr) - 1;
 
-    const int tid = threadIdx.x;
-    const int warp_id = tid >> 5;
-    const int lane = tid & 31;
-    const int group = lane >> 2;
-    const int tid_g = lane & 3;
-
     if (kv_len <= 0 || max_q_pos < 0) {
-        for (int idx = tid; idx < kPreBr * 16; idx += 128) {
-            const int r = idx >> 4;
-            const int d_base = (idx & 15) * 8;
-            if (q_start + r < q_len) {
-                *reinterpret_cast<uint4*>(
-                    Out + (static_cast<size_t>(q_begin + q_start + r) * num_qo_heads + qo_h) * kHeadDim + d_base) =
-                    make_uint4(0, 0, 0, 0);
+        if constexpr (SPLIT_KV) {
+            write_empty_split();
+        } else {
+            for (int idx = tid; idx < kPreBr * 16; idx += 128) {
+                const int r = idx >> 4;
+                const int d_base = (idx & 15) * 8;
+                const int head = grouped ? blockIdx.x * 4 + r / 16 : qo_h;
+                const int pos = q_start + (grouped ? r % 16 : r);
+                if (pos < q_len) {
+                    *reinterpret_cast<uint4*>(
+                        Out + (static_cast<size_t>(q_begin + pos) * num_qo_heads + head) * kHeadDim + d_base) =
+                        make_uint4(0, 0, 0, 0);
+                }
             }
         }
+        return;
+    }
+
+    const int kv_end_limit = min(kv_len, max_q_pos + 1);
+    const int num_kv_tiles = (kv_end_limit + kPreBc - 1) / kPreBc;
+    const int tiles_per_split = SPLIT_KV ? ((num_kv_tiles + num_splits - 1) / num_splits) : num_kv_tiles;
+    const int kt_start = SPLIT_KV ? (split_id * tiles_per_split) : 0;
+    const int kt_end = SPLIT_KV ? min(num_kv_tiles, kt_start + tiles_per_split) : num_kv_tiles;
+    if (SPLIT_KV && kt_start >= kt_end) {
+        write_empty_split();
         return;
     }
 
@@ -376,10 +420,6 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     const size_t kv_half_stride = static_cast<size_t>(page_size) * num_kv_heads * kHeadDim;
     const size_t kv_tok_stride = static_cast<size_t>(num_kv_heads) * kHeadDim;
 
-    const int kv_end_limit = min(kv_len, max_q_pos + 1);
-    const int num_kv_tiles = (kv_end_limit + kPreBc - 1) / kPreBc;
-    const int warp_q_row = warp_id * 16;
-    const int qr0 = warp_q_row + group;
     const int qr1 = qr0 + 8;
 
     // Each thread copies four aligned 16-byte segments. Zero-fill the tail
@@ -407,7 +447,7 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     };
 
     // Hide the first K fetch behind Q quantization.
-    stage(sK, 0, true);
+    stage(sK, kt_start * kPreBc, true);
 
     // Step 1: Load Q_bf16[Br=64, 128] into registers, compute block-wide absmax, quantize -> sQ
     // Four chunks of 16 BF16 elements per thread.
@@ -415,12 +455,13 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     float local_max = 0.0f;
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
-        const int row_grp = tid + step * 128; // 0..511
+        const int row_grp = grouped ? warp_id * 128 + step * 32 + lane : tid + step * 128; // 0..511
         const int r = row_grp >> 3;           // 0..63
         const int d_base = (row_grp & 7) << 4; // 0,16,...,112 (16 bf16 per chunk)
-        if (q_start + r < q_len) {
+        const int pos = q_start + (grouped ? r % 16 : r);
+        if (pos < q_len) {
             const __nv_bfloat16* qp =
-                Q + (static_cast<size_t>(q_begin + q_start + r) * num_qo_heads + qo_h) * kHeadDim + d_base;
+                Q + (static_cast<size_t>(q_begin + pos) * num_qo_heads + qo_h) * kHeadDim + d_base;
             q_raw0[step] = __ldg(reinterpret_cast<const uint4*>(qp));
             q_raw1[step] = __ldg(reinterpret_cast<const uint4*>(qp + 8));
             const __nv_bfloat16* p0 = reinterpret_cast<const __nv_bfloat16*>(&q_raw0[step]);
@@ -445,12 +486,12 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     float blk_absmax = 0.0f;
 #pragma unroll
     for (int w = 0; w < kPreWarps; ++w) blk_absmax = fmaxf(blk_absmax, sQMax[w]);
-    const float q_scale = fmaxf(blk_absmax / 448.0f, 1e-6f);
+    const float q_scale = fmaxf((grouped ? local_max : blk_absmax) / 448.0f, 1e-6f);
     const float inv_q_scale = 1.0f / q_scale;
 
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
-        const int row_grp = tid + step * 128;
+        const int row_grp = grouped ? warp_id * 128 + step * 32 + lane : tid + step * 128;
         const int r = row_grp >> 3;
         const int d_base = (row_grp & 7) << 4;
         const __nv_bfloat16* p0 = reinterpret_cast<const __nv_bfloat16*>(&q_raw0[step]);
@@ -494,7 +535,7 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
     float d0 = 0.0f, d1 = 0.0f;
 
     const float qk_log2_scale = q_scale * k_scale * sm_scale * kLog2e;
-    for (int kt = 0; kt < num_kv_tiles; ++kt) {
+    for (int kt = kt_start; kt < kt_end; ++kt) {
         const int kv_tile_start = kt * kPreBc;
         // Step 2: Wait for K only. V can arrive during QK and softmax.
         stage(sV, kv_tile_start, false);
@@ -533,7 +574,7 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
 
         // All warps have consumed K. Overlap the next K with softmax and PV.
         __syncthreads();
-        if (kt + 1 < num_kv_tiles) {
+        if (kt + 1 < kt_end) {
             stage(sK, kv_tile_start + kPreBc, true);
         } else {
             // Keep wait_group 1 below waiting for V even on the last tile.
@@ -541,8 +582,8 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
         }
 
         // Step 4: Causal mask + online softmax (rows qr0, qr1) + store P_fp8 to sP
-        const int q_abs0 = causal_offset + q_start + qr0;
-        const int q_abs1 = causal_offset + q_start + qr1;
+        const int q_abs0 = causal_offset + r0;
+        const int q_abs1 = causal_offset + r1;
         // Invalid query rows are discarded in the epilogue. For valid rows
         // q_abs never exceeds kv_end_limit - 1.
         float row_max0 = -INFINITY;
@@ -658,29 +699,88 @@ __global__ void __launch_bounds__(kPreWarps * 32) fp8_paged_prefill_sm89_kernel(
         __syncthreads();
     }
 
-    // Step 6: Epilogue normalize by (v_scale / (448 * d)) and write BF16 output
+    // Step 6: Epilogue normalize by (v_scale / (448 * d)) and write BF16 output (or Split-KV partial)
     const float out_sc0 = (d0 > 0.0f) ? (v_scale / (448.0f * d0)) : 0.0f;
     const float out_sc1 = (d1 > 0.0f) ? (v_scale / (448.0f * d1)) : 0.0f;
-    const int r0 = q_start + qr0;
-    const int r1 = q_start + qr1;
     // Interleave the even/odd MMA results into contiguous groups of four BF16s.
 #pragma unroll
     for (int row = 0; row < 2; ++row) {
         const int r = row ? r1 : r0;
         if (r >= q_len) continue;
         const float scale = row ? out_sc1 : out_sc0;
-        auto* out = Out + (static_cast<size_t>(q_begin + r) * num_qo_heads + qo_h) * kHeadDim;
+        if constexpr (SPLIT_KV) {
+            if (r >= max_q_len) continue;
+            const size_t base = (((static_cast<size_t>(b) * num_qo_heads + qo_h) * num_splits + split_id) * max_q_len) + r;
+            float* o_dst = ws_o + base * kHeadDim;
 #pragma unroll
-        for (int di = 0; di < 16; di += 2) {
-            const int c = di * 8 + tid_g * 4;
+            for (int di = 0; di < 16; di += 2) {
+                const int c = di * 8 + tid_g * 4;
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const int idx = row * 2 + j;
-                *reinterpret_cast<__nv_bfloat162*>(out + c + j * 2) =
-                    __floats2bfloat162_rn(o_acc[di][idx] * scale, o_acc[di + 1][idx] * scale);
+                for (int j = 0; j < 2; ++j) {
+                    const int idx = row * 2 + j;
+                    o_dst[c + j * 2 + 0] = o_acc[di][idx] * scale;
+                    o_dst[c + j * 2 + 1] = o_acc[di + 1][idx] * scale;
+                }
+            }
+            if (tid_g == 0) {
+                const float d_val = row ? d1 : d0;
+                const float m_val = row ? m1 : m0;
+                ws_lse[base] = (d_val > 0.0f && isfinite(m_val)) ? (m_val + log2f(d_val)) : -INFINITY;
+            }
+        } else {
+            auto* out = Out + (static_cast<size_t>(q_begin + r) * num_qo_heads + qo_h) * kHeadDim;
+#pragma unroll
+            for (int di = 0; di < 16; di += 2) {
+                const int c = di * 8 + tid_g * 4;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int idx = row * 2 + j;
+                    *reinterpret_cast<__nv_bfloat162*>(out + c + j * 2) =
+                        __floats2bfloat162_rn(o_acc[di][idx] * scale, o_acc[di + 1][idx] * scale);
+                }
             }
         }
     }
+}
+
+__global__ void __launch_bounds__(kHeadDim) fp8_paged_prefill_reduce_sm89_kernel(
+    const float* __restrict__ ws_o,   // [B, num_qo_heads, num_splits, max_q_len, 128]
+    const float* __restrict__ ws_lse, // [B, num_qo_heads, num_splits, max_q_len]
+    const int32_t* __restrict__ qo_indptr,
+    __nv_bfloat16* __restrict__ Out,  // [total_q, num_qo_heads, 128]
+    int num_qo_heads,
+    int num_splits,
+    int max_q_len) {
+    const int b = blockIdx.x;
+    const int qo_h = blockIdx.y;
+    const int r = blockIdx.z;
+    const int d_idx = threadIdx.x;
+
+    const int q_begin = qo_indptr[b];
+    const int q_end = qo_indptr[b + 1];
+    const int q_len = q_end - q_begin;
+    if (r >= q_len) return;
+
+    float m_max = -INFINITY;
+    for (int s = 0; s < num_splits; ++s) {
+        const size_t lse_idx = (((static_cast<size_t>(b) * num_qo_heads + qo_h) * num_splits + s) * max_q_len) + r;
+        m_max = fmaxf(m_max, ws_lse[lse_idx]);
+    }
+    float d_tot = 0.0f;
+    float o_tot = 0.0f;
+    if (isfinite(m_max)) {
+        for (int s = 0; s < num_splits; ++s) {
+            const size_t base = (((static_cast<size_t>(b) * num_qo_heads + qo_h) * num_splits + s) * max_q_len) + r;
+            const float lse = ws_lse[base];
+            if (isfinite(lse)) {
+                const float w = exp2f(lse - m_max);
+                d_tot += w;
+                o_tot += ws_o[base * kHeadDim + d_idx] * w;
+            }
+        }
+    }
+    const float out_f = (d_tot > 0.0f) ? (o_tot / d_tot) : 0.0f;
+    Out[(static_cast<size_t>(q_begin + r) * num_qo_heads + qo_h) * kHeadDim + d_idx] = __float2bfloat16(out_f);
 }
 
 }  // namespace
@@ -781,6 +881,47 @@ extern "C" int finfer_adallm_fp8_paged_decode_attention(
     return 0;
 }
 
+static int get_prefill_sm_count() {
+    static int sm_counts[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 24;
+    if (sm_counts[dev] == 0) {
+        int val = 0;
+        if (cudaDeviceGetAttribute(&val, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && val > 0) {
+            sm_counts[dev] = val;
+        } else {
+            sm_counts[dev] = 24;
+        }
+    }
+    return sm_counts[dev];
+}
+
+// shortcut: per-GPU static scratch reused by caller stream; falls back if undersized during CUDA Graph capture.
+static float* get_prefill_split_scratch(size_t needed, cudaStream_t stream) {
+    static float* buffers[16] = {};
+    static size_t sizes[16] = {};
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 16) return nullptr;
+    if (sizes[device] >= needed) return buffers[device];
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    if (buffers[device] != nullptr) {
+        cudaStreamSynchronize(stream);
+        cudaFree(buffers[device]);
+        buffers[device] = nullptr;
+        sizes[device] = 0;
+    }
+    constexpr size_t kMinPrefillSplitAlloc = 4u * 1024u * 1024u;
+    const size_t alloc_bytes = max(needed, kMinPrefillSplitAlloc);
+    void* ptr = nullptr;
+    if (cudaMalloc(&ptr, alloc_bytes) != cudaSuccess) return nullptr;
+    buffers[device] = static_cast<float*>(ptr);
+    sizes[device] = alloc_bytes;
+    return buffers[device];
+}
+
 extern "C" int finfer_adallm_fp8_paged_prefill_attention(
     const void* q_bf16,
     const void* kv_cache_fp8,
@@ -804,9 +945,43 @@ extern "C" int finfer_adallm_fp8_paged_prefill_attention(
         return -1;
     }
     const int gqa_group = num_qo_heads / num_kv_heads;
-    const dim3 grid(num_qo_heads, (max_q_len + kPreBr - 1) / kPreBr, B);
+    const bool grouped = max_q_len <= 16 && gqa_group == 4;
     const dim3 block(kPreWarps * 32, 1, 1);
-    fp8_paged_prefill_sm89_kernel<<<grid, block, 0, stream>>>(
+
+    if (grouped) {
+        const int kv_work = B * num_kv_heads;
+        const int sm_count = get_prefill_sm_count();
+        int num_splits = (kv_work * 2 <= sm_count) ? min(kMaxSplits, max(1, sm_count / kv_work)) : 1;
+        float* ws_base = nullptr;
+        size_t o_elems = 0;
+        if (num_splits > 1) {
+            o_elems = static_cast<size_t>(B) * num_qo_heads * num_splits * max_q_len * kHeadDim;
+            const size_t lse_elems = static_cast<size_t>(B) * num_qo_heads * num_splits * max_q_len;
+            const size_t needed = (o_elems + lse_elems) * sizeof(float);
+            ws_base = get_prefill_split_scratch(needed, stream);
+            if (ws_base == nullptr) num_splits = 1;
+        }
+        if (num_splits > 1) {
+            float* ws_o = ws_base;
+            float* ws_lse = ws_base + o_elems;
+            const dim3 grid1(num_kv_heads, num_splits, B);
+            fp8_paged_prefill_sm89_kernel<true><<<grid1, block, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(q_bf16),
+                static_cast<const uint8_t*>(kv_cache_fp8),
+                qo_indptr, kv_indptr, kv_indices, kv_last_page_len,
+                k_scale, v_scale, sm_scale, static_cast<__nv_bfloat16*>(out_bf16),
+                ws_o, ws_lse, num_qo_heads, num_kv_heads, gqa_group, page_size,
+                num_splits, max_q_len);
+            const dim3 grid2(B, num_qo_heads, max_q_len);
+            fp8_paged_prefill_reduce_sm89_kernel<<<grid2, kHeadDim, 0, stream>>>(
+                ws_o, ws_lse, qo_indptr, static_cast<__nv_bfloat16*>(out_bf16),
+                num_qo_heads, num_splits, max_q_len);
+            return 0;
+        }
+    }
+
+    const dim3 grid(grouped ? num_kv_heads : num_qo_heads, (max_q_len + kPreBr - 1) / kPreBr, B);
+    fp8_paged_prefill_sm89_kernel<false><<<grid, block, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q_bf16),
         static_cast<const uint8_t*>(kv_cache_fp8),
         qo_indptr,
@@ -817,9 +992,13 @@ extern "C" int finfer_adallm_fp8_paged_prefill_attention(
         v_scale,
         sm_scale,
         static_cast<__nv_bfloat16*>(out_bf16),
+        nullptr,
+        nullptr,
         num_qo_heads,
         num_kv_heads,
         gqa_group,
-        page_size);
+        page_size,
+        1,
+        max_q_len);
     return 0;
 }

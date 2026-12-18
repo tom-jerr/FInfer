@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760">
+  <defs>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#2563eb"/>
+    </marker>
+    <marker id="arrowPurple" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#7c3aed"/>
+    </marker>
+    <marker id="arrowGreen" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#059669"/>
+    </marker>
+    <marker id="arrowOrange" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#d97706"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Droid Sans Fallback', 'DejaVu Sans', sans-serif; }
+    .mono { font-family: 'DejaVu Sans Mono', monospace; }
+    .title { font-size: 22px; font-weight: 700; fill: #111827; }
+    .subtitle { font-size: 13px; fill: #6b7280; }
+    .sec-title { font-size: 14px; font-weight: 700; fill: #1e3a8a; }
+    .node-title { font-size: 14px; font-weight: 700; fill: #111827; }
+    .node-sub { font-size: 12px; fill: #4b5563; }
+    .code-txt { font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; fill: #374151; }
+    .badge { font-size: 12px; font-weight: 700; }
+    .arrow-lbl { font-size: 11px; fill: #4b5563; }
+  </style>
+
+  <!-- Background -->
+  <rect width="1200" height="760" fill="#ffffff"/>
+
+  <!-- Header -->
+  <text x="36" y="42" class="title">1. 并行验证：四路 32 行一次目标前向 + 四张独立 CUDA Graph</text>
+  <text x="36" y="66" class="subtitle">Qwen3-4B-NVFP4 + DSpark-block7 (B=4, gamma=7, width=8) · python/finfer/speculative/dspark.py · qwen3.py</text>
+
+  <!-- Left Container: 4 Concurrent Requests -> 32 Packed Rows -->
+  <rect data-graph-role="container" x="36" y="92" width="300" height="430" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="6,4"/>
+  <text x="54" y="118" class="sec-title">四路独立草稿输入 (共 32 行)</text>
+
+  <!-- Req 0..3 -->
+  <g transform="translate(52, 136)">
+    <rect width="268" height="68" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+    <text x="14" y="24" class="node-title">Req 0 (ctx=1366)</text>
+    <text x="14" y="45" class="code-txt">[Anchor] + 7 × [Draft Token] = 8 rows</text>
+  </g>
+  <g transform="translate(52, 218)">
+    <rect width="268" height="68" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+    <text x="14" y="24" class="node-title">Req 1 (ctx=1365)</text>
+    <text x="14" y="45" class="code-txt">[Anchor] + 7 × [Draft Token] = 8 rows</text>
+  </g>
+  <g transform="translate(52, 300)">
+    <rect width="268" height="68" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+    <text x="14" y="24" class="node-title">Req 2 (ctx=1364)</text>
+    <text x="14" y="45" class="code-txt">[Anchor] + 7 × [Draft Token] = 8 rows</text>
+  </g>
+  <g transform="translate(52, 382)">
+    <rect width="268" height="68" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+    <text x="14" y="24" class="node-title">Req 3 (ctx=1363)</text>
+    <text x="14" y="45" class="code-txt">[Anchor] + 7 × [Draft Token] = 8 rows</text>
+  </g>
+  <text x="54" y="482" class="node-sub">同一请求内 Markov 7 步串行依赖，</text>
+  <text x="54" y="500" class="node-sub">四路请求之间完全独立，打包为 [32] 行。</text>
+
+  <!-- Center Container: 4 Independent CUDA Graphs sharing _graph_pool -->
+  <rect data-graph-role="container" x="372" y="92" width="496" height="430" rx="10" fill="#faf5ff" stroke="#c4b5fd" stroke-width="1.5"/>
+  <text x="392" y="118" class="sec-title" fill="#5b21b6">共享 _graph_pool 的四张独立 CUDA Graph (24.49 ms)</text>
+
+  <!-- Graph 1 -->
+  <g transform="translate(392, 136)">
+    <rect width="456" height="72" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.5"/>
+    <rect width="5" height="72" rx="2" fill="#8b5cf6"/>
+    <text x="16" y="24" class="node-title">Graph 1: _draft_backbone_graphs[4]</text>
+    <text x="442" y="24" text-anchor="end" class="badge" fill="#6d28d9">5.45 ms</text>
+    <text x="16" y="44" class="code-txt">forward_block_hidden_device → compute_base_logits</text>
+    <text x="16" y="61" class="node-sub">5 层非因果注意力 (4×7=28 pos) + 短表头 base_logits</text>
+  </g>
+
+  <!-- Graph 2 -->
+  <g transform="translate(392, 228)">
+    <rect width="456" height="72" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.5"/>
+    <rect width="5" height="72" rx="2" fill="#8b5cf6"/>
+    <text x="16" y="24" class="node-title">Graph 2: _draft_greedy_tail_graphs[4]</text>
+    <text x="442" y="24" text-anchor="end" class="badge" fill="#6d28d9">0.20 ms</text>
+    <text x="16" y="44" class="code-txt">sample_markov_greedy → compute_confidence</text>
+    <text x="16" y="61" class="node-sub">7 步自回归 Markov 选词出 4×7 候选 + 置信度</text>
+  </g>
+
+  <!-- Graph 3 -->
+  <g transform="translate(392, 320)">
+    <rect width="456" height="78" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
+    <rect width="5" height="78" rx="2" fill="#059669"/>
+    <text x="16" y="24" font-size="13" font-weight="700" fill="#111827">Graph 3: _verify_forward_graphs[(4,32,mode)]</text>
+    <text x="442" y="24" text-anchor="end" class="badge" fill="#047857">18.42 ms</text>
+    <text x="16" y="45" class="code-txt">forward_step_verify_graph(bs=4, nnz=32)</text>
+    <text x="16" y="63" class="node-sub">一次目标前向 (36 层 NVFP4×FP8) + 直写 verify_logits</text>
+  </g>
+
+  <!-- Graph 4 -->
+  <g transform="translate(392, 418)">
+    <rect width="456" height="82" rx="8" fill="#fff7ed" stroke="#f59e0b" stroke-width="1.5"/>
+    <rect width="5" height="82" rx="2" fill="#d97706"/>
+    <text x="16" y="24" font-size="13" font-weight="700" fill="#111827">Graph 4: _verify_greedy_epilogue_graphs[(4,32,mode)]</text>
+    <text x="442" y="24" text-anchor="end" class="badge" fill="#b45309">0.58 ms</text>
+    <text x="16" y="45" class="code-txt">dspark_greedy_accept_truncate + write_context_kv</text>
+    <text x="16" y="64" class="node-sub">前缀最长匹配 + EOS/长度截断 + 仅提交通过位置到 KV</text>
+  </g>
+
+  <!-- Vertical Arrows between 4 Graphs -->
+  <line x1="620" y1="208" x2="620" y2="226" stroke="#7c3aed" stroke-width="1.5" marker-end="url(#arrowPurple)"/>
+  <line x1="620" y1="300" x2="620" y2="318" stroke="#059669" stroke-width="1.5" marker-end="url(#arrowGreen)"/>
+  <line x1="620" y1="398" x2="620" y2="416" stroke="#d97706" stroke-width="1.5" marker-end="url(#arrowOrange)"/>
+
+  <!-- Arrow from Left to Graph 1 and Graph 3 -->
+  <path d="M 320 252 L 354 252 L 354 172 L 389 172" fill="none" stroke="#2563eb" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
+  <text x="354" y="162" text-anchor="middle" class="arrow-lbl">anchors</text>
+  <path d="M 320 358 L 389 358" fill="none" stroke="#2563eb" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
+  <text x="354" y="348" text-anchor="middle" class="arrow-lbl">32 rows</text>
+
+  <!-- Right Panel: Empirical Trade-offs & Roofline -->
+  <rect data-graph-role="container" x="886" y="92" width="278" height="430" rx="10" fill="#ffffff" stroke="#d1d5db" stroke-width="1.5"/>
+  <text x="904" y="118" class="sec-title" fill="#111827">为什么保留 32 行与四张独立图？</text>
+
+  <!-- Box A: Roofline -->
+  <g transform="translate(904, 136)">
+    <rect width="242" height="118" rx="8" fill="#f0fdf4" stroke="#86efac" stroke-width="1.2"/>
+    <text x="12" y="22" class="node-title">1. 带宽屋顶线 vs 实测</text>
+    <text x="12" y="44" class="node-sub">总访存: 4.509 GB (权重+KV)</text>
+    <text x="12" y="64" class="node-sub">参考带宽: 212 GB/s → 21.27 ms</text>
+    <text x="12" y="84" class="node-sub">实测 32 行: 24.49 ms (86.9%)</text>
+    <text x="12" y="104" class="code-txt">目标前向占比 18.42 / 24.49 ≈ 75%</text>
+  </g>
+
+  <!-- Box B: Row count ablation -->
+  <g transform="translate(904, 268)">
+    <rect width="242" height="112" rx="8" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.2"/>
+    <text x="12" y="22" class="node-title">2. 为什么不拆成 16 行或两次？</text>
+    <text x="12" y="44" class="node-sub">16 行实测: 23.86 ms (仅省 2.5%)</text>
+    <text x="12" y="64" class="node-sub">但若拆两次前向: 权重重扫 ~2.82 GB</text>
+    <text x="12" y="84" class="node-sub">一次并行 32 行直接摊薄权重扫描</text>
+    <text x="12" y="102" class="code-txt">lm_head 直写 out=verify_logits</text>
+  </g>
+
+  <!-- Box C: 4 split vs 1 merged -->
+  <g transform="translate(904, 394)">
+    <rect width="242" height="110" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+    <text x="12" y="22" class="node-title">3. 四图 vs 合并单图</text>
+    <text x="12" y="44" class="node-sub">同轮实测: 四图 24.48 vs 单图 24.51 ms</text>
+    <text x="12" y="64" class="node-sub">10 轮复测: 四图 25.66 vs 单图 25.88 ms</text>
+    <text x="12" y="84" class="node-sub">保留四图以兼容动态verify tiers、</text>
+    <text x="12" y="100" class="node-sub">cap-accept 预算和随机采样尾部</text>
+  </g>
+
+  <!-- Bottom Evidence Bar -->
+  <rect x="36" y="544" width="1128" height="184" rx="10" fill="#1e293b"/>
+  <text x="56" y="572" fill="#f8fafc" font-size="14" font-weight="700">关键代码锚点与逐阶段 CUDA Event 中位数耗时 (RTX 4060 Laptop SM89)</text>
+
+  <text x="56" y="602" fill="#93c5fd" class="mono" font-size="12">• capture_graphs() [python/finfer/speculative/dspark.py:1085-1436]:</text>
+  <text x="80" y="622" fill="#e2e8f0" class="mono" font-size="12">降序捕获 buckets=[4,3,2,1]，复用单一 _graph_pool，为每个 (bs, total_rows, mode) 捕获 4 张图</text>
+
+  <text x="56" y="648" fill="#86efac" class="mono" font-size="12">• forward_step_verify_graph() [python/finfer/models/qwen3.py:802-831]:</text>
+  <text x="80" y="668" fill="#e2e8f0" class="mono" font-size="12">self.lm_head(hidden, out=logits_out_buf[:nnz]) 消除 32×151936 BF16 logits 的中间拷贝</text>
+
+  <text x="56" y="696" fill="#fcd34d" class="mono" font-size="12">• 四路实测中位数: OPT-26 (32行) 25.51ms → 最终 (32行) 24.49ms | 24行 24.26ms | 16行 23.86ms</text>
+  <text x="56" y="716" fill="#94a3b8" class="mono" font-size="11">分项(32行): 草稿 5.45ms + Markov 0.20ms + 目标前向 18.42ms + 接受与写KV 0.58ms (独立轮采样均值)</text>
+</svg>

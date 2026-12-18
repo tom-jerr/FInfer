@@ -39,10 +39,10 @@ def _load_lib() -> ctypes.CDLL:
     ]
     lib.finfer_adallm_nvfp4_fp8_linear.restype = ctypes.c_int
 
-    lib.finfer_adallm_fp8_activation_quantize.argtypes = (
-        [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_void_p]
+    lib.finfer_adallm_fp8_activation_quantize_v2.argtypes = (
+        [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     )
-    lib.finfer_adallm_fp8_activation_quantize.restype = ctypes.c_int
+    lib.finfer_adallm_fp8_activation_quantize_v2.restype = ctypes.c_int
 
     lib.finfer_adallm_fp8_paged_kv_append.argtypes = (
         [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
@@ -137,9 +137,9 @@ def quantize_fp8_e4m3_native(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     ):
         return quantize_fp8_e4m3_per_tensor(x)
     out = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-    workspace = torch.empty(2, dtype=torch.float32, device=x.device)
-    rc = _load_lib().finfer_adallm_fp8_activation_quantize(
-        x.data_ptr(), out.data_ptr(), workspace.data_ptr(), elements // 2,
+    workspace = torch.empty(1 + 96, dtype=torch.float32, device=x.device)
+    rc = _load_lib().finfer_adallm_fp8_activation_quantize_v2(
+        x.data_ptr(), out.data_ptr(), workspace.data_ptr(), workspace.numel(), elements // 2,
         torch.cuda.current_stream(x.device).cuda_stream,
     )
     if rc != 0:

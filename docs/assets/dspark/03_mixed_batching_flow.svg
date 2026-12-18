@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 620" width="1240" height="620">
+  <defs>
+    <marker id="arrSlate" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#1e3a5f"/>
+    </marker>
+    <marker id="arrAmber" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#b45309"/>
+    </marker>
+    <marker id="arrPurple" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#6d28d9"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Droid Sans Fallback', 'DejaVu Sans', sans-serif; }
+    .mono { font-family: 'DejaVu Sans Mono', monospace; }
+    .title { font-size: 22px; font-weight: 700; fill: #1e40af; }
+    .sub { font-size: 13px; fill: #64748b; }
+    .lbl { font-size: 14px; font-weight: 700; fill: #1e3a5f; }
+    .body { font-size: 13px; fill: #374151; }
+    .edge { font-size: 12px; font-weight: 600; fill: #b45309; }
+  </style>
+  <rect width="1240" height="620" fill="#ffffff"/>
+
+  <text x="36" y="40" class="title">3. Mixed Batching：在途 Decode 完整图 + 新到 Prefill 分段图 + 同步 Packed Mixed</text>
+  <text x="36" y="64" class="sub">executor.py (_step_overlap_spec / _pick_prefill_graph) · scheduler.rs (schedule_step_with_mixed) · qwen3.py (37-seg)</text>
+
+  <!-- Entry ellipse -->
+  <ellipse cx="120" cy="185" rx="84" ry="42" fill="#fed7aa" stroke="#c2410c" stroke-width="2"/>
+  <text x="120" y="180" text-anchor="middle" class="lbl">调度到达时刻</text>
+  <text x="120" y="200" text-anchor="middle" class="body">P + D 分布</text>
+
+  <!-- Decision diamond -->
+  <polygon points="360,120 455,185 360,250 265,185" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
+  <text x="360" y="180" text-anchor="middle" class="lbl">Decode</text>
+  <text x="360" y="200" text-anchor="middle" class="lbl">仍在途?</text>
+
+  <line x1="204" y1="185" x2="262" y2="185" stroke="#1e3a5f" stroke-width="2" marker-end="url(#arrSlate)"/>
+
+  <!-- Path A -->
+  <rect x="520" y="102" width="330" height="122" rx="10" fill="#eff6ff" stroke="#1e3a5f" stroke-width="2"/>
+  <text x="538" y="128" class="lbl">路径 A：新请求到达，Decode 仍在途</text>
+  <text x="538" y="152" class="body">• 在途 Decode：继续完整四图 (1..4)</text>
+  <text x="538" y="174" class="body">• 新到达 Prefill：allow_mixed=False</text>
+  <text x="538" y="196" class="body">• 排入 PlanRing 第 2 槽，同流紧跟提交</text>
+  <text x="538" y="214" class="mono" font-size="11" fill="#1e40af">11 次独立到达重叠回读 (7分段图 / 4 eager)</text>
+
+  <line x1="455" y1="185" x2="517" y2="163" stroke="#b45309" stroke-width="2" marker-end="url(#arrAmber)"/>
+  <text x="484" y="160" text-anchor="middle" class="edge">是</text>
+
+  <!-- Path B -->
+  <rect x="520" y="246" width="330" height="122" rx="10" fill="#f5f3ff" stroke="#6d28d9" stroke-width="2"/>
+  <text x="538" y="272" class="lbl" fill="#5b21b6">路径 B：P 与 D 同时就绪 (保留 Packed Mixed)</text>
+  <text x="538" y="296" class="body">• schedule_step_with_mixed(allow_mixed=True)</text>
+  <text x="538" y="318" class="body">• 每个 Decode 带 1 行 + Prefill 打包同一计划</text>
+  <text x="538" y="340" class="body">• 78 次同步混合步中 64 次命中分段图</text>
+  <text x="538" y="358" class="mono" font-size="11" fill="#6d28d9">避免强制拆分带来的额外部署调度与权重读</text>
+
+  <path d="M 360 250 L 360 307 L 517 307" fill="none" stroke="#b45309" stroke-width="2" marker-end="url(#arrAmber)"/>
+  <text x="380" y="295" class="edge">否</text>
+
+  <!-- Right: 37-Segment Prefill Graph -->
+  <rect x="900" y="102" width="308" height="266" rx="10" fill="#ecfdf5" stroke="#047857" stroke-width="2"/>
+  <text x="918" y="128" class="lbl" fill="#065f46">37 段 Prefill CUDA Graph 构造</text>
+  <text x="918" y="150" class="mono" font-size="12" fill="#047857">buckets = (7, 16, 32, 64, 96, 128)</text>
+  <text x="918" y="172" class="body">• segments[0..35]: 每层 QKV 投影</text>
+  <text x="932" y="192" class="body">图外动态 append_kv + attention</text>
+  <text x="918" y="216" class="body">• segments[36]: 末层 norm + aux</text>
+  <text x="932" y="236" class="body">└─ inject_prefill_device() 写草稿 KV</text>
+  <text x="932" y="256" class="body">└─ 无效行映射至 scratch_page_id</text>
+  <text x="932" y="276" class="body">└─ pad 复制首行防污染 FP8 scale</text>
+  <line x1="918" y1="296" x2="1190" y2="296" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="918" y="318" class="mono" font-size="11" fill="#064e3b">_pick_prefill_graph: min_tokens &lt;= nnz &lt;= bucket</text>
+  <text x="918" y="338" class="mono" font-size="11" fill="#064e3b">边界 (1, 8, 17, 33, 65, 97, 385)</text>
+  <text x="918" y="356" class="body">防止跨 GEMV/Split-K 边界改写归约顺序</text>
+
+  <line x1="850" y1="163" x2="897" y2="195" stroke="#1e3a5f" stroke-width="2" marker-end="url(#arrSlate)"/>
+  <line x1="850" y1="307" x2="897" y2="275" stroke="#6d28d9" stroke-width="2" marker-end="url(#arrPurple)"/>
+
+  <!-- Bottom Evidence Artifact -->
+  <rect x="36" y="400" width="1172" height="190" rx="10" fill="#1e293b"/>
+  <text x="56" y="430" fill="#f8fafc" font-size="14" font-weight="700">OPT-29 / OPT-30 实测消融证据（为什么保留 packed mixed，且不盲目扩充大桶？）</text>
+  <text x="56" y="460" fill="#4ade80" class="mono" font-size="13">1. 强制全部拆分的对比：自适应保留 Packed Mixed = 326.52 / 332.45 tok/s  vs  强制拆 P/D = 320.53 / 328.67 tok/s</text>
+  <text x="56" y="488" fill="#93c5fd" class="mono" font-size="13">2. 分段图命中统计：总计 71/90 命中分段图（11 次独立到达 7 图 / 4 eager；78 次同步 mixed 64 图 / 14 eager）</text>
+  <text x="56" y="516" fill="#fca5a5" class="mono" font-size="13">3. 增加大桶 [336, 384, 448, 512] (REVERTED)：命中升至 88/90，但额外耗显存 +360 MiB (196→556 MiB)</text>
+  <text x="76" y="540" fill="#cbd5e1" class="mono" font-size="12">且实测引擎吞吐反而从 329.51 降至 320.11 tok/s，因此回退大桶，保持 128 上限分段图。</text>
+  <text x="56" y="570" fill="#94a3b8" class="mono" font-size="11">提示：原始可编辑画布已同步保存为 03_mixed_batching_flow.excalidraw</text>
+</svg>

@@ -84,6 +84,7 @@ class _PendingDecode:
     buf_idx: int
     n_req: int
     event: torch.cuda.Event
+    is_prefill: bool = False
 
 
 @dataclass
@@ -215,11 +216,18 @@ class Executor:
             ):
                 self._capture_decode_graphs()
 
-        self._prefill_graphs = (
-            model.capture_prefill_graphs(prefill_graph_buckets)
-            if self.enable_cuda_graph and prefill_graph_buckets
-            else ()
-        )
+        self._prefill_graphs = ()
+        if self.enable_cuda_graph and prefill_graph_buckets:
+            if spec_runner is None:
+                self._prefill_graphs = model.capture_prefill_graphs(prefill_graph_buckets)
+            else:
+                kv_store.metadata.qo_indptr_gpu.zero_()
+                self._prefill_graphs = model.capture_prefill_graphs(
+                    prefill_graph_buckets,
+                    aux_layer_ids=spec_runner.target_layer_ids,
+                    max_batch=self._max_batch,
+                    consume_aux=spec_runner.inject_prefill_device,
+                )
 
         self.enable_overlap = bool(enable_overlap) and (
             kv_pool.device.type == "cuda"
@@ -357,9 +365,13 @@ class Executor:
         """Cancels a live request identified by ``(slot, generation)``."""
         key = (int(slot), int(generation))
         req_id = self._active_by_slot.get(key)
-        if self._pending_spec_decode is not None:
+        # Leave a peer's pending output for the next step. Rust masks only the
+        # cancelled slot in an in-flight batch.
+        pending = self._pending_spec_decode or self._pending_decode
+        if pending is not None and all(
+            r.req_id == req_id or r.cancelled or r.finished for r in pending.recs
+        ):
             self._drain_pending_spec_decode()
-        if self._pending_decode is not None:
             self._drain_pending_decode()
         if key in self._active_by_slot:
             self.core.cancel_request(*key)
@@ -685,18 +697,17 @@ class Executor:
         if prev is None:
             return []
         self._pending_decode = None
-        set_activity("decode overlap wait for GPU event", watch=True)
-        prev.event.synchronize()
-        set_activity("decode overlap read sampled tokens", watch=True)
-        sampled_list = [int(t) for t in self._sampled_pin[prev.buf_idx][: prev.n_req].tolist()]
-        return self._finish_synced_tokens(
-            prev.step_id,
-            prev.recs,
-            prev.seq_lens,
-            sampled_list,
-            is_prefill=False,
-            is_deferred=False,
-        )
+        try:
+            set_activity("overlap wait for GPU event", watch=True)
+            prev.event.synchronize()
+            sampled_list = self._sampled_pin[prev.buf_idx][: prev.n_req].tolist()
+            return self._finish_synced_tokens(
+                prev.step_id, prev.recs, prev.seq_lens, sampled_list,
+                is_prefill=prev.is_prefill, is_deferred=False,
+            )
+        except Exception:
+            self._abort_spec_steps([prev.step_id])
+            raise
 
     @torch.no_grad()
     def _launch_decode_graph_async(
@@ -750,7 +761,10 @@ class Executor:
         set_activity(f"decode sampling (batch={n_req})", watch=True)
         sampled_gpu = self._sample_to_gpu(logits, recs, plan_view.seq_lens)
         self._future_token_buf.index_copy_(0, slot_idx_gpu, sampled_gpu.to(torch.int64))
+        return self._queue_samples(plan_view, recs, seq_lens_list, sampled_gpu)
 
+    def _queue_samples(self, plan_view, recs, seq_lens_list, sampled_gpu) -> _PendingDecode:
+        n_req = len(recs)
         cur_buf = self._overlap_buf_idx
         self._overlap_buf_idx = 1 - cur_buf
         self._sampled_pin[cur_buf][:n_req].copy_(sampled_gpu, non_blocking=True)
@@ -765,11 +779,14 @@ class Executor:
             buf_idx=cur_buf,
             n_req=n_req,
             event=ev,
+            is_prefill=plan_view.is_prefill,
         )
 
     @torch.no_grad()
     def _step_overlap_spec(self, epoch: int) -> list[tuple[int, int, bool]] | None:
         assert self.spec_runner is not None
+        if self._pending_decode is not None:
+            return self._drain_pending_decode()
         prev = self._pending_spec_decode
         if prev is not None:
             can_overlap = (
@@ -782,6 +799,33 @@ class Executor:
                 )
             )
             if not can_overlap:
+                if (
+                    self.enable_mixed_batch and self._prefill_graphs
+                    and not any(r.cancelled for r in prev.recs)
+                    and any(rid not in prev.req_ids for rid in self._active_by_slot.values())
+                ):
+                    # Rust excludes the in-flight slots. Enqueue independent arrivals on
+                    # the same stream, then read only the earlier decode's event.
+                    abort_steps = [prev.step_id]
+                    try:
+                        hdr = self.core.schedule_step(int(epoch), allow_mixed=False)
+                        if hdr is not None:
+                            abort_steps.append(int(hdr[1]))
+                            plan = self.plan_ring.view(hdr[0], hdr)
+                            if plan.is_prefill:
+                                self._execute_scheduled_sync(plan)
+                                return self._drain_pending_spec_decode()
+                            emitted = self._drain_pending_spec_decode()
+                            emitted.extend(self._execute_scheduled_sync(plan))
+                            return emitted
+                    except Exception:
+                        # Do not recycle pinned inputs while the failed plan still reads them.
+                        try:
+                            torch.cuda.current_stream(self.kv_pool.device).synchronize()
+                        finally:
+                            self._pending_decode = None
+                            self._abort_spec_steps(abort_steps)
+                        raise
                 return self._drain_pending_spec_decode()
 
             abort_steps = [prev.step_id]
@@ -809,13 +853,9 @@ class Executor:
                     emitted = self._patch_decode_blocks(prev.step_id, blocks)
                     emitted.extend(self._execute_scheduled_sync(plan_view))
                     return emitted
-                recs = [
-                    self._requests[self._active_by_slot[(int(s), int(g))]]
-                    for s, g in zip(req_slots, req_gens)
-                ]
                 self._pending_spec_decode = self._launch_spec_step(
                     plan_view,
-                    recs,
+                    prev.recs,
                     initial_state=False,
                     buf_idx=1 - prev.buf_idx,
                 )
@@ -1050,15 +1090,23 @@ class Executor:
         assert self.spec_runner is not None
         step_id = int(plan_view.step_id)
         if plan_view.is_prefill:
-            logits, aux_hidden = self.model.forward_step_with_hidden(
-                plan_view,
-                self.kv_pool,
-                self.attention,
-                self.kv_store,
-                self.spec_runner.target_layer_ids,
-            )
+            graph = self._pick_prefill_graph(plan_view.num_tokens)
+            if graph is not None:
+                self.spec_runner.reset_history(plan_view)
+                logits = self.model.forward_step_prefill_graph(
+                    graph, plan_view, self.kv_pool, self.attention, self.kv_store
+                )
+            else:
+                logits, aux_hidden = self.model.forward_step_with_hidden(
+                    plan_view, self.kv_pool, self.attention, self.kv_store,
+                    self.spec_runner.target_layer_ids,
+                )
+                self.spec_runner.inject_prefill(plan_view, aux_hidden)
+            if self._pending_spec_decode is not None:
+                sampled = self._sample_to_gpu(logits, recs, plan_view.seq_lens)
+                self._pending_decode = self._queue_samples(plan_view, recs, seq_lens_list, sampled)
+                return []
             sampled_list = self._sample_batch(logits, recs, plan_view.seq_lens)
-            self.spec_runner.inject_prefill(plan_view, aux_hidden)
             log.debug(
                 "executor step %s: mode=prefill reqs=%d tokens=%d spec",
                 step_id,
@@ -1107,13 +1155,19 @@ class Executor:
         )
         return self._complete_decode_blocks(step_id, blocks)
 
+    def _pick_prefill_graph(self, num_tokens: int):
+        for graph in self._prefill_graphs:
+            if graph.min_tokens <= num_tokens <= graph.input_ids.numel():
+                return graph
+        return None
+
     def _forward_step(self, plan_view) -> torch.Tensor:
         if plan_view.is_prefill:
-            for graph in self._prefill_graphs:
-                if plan_view.num_tokens <= graph.input_ids.numel():
-                    return self.model.forward_step_prefill_graph(
-                        graph, plan_view, self.kv_pool, self.attention, self.kv_store
-                    )
+            graph = self._pick_prefill_graph(plan_view.num_tokens)
+            if graph is not None:
+                return self.model.forward_step_prefill_graph(
+                    graph, plan_view, self.kv_pool, self.attention, self.kv_store
+                )
         return self.model.forward_step(plan_view, self.kv_pool, self.attention, self.kv_store)
 
     @torch.no_grad()
@@ -1165,12 +1219,11 @@ class Executor:
             self._requests[self._active_by_slot[(int(s), int(g))]]
             for s, g in zip(req_slots, req_gens)
         ]
-        can_run_fn = getattr(self.spec_runner, "can_run_persistent_burst", None)
-        can_run = callable(can_run_fn) and bool(can_run_fn(plan_view))
-        if not can_run:
-            return self._execute_spec_sync(plan_view, recs, plan_view.seq_lens.tolist())
         try:
             self._configure_spec_slots(recs, reset_stopped=True)
+            can_run_fn = getattr(self.spec_runner, "can_run_persistent_burst", None)
+            if not callable(can_run_fn) or not can_run_fn(plan_view):
+                return self._execute_scheduled_sync(plan_view)
             self.kv_store.apply_page_deltas(plan_view, self.kv_pool)
             accum_tokens, counts, _ = self.spec_runner.launch_persistent_burst(
                 plan_view,

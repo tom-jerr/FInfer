@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 820" width="1240" height="820">
+  <defs>
+    <marker id="arrBlue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#2563eb"/>
+    </marker>
+    <marker id="arrGreen" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#059669"/>
+    </marker>
+    <marker id="arrPurple" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#7c3aed"/>
+    </marker>
+    <marker id="arrOrange" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#d97706"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Droid Sans Fallback', 'DejaVu Sans', sans-serif; }
+    .mono { font-family: 'DejaVu Sans Mono', monospace; }
+    .title { font-size: 22px; font-weight: 700; fill: #111827; }
+    .subtitle { font-size: 13px; fill: #6b7280; }
+    .lane-hdr { font-size: 14px; font-weight: 700; fill: #1e293b; }
+    .lane-sub { font-size: 11px; fill: #64748b; }
+    .msg { font-size: 12px; font-weight: 600; fill: #111827; }
+    .msg-sub { font-size: 11px; fill: #475569; }
+    .band-title { font-size: 13px; font-weight: 700; }
+    .callout { font-size: 12px; fill: #1e293b; }
+  </style>
+
+  <rect width="1240" height="820" fill="#ffffff"/>
+
+  <!-- Header -->
+  <text x="36" y="40" class="title">2. GPU–CPU 交互时序：双槽 PlanRing + 单计算流 + 侧流事件回读</text>
+  <text x="36" y="64" class="subtitle">executor.py (_step_overlap_spec) · dspark.py (_copy_stream / read_device_tokens) · scheduler.rs (in_flight 排除)</text>
+
+  <!-- 4 Lifelines Headers -->
+  <g transform="translate(50, 84)">
+    <rect width="220" height="52" rx="8" fill="#eff6ff" stroke="#60a5fa" stroke-width="1.5"/>
+    <text x="110" y="22" text-anchor="middle" class="lane-hdr">Rust Scheduler / PlanRing</text>
+    <text x="110" y="40" text-anchor="middle" class="lane-sub">in_flight[4] · 槽位与代次</text>
+  </g>
+  <g transform="translate(340, 84)">
+    <rect width="220" height="52" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.5"/>
+    <text x="110" y="22" text-anchor="middle" class="lane-hdr">Python Executor (CPU)</text>
+    <text x="110" y="40" text-anchor="middle" class="lane-sub">_step_overlap_spec · 双缓冲轮换</text>
+  </g>
+  <g transform="translate(640, 84)">
+    <rect width="230" height="52" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5"/>
+    <text x="115" y="22" text-anchor="middle" class="lane-hdr">GPU 主计算流 (Main Stream)</text>
+    <text x="115" y="40" text-anchor="middle" class="lane-sub">单流顺序写入共享暂存/KV</text>
+  </g>
+  <g transform="translate(940, 84)">
+    <rect width="240" height="52" rx="8" fill="#fff7ed" stroke="#f59e0b" stroke-width="1.5"/>
+    <text x="120" y="22" text-anchor="middle" class="lane-hdr">GPU 回读侧流 (_copy_stream)</text>
+    <text x="120" y="40" text-anchor="middle" class="lane-sub">仅 wait_event(ev_N) → Pinned D2H</text>
+  </g>
+
+  <!-- Vertical Lifelines -->
+  <line x1="160" y1="136" x2="160" y2="700" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="5,4"/>
+  <line x1="450" y1="136" x2="450" y2="700" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="5,4"/>
+  <line x1="755" y1="136" x2="755" y2="700" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="5,4"/>
+  <line x1="1060" y1="136" x2="1060" y2="700" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="5,4"/>
+
+  <!-- BAND 1: Consecutive Decode Overlap -->
+  <rect data-graph-role="container" x="30" y="152" width="1180" height="252" rx="10" fill="#f8fafc" stroke="#dbeafe" stroke-width="1.5"/>
+  <text x="48" y="176" class="band-title" fill="#1d4ed8">场景 A：连续 Decode 流水重叠 (Depth=1) —— 483 个连续 decode 步 GPU 间空隙合计仅 ~0.8 ms</text>
+
+  <!-- Step N launch -->
+  <line x1="450" y1="202" x2="749" y2="202" stroke="#059669" stroke-width="2" marker-end="url(#arrGreen)"/>
+  <text x="600" y="195" text-anchor="middle" class="msg">1. 发射 Decode N (buf=0, 4张图) + record(ev_N)</text>
+
+  <!-- Defer N & schedule N+1 -->
+  <line x1="450" y1="238" x2="166" y2="238" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrBlue)"/>
+  <text x="305" y="230" text-anchor="middle" class="msg">2. complete_decode_deferred_blocks(N) + schedule_step(N+1)</text>
+  <line x1="160" y1="264" x2="444" y2="264" stroke="#2563eb" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrBlue)"/>
+  <text x="305" y="257" text-anchor="middle" class="msg-sub">PlanRing 槽位 1 返回 N+1 (slot/gen 一致)</text>
+
+  <!-- Launch N+1 -->
+  <line x1="450" y1="296" x2="749" y2="296" stroke="#059669" stroke-width="2" marker-end="url(#arrGreen)"/>
+  <text x="600" y="289" text-anchor="middle" class="msg">3. 切换 buf=1，立即入队 Decode N+1 (GPU 零停顿衔接)</text>
+
+  <!-- Side stream D2H -->
+  <line x1="755" y1="328" x2="1054" y2="328" stroke="#d97706" stroke-width="1.8" marker-end="url(#arrOrange)"/>
+  <text x="908" y="320" text-anchor="middle" class="msg">4. _copy_stream.wait_event(ev_N) (不等 N+1!)</text>
+
+  <rect x="1046" y="334" width="28" height="32" rx="4" fill="#fed7aa" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="1036" y="354" text-anchor="end" class="msg-sub">异步拷贝 buf=0 → Pinned Mem，record(copy_done[0]).sync()</text>
+
+  <line x1="450" y1="384" x2="166" y2="384" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arrPurple)"/>
+  <text x="305" y="377" text-anchor="middle" class="msg">5. patch_deferred_decode_blocks(N) 用真实接受长度提交</text>
+
+  <!-- BAND 2: Disjoint Prefill Behind In-Flight Decode -->
+  <rect data-graph-role="container" x="30" y="420" width="1180" height="270" rx="10" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1.5"/>
+  <text x="48" y="444" class="band-title" fill="#047857">场景 B：新请求到达时 Decode N 仍在途 (can_overlap=False) —— 独立 Prefill 提前提交，侧流仅等 ev_N</text>
+
+  <!-- Check in_flight -->
+  <line x1="450" y1="472" x2="166" y2="472" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrBlue)"/>
+  <text x="305" y="465" text-anchor="middle" class="msg">6. schedule_step(allow_mixed=False)</text>
+  <line x1="160" y1="500" x2="444" y2="500" stroke="#2563eb" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrBlue)"/>
+  <text x="305" y="493" text-anchor="middle" class="msg-sub">Rust 排除在途槽位，在 PlanRing 槽位 2 生成独立 Prefill</text>
+
+  <!-- Submit Prefill on same main stream -->
+  <line x1="450" y1="534" x2="749" y2="534" stroke="#059669" stroke-width="2" marker-end="url(#arrGreen)"/>
+  <text x="600" y="527" text-anchor="middle" class="msg">7. 同一 Main Stream 紧跟 Decode N 提交 Prefill 分段图</text>
+
+  <line x1="450" y1="564" x2="749" y2="564" stroke="#059669" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrGreen)"/>
+  <text x="600" y="557" text-anchor="middle" class="msg-sub">8. _queue_samples() 复制 Prefill 首 token + record(ev_P)</text>
+
+  <!-- Side stream waits ONLY on ev_N -->
+  <line x1="755" y1="598" x2="1054" y2="598" stroke="#d97706" stroke-width="2" marker-end="url(#arrOrange)"/>
+  <text x="908" y="590" text-anchor="middle" class="msg" fill="#b45309">9. _drain_pending_spec_decode() → 仅 wait_event(ev_N)</text>
+  <text x="908" y="618" text-anchor="middle" class="msg-sub">Prefill 在 Main Stream 继续执行，完全不阻塞 Decode N 回读！</text>
+
+  <!-- Complete N, then next step drains Prefill -->
+  <line x1="450" y1="646" x2="166" y2="646" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arrPurple)"/>
+  <text x="305" y="639" text-anchor="middle" class="msg">10. CPU 收取并提交 Decode N，将 Prefill 留在 _pending_decode</text>
+
+  <line x1="450" y1="676" x2="166" y2="676" stroke="#7c3aed" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrPurple)"/>
+  <text x="305" y="669" text-anchor="middle" class="msg-sub">11. 下一轮 _drain_pending_decode() 等待 ev_P 并完成 Prefill</text>
+
+  <!-- Bottom Metrics Banner -->
+  <rect x="30" y="712" width="1180" height="86" rx="10" fill="#1e293b"/>
+  <text x="50" y="738" fill="#f8fafc" font-size="13" font-weight="700">实测成效与并发安全性保证 (profiles/bench_results/pd27/report.md)</text>
+  <text x="50" y="762" fill="#86efac" class="mono" font-size="12">• 事件空隙: 655 步总空隙 ~75.6ms (占 18.59s 的 0.41%)；连续 483 步 decode 间 GPU 空隙合计 ~0.8ms</text>
+  <text x="50" y="782" fill="#93c5fd" class="mono" font-size="12">• 独立到达: 11 次新请求重叠回读 (7 次命中分段图 / 4 次 eager)；共享单计算流复用暂存区，无双流写竞争</text>
+</svg>

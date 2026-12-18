@@ -247,16 +247,15 @@ def allocate_verify_lens(
     budget = int(total_budget)
     budget = min(max(budget, batch), batch * width)
     remaining = budget - batch
-    device = confidence.device
-    conf = confidence.float()
-    k = torch.zeros(batch, dtype=torch.long, device=device)
-    for _ in range(remaining):
-        idx = k.clamp(max=gamma - 1).unsqueeze(1)
-        next_conf = conf.gather(1, idx).squeeze(1)
-        next_conf = next_conf.masked_fill(k >= gamma, float("-inf"))
-        best = torch.argmax(next_conf)
-        k = k + torch.nn.functional.one_hot(best, num_classes=batch).to(k.dtype)
-    return (k + 1).to(torch.int32)
+    if remaining == 0 or budget == batch * width:
+        return torch.full((batch,), budget // batch, dtype=torch.int32, device=confidence.device)
+    # Position j can only be accepted if the whole prefix through j survives.
+    # Stable ordering also makes tied prefixes prefer earlier requests and positions.
+    survival = confidence.float().clamp(0, 1).cumprod(dim=1)
+    order = survival.flatten().argsort(descending=True, stable=True)[:remaining]
+    owners = order // gamma
+    lens = torch.ones(batch, dtype=torch.int32, device=confidence.device)
+    return lens.scatter_add_(0, owners, torch.ones_like(owners, dtype=torch.int32))
 
 
 def verify_logit_margins(logits: torch.Tensor) -> torch.Tensor:
@@ -830,6 +829,7 @@ class DSparkRunner:
         budget_planner: Any | None = None,
         verify_mode: str = "compact",
         draft_kv_update: str = "all",
+        single_graph: bool = False,
     ) -> None:
         if verify_mode not in {"cap-accept", "compact"}:
             raise ValueError(
@@ -935,6 +935,8 @@ class DSparkRunner:
             callable(fbh) and "stopped" in inspect.signature(fbh).parameters
         )
         self._graph_pool: Any | None = None
+        self._single_graph = single_graph
+        self._greedy_graphs: dict[tuple[int, int, str], torch.cuda.CUDAGraph] = {}
         self._draft_backbone_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._draft_greedy_tail_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._verify_forward_graphs: dict[tuple[int, int, str], torch.cuda.CUDAGraph] = {}
@@ -1069,6 +1071,7 @@ class DSparkRunner:
         if self._mapped_ring is not None:
             self._mapped_ring.close()
             self._mapped_ring = None
+        self._greedy_graphs.clear()
         self._draft_backbone_graphs.clear()
         self._draft_greedy_tail_graphs.clear()
         self._verify_forward_graphs.clear()
@@ -1112,6 +1115,7 @@ class DSparkRunner:
         gamma = self._gamma
         hidden_size = int(dcfg.hidden_size)
         vocab_size = int(tcfg.vocab_size)
+        draft_vocab_size = int(getattr(self.draft_model, "draft_vocab_size", vocab_size))
         aux_dim = len(self.target_layer_ids) * hidden_size
         max_rows = max_bs * width
 
@@ -1131,7 +1135,7 @@ class DSparkRunner:
                 (max_bs, gamma, hidden_size), dtype=torch.bfloat16, device=device
             ),
             "base_logits": torch.zeros(
-                (max_bs, gamma, vocab_size), dtype=torch.bfloat16, device=device
+                (max_bs, gamma, draft_vocab_size), dtype=torch.bfloat16, device=device
             ),
             "draft_tokens": torch.zeros((max_bs, gamma), dtype=torch.int64, device=device),
             "conf": torch.zeros((max_bs, gamma), dtype=torch.float32, device=device),
@@ -1410,6 +1414,16 @@ class DSparkRunner:
                         self._verify_greedy_epilogue_graphs[(bs, total_rows, mode)] = (
                             g_ve
                         )
+                        if self._single_graph and mode == "compact":
+                            # A straight-line GPU step, without the WHILE controller or ring.
+                            whole = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(whole, pool=self._graph_pool, stream=cap_stream):
+                                _run_backbone()
+                                _run_greedy_tail()
+                                _run_verify_fwd()
+                                _run_verify_epi()
+                            cap_stream.synchronize()
+                            self._greedy_graphs[(bs, total_rows, mode)] = whole
                         if enable_persistent and total_rows in p_tier_set:
                             g_p_branch = torch.cuda.CUDAGraph(keep_graph=True)
                             with torch.cuda.graph(
@@ -1526,9 +1540,31 @@ class DSparkRunner:
                 del self._confidence_history[key]
 
     @torch.no_grad()
+    def inject_prefill_device(self, aux_hidden: torch.Tensor, batch: int) -> None:
+        """Consume existing packed prefill metadata, including width-one mixed rows."""
+        meta = self.target_kv_store.metadata
+        rows = aux_hidden.shape[0]
+        valid = torch.arange(rows, device=aux_hidden.device) < meta.qo_indptr_gpu[batch]
+        pos = meta.tok_pos_gpu[:rows].masked_fill(~valid, 0)
+        batches = meta.tok_batch_idx_gpu[:rows].masked_fill(~valid, 0)
+        slots = meta.req_slots_gpu.index_select(0, batches)
+        pool = self.draft_kv_pool
+        pages = self.target_kv_pool.page_table_gpu[slots, pos // pool.page_size]
+        # The fused verify writer rounds K slightly differently from FlashInfer.
+        # Keep prefill KV identical even when the next proposal is a close tie.
+        self.draft_model.write_prefill_kv(
+            aux_hidden, pos, pages.masked_fill_(~valid, pool.scratch_page_id), pool
+        )
+
+    @torch.no_grad()
     def inject_prefill(self, plan_view: PlanView, aux_hidden: torch.Tensor) -> None:
         """Projects target aux hidden rows of a prefill chunk into draft context KV."""
         self.reset_history(plan_view)
+        if aux_hidden.is_cuda and self._kv_store_supports_device_args and hasattr(self.draft_model, "write_prefill_kv"):
+            if aux_hidden.shape[0] != plan_view.num_tokens:
+                raise ValueError("aux_hidden rows must match prefill tokens")
+            self.inject_prefill_device(aux_hidden, plan_view.num_requests)
+            return
         q_lens = plan_view.q_lens.to(torch.long)
         num_tokens = int(q_lens.sum().item())
         if int(aux_hidden.shape[0]) != num_tokens:
@@ -2066,7 +2102,7 @@ class DSparkRunner:
             state.context_len.index_copy_(0, req_dev, ctx_dev)
             state.anchor.index_copy_(0, req_dev, anchors_dev)
             state.stopped.index_fill_(0, req_dev, 0)
-        else:
+        elif batch not in self._draft_backbone_graphs:
             ctx_dev = state.context_len.index_select(0, req_dev)
             anchors_dev = state.anchor.index_select(0, req_dev)
 
@@ -2085,7 +2121,6 @@ class DSparkRunner:
 
         bufs = self._graph_buffers
         if batch in self._draft_backbone_graphs:
-            self._draft_backbone_graphs[batch].replay()
             ctx_dev = bufs["ctx"][:batch]
             anchors_dev = bufs["anchor"][:batch]
             hidden = bufs["draft_hidden"][:batch]
@@ -2093,13 +2128,21 @@ class DSparkRunner:
             vkey = (batch, target_rows, graph_mode)
             draft_probs: torch.Tensor | None = None
 
+            whole = self._greedy_graphs.get(vkey) if all_greedy and not defer_injection else None
+            if whole is None:
+                self._draft_backbone_graphs[batch].replay()
+            else:
+                whole.replay()
+
             if all_greedy:
-                self._draft_greedy_tail_graphs[batch].replay()
+                if whole is None:
+                    self._draft_greedy_tail_graphs[batch].replay()
                 draft_tokens = bufs["draft_tokens"][:batch]
                 if conf_buf is not None:
                     conf_buf.copy_(bufs["conf"][:batch])
                 if vkey in self._verify_forward_graphs:
-                    self._verify_forward_graphs[vkey].replay()
+                    if whole is None:
+                        self._verify_forward_graphs[vkey].replay()
                     if graph_mode == "cap-accept":
                         if has_budget and bounded_budget < batch * width:
                             bufs["verify_vl"][:batch].copy_(
@@ -2113,7 +2156,8 @@ class DSparkRunner:
                         vl_buf.copy_(bufs["verify_vl"][:batch])
 
                     if not defer_injection:
-                        self._verify_greedy_epilogue_graphs[vkey].replay()
+                        if whole is None:
+                            self._verify_greedy_epilogue_graphs[vkey].replay()
                         out_tokens.copy_(bufs["out_tokens"][:batch])
                         out_counts.copy_(bufs["out_counts"][:batch])
                         margin_buf.copy_(bufs["out_margins"][:target_rows])

@@ -129,7 +129,7 @@ def test_nvfp4_all_four_nibble_patterns(m: int) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("m", [1, 2, 3, 4, 8, 16, 64, 256, 512])
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 8, 16, 24, 32, 64, 256, 512])
 @pytest.mark.parametrize(
     "n,k",
     [
@@ -1060,3 +1060,252 @@ def test_dspark_persistent_while_switch_graph_and_ring() -> None:
             pg.close()
     finally:
         ring.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_short_gqa4_verify_matches_long_query_kernel() -> None:
+    # Variable proposal lengths, with a different query range for each GQA head.
+    torch.manual_seed(313)
+    ptr = torch.tensor([0, 1, 6, 14, 30], device="cuda", dtype=torch.int32)
+    q = torch.randn(30, 32, 128, device="cuda", dtype=torch.bfloat16)
+    q *= torch.linspace(0.25, 2, 32, device="cuda")[None, :, None]
+    kv = torch.randn(36, 2, 16, 8, 128, device="cuda").to(torch.float8_e4m3fn)
+    args = (
+        q, kv, ptr, torch.arange(0, 37, 9, device="cuda", dtype=torch.int32),
+        torch.randperm(36, device="cuda", dtype=torch.int32),
+        torch.tensor([3, 7, 11, 16], device="cuda", dtype=torch.int32),
+    )
+    expected = fp8_paged_prefill_attention(*args, max_q_len=64)
+    actual = fp8_paged_prefill_attention(*args, max_q_len=16)
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("m", [8, 16, 24, 32, 64, 96, 128, 336])
+@pytest.mark.parametrize("n,k", [(2560, 9728), (2560, 4096), (6144, 2560), (19456, 2560)])
+def test_nvfp4_splitk_and_qwen3_shapes_parity_and_graph_safe(m: int, n: int, k: int) -> None:
+    torch.manual_seed(500 + m + n + k)
+    x_bf16 = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") * 0.5
+    w_bf16 = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.04
+    w_packed, w_scale, w_gscale = pack_nvfp4_weights(w_bf16)
+    x_fp8, x_scale = quantize_fp8_e4m3_per_tensor(x_bf16)
+    out1 = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+    out2 = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+
+    nvfp4_fp8_linear(x_fp8, x_scale, w_packed, w_scale, w_gscale, out=out1)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        nvfp4_fp8_linear(x_fp8, x_scale, w_packed, w_scale, w_gscale, out=out2)
+    alloc_before = torch.cuda.memory_allocated()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() == alloc_before
+    # Split-K accumulation is deterministic across eager and CUDA Graph replay.
+    assert torch.equal(out1, out2)
+
+    ref = (x_fp8.float() * x_scale.float()) @ dequant_nvfp4_ref(
+        w_packed, w_scale, w_gscale, dtype=torch.float32
+    ).t()
+    assert _cos_sim(out1, ref) >= 0.998
+    assert _rel_l2(out1, ref) <= 0.03
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dynamic_fp8_quantize_1blk_fallback_and_unaligned_graph() -> None:
+    from finfer.kernels.adallm.ops import quantize_fp8_e4m3_native
+
+    torch.manual_seed(601)
+    for shape in [(1, 2560), (4, 4096), (32, 4096), (32, 9728)]:
+        x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+        actual, scale = quantize_fp8_e4m3_native(x)
+        expected, ref_scale = quantize_fp8_e4m3_per_tensor(x)
+        assert torch.equal(scale, ref_scale)
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+    # Exercise unaligned-to-16B pointer (8B aligned view of 2564 cols -> 2560 cols, 4B aligned at +4B)
+    base = torch.randn((8, 2562), device="cuda", dtype=torch.bfloat16)
+    unaligned = base[0:1, 2:].contiguous()
+    # Force +4 byte offset (4-byte aligned, not 16-byte aligned) in a flat view
+    flat_offset = base.view(-1)[2 : 2 + 4 * 2560].view(4, 2560)
+    assert flat_offset.data_ptr() % 4 == 0
+    actual_u, scale_u = quantize_fp8_e4m3_native(flat_offset)
+    expected_u, ref_scale_u = quantize_fp8_e4m3_per_tensor(flat_offset)
+    assert torch.equal(scale_u, ref_scale_u)
+    assert torch.equal(actual_u.view(torch.uint8), expected_u.view(torch.uint8))
+    assert unaligned.numel() == 2560
+
+    x_g = torch.randn((16, 4096), device="cuda", dtype=torch.bfloat16)
+    quantize_fp8_e4m3_native(x_g)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_g, scale_g = quantize_fp8_e4m3_native(x_g)
+    alloc_before = torch.cuda.memory_allocated()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() == alloc_before
+    exp_g, exp_sc_g = quantize_fp8_e4m3_per_tensor(x_g)
+    assert torch.equal(scale_g, exp_sc_g)
+    assert torch.equal(out_g.view(torch.uint8), exp_g.view(torch.uint8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("n", [16384, 16386, 81920, 131072, 311298, 622592])
+def test_quantize_replay_replaces_previous_maximum(n):
+    from finfer.kernels.adallm.ops import quantize_fp8_e4m3_native
+
+    x = torch.ones(n, device="cuda", dtype=torch.bfloat16)
+    quantize_fp8_e4m3_native(x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        y, scale = quantize_fp8_e4m3_native(x)
+    for i, val in ((-1, -256), (8192, 7), (0, 0)):
+        x.zero_()
+        x[i] = val
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+        expected, ref_scale = quantize_fp8_e4m3_per_tensor(x)
+        assert torch.equal(scale, ref_scale)
+        assert torch.equal(y.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dspark_draft_gqa4_tc_splitkv_and_dynamic_graph() -> None:
+    from finfer.kernels.adallm.dspark_ops import dspark_draft_paged_attn
+
+    torch.manual_seed(702)
+    num_qo, num_kv, head_dim, page_size = 32, 8, 128, 16
+    gqa = num_qo // num_kv
+    sm_scale = 1.0 / math.sqrt(head_dim)
+    max_pages = 80
+    num_pages = max_pages * 4 + 2
+
+    def ref_draft(q, k_blk, v_blk, kv_cache, page_table, req_slots, ctx_lens, gamma, stopped):
+        out = torch.zeros_like(q)
+        for b in range(req_slots.numel()):
+            slot = int(req_slots[b].item())
+            if stopped is not None and int(stopped[slot].item()) != 0:
+                continue
+            ctx = int(ctx_lens[b].item())
+            total = min(ctx + gamma, max_pages * page_size)
+            ks, vs = [], []
+            for t in range(ctx):
+                lp, off = divmod(t, page_size)
+                pp = int(page_table[slot, lp].item())
+                ks.append(kv_cache[pp, 0, off])
+                vs.append(kv_cache[pp, 1, off])
+            for g in range(gamma):
+                ks.append(k_blk[b * gamma + g])
+                vs.append(v_blk[b * gamma + g])
+            K = torch.stack(ks[:total], dim=0).float().repeat_interleave(gqa, dim=1)
+            V = torch.stack(vs[:total], dim=0).float().repeat_interleave(gqa, dim=1)
+            Qb = q[b * gamma : (b + 1) * gamma].float().transpose(0, 1)
+            probs = torch.softmax(torch.matmul(Qb, K.permute(1, 2, 0)) * sm_scale, dim=-1)
+            out[b * gamma : (b + 1) * gamma].copy_(
+                torch.matmul(probs, V.transpose(0, 1)).transpose(0, 1).bfloat16()
+            )
+        return out
+
+    kv_cache = torch.randn(num_pages, 2, page_size, num_kv, head_dim, dtype=torch.bfloat16, device="cuda") * 0.4
+    page_table = torch.randperm(num_pages - 1, dtype=torch.int32, device="cuda")[: 4 * max_pages].view(4, max_pages)
+    stopped = torch.tensor([0, 1, 0, 0], dtype=torch.uint8, device="cuda")
+
+    for bs, gamma, ctxs in [(1, 7, [256]), (2, 4, [15, 319]), (4, 7, [0, 63, 512, 1024]), (1, 8, [1024])]:
+        req_slots = torch.tensor([0, 1, 2, 3][:bs], dtype=torch.int64, device="cuda")
+        ctx_lens = torch.tensor(ctxs, dtype=torch.int64, device="cuda")
+        q = torch.randn(bs * gamma, num_qo, head_dim, dtype=torch.bfloat16, device="cuda")
+        k_blk = torch.randn(bs * gamma, num_kv, head_dim, dtype=torch.bfloat16, device="cuda") * 0.4
+        v_blk = torch.randn(bs * gamma, num_kv, head_dim, dtype=torch.bfloat16, device="cuda") * 0.4
+        ref = ref_draft(q, k_blk, v_blk, kv_cache, page_table, req_slots, ctx_lens, gamma, stopped)
+        act = dspark_draft_paged_attn(
+            q, k_blk, v_blk, kv_cache, page_table, req_slots, ctx_lens,
+            stopped=stopped, scratch_page_id=num_pages - 1,
+        )
+        torch.cuda.synchronize()
+        assert _cos_sim(act, ref) >= 0.9999
+
+    # Dynamic seq_len inside one captured CUDA Graph: shrink and grow ctx_lens cleanly across replays
+    bs, gamma = 1, 7
+    req_slots = torch.zeros(1, dtype=torch.int64, device="cuda")
+    ctx_lens = torch.tensor([120], dtype=torch.int64, device="cuda")
+    q = torch.randn(bs * gamma, num_qo, head_dim, dtype=torch.bfloat16, device="cuda")
+    k_blk = torch.randn(bs * gamma, num_kv, head_dim, dtype=torch.bfloat16, device="cuda") * 0.4
+    v_blk = torch.randn(bs * gamma, num_kv, head_dim, dtype=torch.bfloat16, device="cuda") * 0.4
+    out_g = torch.empty_like(q)
+    dspark_draft_paged_attn(
+        q, k_blk, v_blk, kv_cache, page_table, req_slots, ctx_lens,
+        scratch_page_id=num_pages - 1, out=out_g,
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        dspark_draft_paged_attn(
+            q, k_blk, v_blk, kv_cache, page_table, req_slots, ctx_lens,
+            scratch_page_id=num_pages - 1, out=out_g,
+        )
+    for dynamic_ctx in [1024, 15, 513]:
+        ctx_lens.fill_(dynamic_ctx)
+        graph.replay()
+        torch.cuda.synchronize()
+        ref_dyn = ref_draft(q, k_blk, v_blk, kv_cache, page_table, req_slots, ctx_lens, gamma, None)
+        assert _cos_sim(out_g, ref_dyn) >= 0.9999
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fp8_verify_splitkv_attention_and_dynamic_graph() -> None:
+    torch.manual_seed(803)
+    num_qo, num_kv, head_dim, page_size = 32, 8, 128, 16
+    max_pages = 132
+    kv_cache = (torch.randn(max_pages + 4, 2, page_size, num_kv, head_dim, device="cuda") * 1.5).to(torch.float8_e4m3fn)
+    kv_indices = torch.randperm(max_pages + 4, dtype=torch.int32, device="cuda")[:max_pages]
+
+    for B, q_lens, ctx in [(1, [8], 1024), (1, [16], 127), (1, [4], 2048), (2, [3, 8], 512), (4, [1, 7, 8, 16], 300)]:
+        ctxs = [max(q_lens[b], ctx - b * 31) for b in range(B)]
+        pages_req = [(c + page_size - 1) // page_size for c in ctxs]
+        qo_indptr = torch.tensor([0] + list(torch.cumsum(torch.tensor(q_lens), 0).tolist()), dtype=torch.int32, device="cuda")
+        kv_indptr = torch.tensor([0] + list(torch.cumsum(torch.tensor(pages_req), 0).tolist()), dtype=torch.int32, device="cuda")
+        kv_last = torch.tensor([((c - 1) % page_size) + 1 for c in ctxs], dtype=torch.int32, device="cuda")
+        q = torch.randn(sum(q_lens), num_qo, head_dim, dtype=torch.bfloat16, device="cuda")
+        actual = fp8_paged_prefill_attention(
+            q, kv_cache, qo_indptr, kv_indptr, kv_indices, kv_last, k_scale=0.1, v_scale=0.1, max_q_len=max(q_lens),
+        )
+        expected = fp8_paged_prefill_attention(
+            q, kv_cache, qo_indptr, kv_indptr, kv_indices, kv_last, k_scale=0.1, v_scale=0.1, max_q_len=64,
+        )
+        torch.cuda.synchronize()
+        assert _cos_sim(actual, expected) >= 0.999
+        assert _rel_l2(actual, expected) <= 0.03
+
+    # Dynamic context shrink/grow inside one captured CUDA Graph for B=1 Split-KV
+    qo_indptr = torch.tensor([0, 8], dtype=torch.int32, device="cuda")
+    kv_indptr = torch.tensor([0, 128], dtype=torch.int32, device="cuda")
+    kv_last = torch.tensor([16], dtype=torch.int32, device="cuda")
+    q = torch.randn(8, num_qo, head_dim, dtype=torch.bfloat16, device="cuda")
+    out_g = torch.empty_like(q)
+    fp8_paged_prefill_attention(
+        q, kv_cache, qo_indptr, kv_indptr, kv_indices, kv_last, k_scale=0.1, v_scale=0.1, max_q_len=8, out=out_g,
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fp8_paged_prefill_attention(
+            q, kv_cache, qo_indptr, kv_indptr, kv_indices, kv_last, k_scale=0.1, v_scale=0.1, max_q_len=8, out=out_g,
+        )
+    for dyn_ctx in [127, 2048, 33, 1363]:
+        npages = (dyn_ctx + page_size - 1) // page_size
+        kv_indptr[1] = npages
+        kv_last[0] = ((dyn_ctx - 1) % page_size) + 1
+        out_g.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = fp8_paged_prefill_attention(
+            q, kv_cache, qo_indptr, kv_indptr, kv_indices, kv_last, k_scale=0.1, v_scale=0.1, max_q_len=8,
+        )
+        exp = fp8_paged_prefill_attention(
+            q, kv_cache, qo_indptr, kv_indptr, kv_indices, kv_last, k_scale=0.1, v_scale=0.1, max_q_len=64,
+        )
+        assert torch.equal(out_g, eager)
+        assert _cos_sim(out_g, exp) >= 0.999
+        assert _rel_l2(out_g, exp) <= 0.03

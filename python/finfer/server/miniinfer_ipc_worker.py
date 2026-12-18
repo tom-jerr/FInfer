@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections import deque
 from dataclasses import dataclass
 import os
@@ -387,11 +388,16 @@ def main() -> None:
     ap.add_argument("--no-overlap", action="store_true")
     ap.add_argument("--draft-model", default=None)
     ap.add_argument("--draft-sps-json", default=None)
+    ap.add_argument("--draft-vocab-json", help="JSON array of target token IDs for draft proposals")
+    ap.add_argument("--draft-graph-mode", choices=("split", "single"), default="split",
+                    help="Single graph applies to greedy, overlapped DSpark with burst=1")
     ap.add_argument("--draft-kv-update", choices=["all", "last"], default="all")
     ap.add_argument("--spec-burst-steps", type=int, default=1)
     ap.add_argument("--cuda-graph-buckets", nargs="+", type=int, default=None)
     ap.add_argument("--max-pages", type=int, default=None)
     args = ap.parse_args()
+    if (args.draft_vocab_json or args.draft_graph_mode == "single") and not args.draft_model:
+        ap.error("draft vocabulary and single graph require --draft-model")
     setup_logging("finfer-worker")
     log.debug(
         "worker args: model=%s socket=%s gpu=%d max_num_seqs=%d max_context_len=%d "
@@ -432,7 +438,14 @@ def main() -> None:
     if args.draft_model:
         from finfer import DSparkDraftModel
 
-        draft_model = DSparkDraftModel(args.draft_model)
+        ids = None
+        if args.draft_vocab_json:
+            with open(args.draft_vocab_json, encoding="utf-8") as f:
+                ids = json.load(f)
+            if not isinstance(ids, list):
+                raise ValueError("--draft-vocab-json must contain an array of token IDs")
+        draft_model = DSparkDraftModel(args.draft_model, draft_vocab_ids=ids)
+        log.info("DSpark draft vocab=%d, graph=%s", draft_model.draft_vocab_size, args.draft_graph_mode)
         if args.draft_sps_json:
             from finfer.speculative import DSparkBudgetPlanner, SpsCostTable
 
@@ -459,6 +472,7 @@ def main() -> None:
         draft_model=draft_model,
         draft_budget_planner=draft_planner,
         draft_kv_update=str(args.draft_kv_update),
+        draft_graph_mode=args.draft_graph_mode,
         spec_burst_steps=int(args.spec_burst_steps),
     ).build()
 

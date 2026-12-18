@@ -216,6 +216,7 @@ class Engine:
 
     def close(self) -> None:
         """Releases heavy GPU references cleanly."""
+        self.executor._prefill_graphs = ()
         self.executor._decode_graphs.clear()
         self.executor._graph_input_ids.clear()
         self.executor._graph_logits.clear()
@@ -243,6 +244,7 @@ class Engine:
                     "_ctx_kv_weight",
                     "_k_norm_weights",
                     "_markov_ws",
+                    "_draft_vocab_ids",
                 ):
                     if hasattr(draft_model, name):
                         setattr(draft_model, name, None)
@@ -289,6 +291,7 @@ class EngineBuilder:
         draft_budget_planner: Any | None = None,
         draft_verify_mode: str = "compact",
         draft_kv_update: str = "all",
+        draft_graph_mode: str = "split",
         spec_burst_steps: int = 1,
     ) -> None:
         burst_steps_int = int(spec_burst_steps)
@@ -304,6 +307,13 @@ class EngineBuilder:
             raise ValueError(
                 f"draft_kv_update must be 'all' or 'last', got {draft_kv_update!r}"
             )
+        if draft_graph_mode not in ("single", "split"):
+            raise ValueError("draft_graph_mode must be 'single' or 'split'")
+        if draft_graph_mode == "single" and (
+            draft_model is None or not enable_cuda_graph or draft_verify_mode != "compact"
+        ):
+            raise ValueError("single draft graph requires CUDA graphs and a compact draft model")
+        self.draft_graph_mode = draft_graph_mode
         if draft_budget_planner is not None:
             if not callable(getattr(draft_budget_planner, "plan_batch_budget", None)):
                 raise ValueError(
@@ -347,12 +357,9 @@ class EngineBuilder:
         self.prefill_graph_buckets = tuple(prefill_graph_buckets)
         self.enable_mixed_batch = bool(enable_mixed_batch)
         self.enable_overlap = bool(enable_overlap)
-        if draft_model is not None:
-            # Prefill graphs stay unsupported for DSpark; mixed batching runs eagerly.
-            self.prefill_graph_buckets = ()
-            if self.cuda_graph_buckets is None:
-                default_buckets = tuple(b for b in (1, 2, 4) if b <= self.max_batch)
-                self.cuda_graph_buckets = default_buckets or (self.max_batch,)
+        if draft_model is not None and self.cuda_graph_buckets is None:
+            default_buckets = tuple(range(1, min(self.max_batch, 4) + 1))
+            self.cuda_graph_buckets = default_buckets or (self.max_batch,)
 
     def _validate_draft_model(self, draft_model: Any) -> None:
         if self.parallel.mesh.world_size != 1:
@@ -526,6 +533,8 @@ class EngineBuilder:
                 or not callable(getattr(self.model, "forward_step_prefill_graph", None))
             ):
                 raise ValueError("prefill graph buckets require a supported single-GPU CUDA model")
+            if draft_model is not None and not callable(getattr(draft_model, "write_prefill_kv", None)):
+                raise ValueError("prefill graphs require draft_model.write_prefill_kv")
             prefill_graph_buckets = tuple(sorted(set(prefill_graph_buckets)))
 
         supported_ps = getattr(self.attention, "supported_page_sizes", ())
@@ -689,7 +698,11 @@ class EngineBuilder:
         runtime_config = RuntimeConfigSpec(
             layout=layout,
             max_prefill_tokens=self.max_prefill_tokens,
-            max_in_flight=1,
+            # One independent prefill may be submitted behind an in-flight decode.
+            max_in_flight=2 if (
+                draft_model is not None and prefill_graph_buckets
+                and self.enable_overlap and self.enable_mixed_batch
+            ) else 1,
             decode_headroom_pages=self.decode_headroom_pages,
             recompute_cost_per_token=self.recompute_cost_per_token,
             cost_gate_enabled=self.cost_gate_enabled,
@@ -836,6 +849,10 @@ class EngineBuilder:
             device=device,
             kv_dtype=kv_dtype,
         )
+        # A metadata resize after capture would leave CUDA graphs referencing freed buffers.
+        kv_store.metadata.ensure_capacity(
+            self.max_batch, required_attn_max_pages + self.max_batch, max_tokens + 1, device
+        )
         if ada_attention is not None:
             ada_attention.bind_kv_metadata(kv_store.metadata)
         sampler = SamplerAdapter(max_batch=self.max_batch, device=device)
@@ -857,6 +874,7 @@ class EngineBuilder:
                 budget_planner=self.draft_budget_planner,
                 verify_mode=self.draft_verify_mode,
                 draft_kv_update=self.draft_kv_update,
+                single_graph=self.draft_graph_mode == "single",
             )
         if device.type == "cuda":
             torch.cuda.empty_cache()

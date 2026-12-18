@@ -13,11 +13,11 @@ python/finfer/kernels/adallm/*.so
 profiles/bench_results/
 *.so
 profile*
-docs
 .hmz
 *pytest*
-.superpowers
+*superpowers*
 reports
 .finfer_api_key
 .public_url
 .tunnel.log
+guides
