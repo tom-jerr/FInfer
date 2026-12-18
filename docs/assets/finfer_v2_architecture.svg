@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 740" width="1240" height="740">
+  <defs>
+    <marker id="arB" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#2563eb"/>
+    </marker>
+    <marker id="arP" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#7c3aed"/>
+    </marker>
+    <marker id="arG" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#059669"/>
+    </marker>
+    <marker id="arO" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#d97706"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Droid Sans Fallback', 'DejaVu Sans', sans-serif; }
+    .mono { font-family: 'DejaVu Sans Mono', monospace; }
+    .title { font-size: 22px; font-weight: 700; fill: #111827; }
+    .sub { font-size: 13px; fill: #6b7280; }
+    .layer { font-size: 14px; font-weight: 700; }
+    .ntitle { font-size: 14px; font-weight: 700; fill: #111827; }
+    .nsub { font-size: 12px; fill: #4b5563; }
+    .code { font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; fill: #1e293b; }
+    .elbl { font-size: 11px; font-weight: 600; fill: #475569; }
+  </style>
+  <rect width="1240" height="740" fill="#ffffff"/>
+
+  <!-- Header -->
+  <text x="36" y="40" class="title">FInfer V2 架构：Rust 控制面 + Python 执行面 + SM89 CUDA 算子层</text>
+  <text x="36" y="64" class="sub">零 libtorch 链接的 Rust 调度/服务进程 + PyO3 零分配 PlanRing + PyTorch/FlashInfer/AdaLLM SM89 执行面</text>
+
+  <!-- Layer 1: Pure-Rust Serving & Tokenization -->
+  <rect data-graph-role="container" x="36" y="88" width="1168" height="128" rx="10" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5" stroke-dasharray="6,4"/>
+  <text x="54" y="112" class="layer" fill="#c2410c">Layer 1 · 纯 Rust 服务与分词层（多进程，支持 UDS / TCP_NODELAY）</text>
+
+  <g transform="translate(54, 126)">
+    <rect width="340" height="74" rx="8" fill="#ffffff" stroke="#fb923c" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">finfer-frontend (Axum HTTP/SSE)</text>
+    <text x="14" y="44" class="code">/v1/chat/completions · /v1/completions · UI</text>
+    <text x="14" y="62" class="nsub">Qwen3 thinking/tool-call 流式切分 + API Key</text>
+  </g>
+
+  <g transform="translate(454, 126)">
+    <rect width="330" height="74" rx="8" fill="#ffffff" stroke="#fb923c" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">finfer-tokenizer (tokenizers 0.22)</text>
+    <text x="14" y="44" class="code">finfer-tokenizer-server + StreamDetokenizer</text>
+    <text x="14" y="62" class="nsub">added_tokens_decoder + UTF-8 增量解码</text>
+  </g>
+
+  <g transform="translate(844, 126)">
+    <rect width="340" height="74" rx="8" fill="#ffffff" stroke="#fb923c" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">Binary IPC &amp; Worker Loop</text>
+    <text x="14" y="44" class="code">miniinfer_ipc_worker.py (AF_UNIX / TCP)</text>
+    <text x="14" y="62" class="nsub">finfer serve / scripts/serve_v2.py 统一拉起</text>
+  </g>
+
+  <line x1="394" y1="163" x2="451" y2="163" stroke="#d97706" stroke-width="1.8" marker-end="url(#arO)"/>
+  <text x="422" y="154" text-anchor="middle" class="elbl">分词</text>
+  <line x1="784" y1="163" x2="841" y2="163" stroke="#d97706" stroke-width="1.8" marker-end="url(#arO)"/>
+  <text x="812" y="154" text-anchor="middle" class="elbl">IPC</text>
+
+  <!-- Layer 2: Pure-Rust Control Plane -->
+  <rect data-graph-role="container" x="36" y="242" width="1168" height="172" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+  <text x="54" y="266" class="layer" fill="#1d4ed8">Layer 2 · 纯 Rust 控制面（模型/后端无关 · 严格 0 libtorch 链接）</text>
+
+  <g transform="translate(54, 282)">
+    <rect width="265" height="114" rx="8" fill="#ffffff" stroke="#60a5fa" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">finfer-core (ABI 契约)</text>
+    <text x="14" y="46" class="code">PlanHeader (64B, align 64)</text>
+    <text x="14" y="64" class="code">abi_version = 0x4649_0002</text>
+    <text x="14" y="82" class="code">PlanLayout (128B 对齐偏移)</text>
+    <text x="14" y="100" class="nsub">SyncRule 集合通信有序校验</text>
+  </g>
+
+  <g transform="translate(342, 282)">
+    <rect width="320" height="114" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+    <text x="14" y="24" class="ntitle">finfer-control (调度与缓存)</text>
+    <text x="14" y="46" class="code">Scheduler · RequestFSM · Coordinator</text>
+    <text x="14" y="64" class="code">RadixCache + CacheManager (多态预留)</text>
+    <text x="14" y="82" class="code">[InFlightSlot; 4] (SlotId, Gen) ABA</text>
+    <text x="14" y="100" class="nsub">前瞻拒绝不漏页 · 延后提交 + Mixed 调度</text>
+  </g>
+
+  <g transform="translate(685, 282)">
+    <rect width="250" height="114" rx="8" fill="#ffffff" stroke="#60a5fa" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">finfer-py (PyO3 绑定)</text>
+    <text x="14" y="46" class="code">_finfer_core.cpython-312.so</text>
+    <text x="14" y="64" class="code">PlanRing (K=4 零拷贝页锁槽)</text>
+    <text x="14" y="82" class="nsub">暴露 schedule / defer / patch</text>
+    <text x="14" y="100" class="nsub">与 block-level 投机完成接口</text>
+  </g>
+
+  <g transform="translate(958, 282)">
+    <rect width="226" height="114" rx="8" fill="#ffffff" stroke="#60a5fa" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">finfer-sim &amp; finfer-log</text>
+    <text x="14" y="46" class="code">DenseGqaRooflineModel</text>
+    <text x="14" y="64" class="code">AISim 0.14.0 桥接与重放</text>
+    <text x="14" y="82" class="nsub">L1/L2 屋顶线校准与</text>
+    <text x="14" y="100" class="nsub">vLLM 风格毫秒级日志</text>
+  </g>
+
+  <line x1="319" y1="339" x2="339" y2="339" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arB)"/>
+  <line x1="662" y1="339" x2="682" y2="339" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arB)"/>
+
+  <!-- Inter-layer IPC -> Control & Control -> Execution arrows -->
+  <path d="M 1014 200 L 1014 226 L 502 226 L 502 279" fill="none" stroke="#d97706" stroke-width="1.8" marker-end="url(#arO)"/>
+  <text x="760" y="220" text-anchor="middle" class="elbl">submit_request / cancel</text>
+
+  <line x1="810" y1="396" x2="810" y2="452" stroke="#7c3aed" stroke-width="2" marker-end="url(#arP)"/>
+  <text x="822" y="432" class="elbl" fill="#6d28d9">PlanHeader + PlanRing (零堆分配)</text>
+
+  <!-- Layer 3: Python / PyTorch / CUDA Execution Plane -->
+  <rect data-graph-role="container" x="36" y="456" width="1168" height="176" rx="10" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="54" y="480" class="layer" fill="#047857">Layer 3 · Python / PyTorch / SM89 CUDA 执行面（启动期装配校验 + 热路径 CUDA Graph）</text>
+
+  <g transform="translate(54, 496)">
+    <rect width="265" height="118" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">EngineBuilder &amp; Executor</text>
+    <text x="14" y="46" class="code">builder.py · executor.py</text>
+    <text x="14" y="66" class="nsub">启动期校验对齐与 VRAM 余量</text>
+    <text x="14" y="84" class="nsub">单线程 Depth=1 GPU-CPU 重叠</text>
+    <text x="14" y="102" class="nsub">完整 Decode 图 + 37 段 Prefill 图</text>
+  </g>
+
+  <g transform="translate(342, 496)">
+    <rect width="285" height="118" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">Models &amp; DSpark 投机引擎</text>
+    <text x="14" y="46" class="code">qwen3.py · dspark.py · spec/dspark.py</text>
+    <text x="14" y="66" class="nsub">4 图协同验证 (32行) + 8K 输入回退</text>
+    <text x="14" y="84" class="nsub">_copy_stream 侧流仅等前轮 Event</text>
+    <text x="14" y="102" class="nsub">辅助隐层注入两套 Paged KV 池</text>
+  </g>
+
+  <g transform="translate(650, 496)">
+    <rect width="255" height="118" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">Adapters &amp; KV Pool</text>
+    <text x="14" y="46" class="code">attention_adallm / flashinfer</text>
+    <text x="14" y="66" class="code">kv_store.py · kv_pool.py</text>
+    <text x="14" y="84" class="nsub">目标 FP8 (16-tok 页) / 草稿 BF16</text>
+    <text x="14" y="102" class="nsub">scratch_page_id 隔离图 padding</text>
+  </g>
+
+  <g transform="translate(928, 496)">
+    <rect width="256" height="118" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.8"/>
+    <text x="14" y="24" class="ntitle" fill="#5b21b6">libfinfer_adallm.so (SM89)</text>
+    <text x="14" y="46" class="code">nvfp4_fp8_gemm_sm89.cu</text>
+    <text x="14" y="64" class="code">fp8_kv_attention_sm89.cu</text>
+    <text x="14" y="82" class="code">dspark_kernels / graph_sm89.cu</text>
+    <text x="14" y="102" class="nsub">NVFP4×FP8 · FP8 Attn · 无原子量化</text>
+  </g>
+
+  <line x1="319" y1="555" x2="339" y2="555" stroke="#059669" stroke-width="1.8" marker-end="url(#arG)"/>
+  <line x1="627" y1="555" x2="647" y2="555" stroke="#059669" stroke-width="1.8" marker-end="url(#arG)"/>
+  <line x1="905" y1="555" x2="925" y2="555" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arP)"/>
+
+  <!-- Footer invariants bar -->
+  <rect x="36" y="648" width="1168" height="72" rx="10" fill="#1e293b"/>
+  <text x="56" y="674" fill="#f8fafc" font-size="13" font-weight="700">六大架构不变量 (AGENTS.md)</text>
+  <text x="56" y="698" fill="#93c5fd" class="mono" font-size="12">1. Rust 控制面零模型/后端分支  2. 启动期校验布局与 VRAM  3. 前瞻拒绝与固定 K=4 零分配热路径  4. ldd 零 libtorch  5. 64B/128B 契约  6. 门禁优先</text>
+</svg>

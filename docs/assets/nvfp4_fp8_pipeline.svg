@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 760" width="1240" height="760">
+  <defs>
+    <marker id="pBlue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#2563eb"/>
+    </marker>
+    <marker id="pGreen" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#059669"/>
+    </marker>
+    <marker id="pPurple" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#7c3aed"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Droid Sans Fallback', 'DejaVu Sans', sans-serif; }
+    .mono { font-family: 'DejaVu Sans Mono', monospace; }
+    .title { font-size: 22px; font-weight: 700; fill: #111827; }
+    .sub { font-size: 13px; fill: #6b7280; }
+    .sec { font-size: 15px; font-weight: 700; }
+    .ntitle { font-size: 14px; font-weight: 700; fill: #111827; }
+    .nsub { font-size: 12px; fill: #4b5563; }
+    .code { font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; fill: #1e293b; }
+  </style>
+  <rect width="1240" height="760" fill="#ffffff"/>
+
+  <text x="36" y="40" class="title">NVFP4 Weight + FP8 KV Cache 端到端算子数据流（SM89 AdaLLM）</text>
+  <text x="36" y="64" class="sub">csrc/adallm/{nvfp4_fp8_gemm,fp8_kv_attention}_sm89.cu · python/finfer/models/qwen3.py · adapters/attention_adallm.py</text>
+
+  <!-- TOP LANE: NVFP4 Weight x FP8 Activation -->
+  <rect data-graph-role="container" x="36" y="88" width="1168" height="278" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="56" y="114" class="sec" fill="#1e3a8a">路径 1 · NVFP4 权重 × 动态 FP8 激活投影链路（Qwen3-4B 36 层共 2.044 GB 权重/步 + 0.778 GB BF16 lm_head）</text>
+
+  <!-- Step 1: Loader -->
+  <g transform="translate(56, 132)">
+    <rect width="248" height="214" rx="8" fill="#ffffff" stroke="#60a5fa" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">1. NVFP4 原生权重加载</text>
+    <text x="14" y="44" class="code">compressed-tensors</text>
+    <text x="14" y="62" class="code">nvfp4-pack-quantized</text>
+    <text x="14" y="86" class="nsub">• E2M1 4-bit 打包权 [N, K/2]</text>
+    <text x="14" y="106" class="nsub">• Block-16 E4M3 尺度 [N, K/16]</text>
+    <text x="14" y="126" class="nsub">• 1/weight_global_scale 倒数</text>
+    <text x="14" y="146" class="nsub">• 融合 QKV / gate_up 共享全局尺度</text>
+    <rect x="12" y="164" width="224" height="38" rx="6" fill="#eff6ff"/>
+    <text x="20" y="187" class="code" fill="#1d4ed8">权重仅 2.628 GiB (est) vs BF16 ~8 GB</text>
+  </g>
+
+  <!-- Step 2: Dynamic FP8 Quant -->
+  <g transform="translate(338, 132)">
+    <rect width="268" height="214" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle" fill="#065f46">2. 无原子动态 FP8 激活量化</text>
+    <text x="14" y="44" class="code">fp8_activation_quantize_v2</text>
+    <text x="14" y="68" class="nsub">• pairs ≤ 8192: 1-CTA 1024 线程融合</text>
+    <text x="14" y="88" class="nsub">• pairs &gt; 8192: 分块 {32, 64, 96}</text>
+    <text x="24" y="108" class="nsub">Stage 1: uint4 读 + 直写 amax[bid]</text>
+    <text x="24" y="126" class="nsub">Stage 2: L1 __reduce_max_sync + cast</text>
+    <text x="14" y="146" class="nsub">• 0 cudaMemsetAsync / 0 atomicMax</text>
+    <rect x="12" y="164" width="244" height="38" rx="6" fill="#dcfce7"/>
+    <text x="20" y="187" class="code" fill="#047857">32×4096: 12.90 μs → 3.21 μs (4.02×)</text>
+  </g>
+
+  <!-- Step 3: Adaptive Linear -->
+  <g transform="translate(640, 132)">
+    <rect width="544" height="214" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle" fill="#5b21b6">3. 自适应 SM89 NVFP4×FP8 GEMV / GEMM 分发与寄存器在线解包</text>
+    <text x="14" y="46" class="code">M ≤ 7 (Decode):  nvfp4_fp8_gemv (ROWS=2, ld.global.cs + __hfma2)</text>
+    <text x="28" y="64" class="nsub">→ 冷 L2 达 208.7 GB/s (84.3% DRAM SOL)，比 BF16 快 1.46–3.16× (暖 L2 达 4.41–5.85×)</text>
+    <text x="14" y="88" class="code">M = 8..384 (验证/中等 Prefill): m16n8k32 + __byte_perm 寄存器解包</text>
+    <text x="28" y="106" class="nsub">→ M=17..32 开启自适应 Split-K；M=33..96 宽 gate_up 关闭 Split-K；97..384 免权重往返</text>
+    <text x="14" y="130" class="code">M &gt; 384 (长 Prefill): nvfp4_decode_weights (90.55% SOL) + ldmatrix FP8 GEMM</text>
+    <text x="28" y="148" class="nsub">→ M=1328,N=19456: 0.275+2.708 = 2.98 ms (48.9 TFLOP/s, cuBLAS 3.215 ms)</text>
+    <rect x="14" y="164" width="516" height="38" rx="6" fill="#faf5ff"/>
+    <text x="24" y="187" class="code" fill="#6d28d9">BF16 lm_head 保持原精度 (out=verify_logits_buf 直写)，真实 checkpoint 127/127 top-1 一致</text>
+  </g>
+
+  <line x1="304" y1="238" x2="335" y2="238" stroke="#2563eb" stroke-width="2" marker-end="url(#pBlue)"/>
+  <line x1="606" y1="238" x2="637" y2="238" stroke="#059669" stroke-width="2" marker-end="url(#pGreen)"/>
+
+  <!-- BOTTOM LANE: FP8 KV Cache & Attention -->
+  <rect data-graph-role="container" x="36" y="384" width="1168" height="256" rx="10" fill="#f0fdf4" stroke="#86efac" stroke-width="1.5"/>
+  <text x="56" y="410" class="sec" fill="#065f46">路径 2 · FP8 E4M3 分页 KV Cache 与 SM89 Split-KV / Tensor Core 注意力链路</text>
+
+  <!-- Step 1: Native KV Append -->
+  <g transform="translate(56, 428)">
+    <rect width="340" height="192" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">1. 原生融合 FP8 KV 写入</text>
+    <text x="14" y="44" class="code">fp8_paged_kv_append_sm89_kernel</text>
+    <text x="14" y="68" class="nsub">• 单次 launch 完成 BF16→E4M3 饱和转换</text>
+    <text x="24" y="86" class="nsub">与分页槽位散射，跳过 graph scratch_page</text>
+    <text x="14" y="106" class="nsub">• 直接读写常驻设备 CSR 元数据</text>
+    <rect x="12" y="128" width="316" height="52" rx="6" fill="#ecfdf5"/>
+    <text x="20" y="148" class="code" fill="#047857">替换 CuTeDSL 后主线程耗时:</text>
+    <text x="20" y="168" class="code" fill="#047857">407.03 ms/step → 0.59 ms (NCU 31.9 μs)</text>
+  </g>
+
+  <!-- Step 2: 16-tok FP8 KV Pool -->
+  <g transform="translate(432, 428)">
+    <rect width="320" height="192" rx="8" fill="#ffffff" stroke="#60a5fa" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">2. 16-Token FP8 Paged KV 池</text>
+    <text x="14" y="44" class="code">KVPool (36层 · 8 KV heads · dim=128)</text>
+    <text x="14" y="68" class="nsub">• 每 token 仅占 72 KiB (BF16 为 144 KiB)</text>
+    <text x="14" y="88" class="nsub">• 显存容量翻倍，Radix 前缀命中更稳</text>
+    <text x="14" y="108" class="nsub">• B=4 decode 逻辑 KV 读量减半:</text>
+    <rect x="12" y="128" width="296" height="52" rx="6" fill="#eff6ff"/>
+    <text x="20" y="148" class="code" fill="#1d4ed8">FP8 ~430 MB/步 vs BF16 ~860 MB/步</text>
+    <text x="20" y="168" class="code" fill="#1d4ed8">支持纯 Decode / 验证 / 混合批共享读取</text>
+  </g>
+
+  <!-- Step 3: SM89 FP8 Attention -->
+  <g transform="translate(788, 428)">
+    <rect width="396" height="192" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.5"/>
+    <text x="14" y="24" class="ntitle">3. SM89 FP8 注意力核 (Decode &amp; Prefill)</text>
+    <text x="14" y="46" class="code">Decode: 8 线程子 warp + uint4 + exp2f</text>
+    <text x="14" y="66" class="nsub">• GQA=4 共享 KV，自适应 Split-KV {1,2,4,8}</text>
+    <text x="14" y="84" class="nsub">• B=8, Ctx=4096: 394.8 vs 672.0 μs (1.70×)</text>
+    <text x="14" y="106" class="code">Prefill/Verify: m16n8k32 因果分块 TC</text>
+    <text x="14" y="126" class="nsub">• 19.5–22.1 TFLOP/s，B=1 验证支持 Split-KV</text>
+    <rect x="12" y="142" width="372" height="38" rx="6" fill="#f5f3ff"/>
+    <text x="20" y="166" class="code" fill="#6d28d9">B=8,Ctx=4096 实测 170.3 GB/s (96.5% L1 BW)</text>
+  </g>
+
+  <line x1="396" y1="524" x2="429" y2="524" stroke="#059669" stroke-width="2" marker-end="url(#pGreen)"/>
+  <line x1="752" y1="524" x2="785" y2="524" stroke="#2563eb" stroke-width="2" marker-end="url(#pBlue)"/>
+
+  <!-- Footer summary -->
+  <rect x="36" y="658" width="1168" height="80" rx="10" fill="#1e293b"/>
+  <text x="56" y="684" fill="#f8fafc" font-size="13" font-weight="700">端到端加速实测（Qwen3-4B-NVFP4，RTX 4060 Laptop 8 GiB）</text>
+  <text x="56" y="708" fill="#86efac" class="mono" font-size="12">• 仅目标模型 τ-bench Airline 8×3×32: CuTeDSL 81.95 → 原生 KV/量化 145.61 → R2 GEMV/GEMM 168.18 (冷) / 179.78 tok/s (暖)</text>
+  <text x="56" y="726" fill="#93c5fd" class="mono" font-size="12">• 叠加 DSpark-block7 四并发投机 (32×3×64, conc=4): 纯目标 211.59 → DSpark OPT-29 最终 315.52 tok/s (+49.1%，TPOT p50 10.88 ms)</text>
+</svg>
